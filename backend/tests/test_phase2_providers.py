@@ -1,0 +1,505 @@
+"""Tests Phase 2 : Panoramax, Mapillary, Wikimedia, Agrégateur 50m->150m, Overpass, Vérification visuelle & boucle critique."""
+
+from __future__ import annotations
+
+import io
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from google.genai import types
+from PIL import Image
+
+from backend.agents.base import AgentContext, ToolBundle
+from backend.agents.orchestrator import OrchestratorAgent
+from backend.agents.street_verifier import StreetImageryVerifierAgent
+from backend.core.config import Settings
+from backend.core.gemini_client import GeminiGateway
+from backend.core.session_store import SessionStore
+from backend.main import create_app
+from backend.providers.aggregator import StreetImageryAggregator
+from backend.providers.base import StreetImageryProvider
+from backend.providers.mapillary import MapillaryProvider
+from backend.providers.panoramax import PanoramaxProvider
+from backend.providers.wikimedia import WikimediaCommonsProvider
+from backend.schemas.investigation import GeoCandidate, StreetPhoto
+from backend.tools.image_utils import prepare_investigation_image
+from backend.tools.osm_geospatial import execute_overpass_ql
+from backend.tools.tool_registry import build_default_tool_bundle
+
+
+def _make_sample_jpeg(w: int = 320, h: int = 240) -> bytes:
+    img = Image.new("RGB", (w, h), color=(70, 120, 180))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_panoramax_stac_parsing_and_radius_filter() -> None:
+    stac_payload = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "e47515db-1111-2222-3333-444444444444",
+                "geometry": {"type": "Point", "coordinates": [12.49225, 41.89022]},
+                "properties": {
+                    "datetime": "2026-05-10T09:15:00Z",
+                    "view:azimuth": 142.5,
+                    "pers:interior_orientation": {"field_of_view": 360},
+                    "license": "etalab-2.0",
+                },
+                "assets": {
+                    "sd": {"href": "https://panoramax.ign.fr/api/pictures/e475/sd.jpg"},
+                    "hd": {"href": "https://panoramax.ign.fr/api/pictures/e475/hd.jpg"},
+                },
+            },
+            {
+                # Trop loin (~2.2 km) -> doit être filtré
+                "type": "Feature",
+                "id": "far-away-id",
+                "geometry": {"type": "Point", "coordinates": [12.52, 41.89]},
+                "properties": {"view:azimuth": 10.0},
+                "assets": {"sd": {"href": "https://panoramax.ign.fr/far/sd.jpg"}},
+            },
+        ],
+    }
+
+    photos = PanoramaxProvider.parse_stac_response(
+        stac_payload, center_lat=41.8902, center_lng=12.4922, radius_m=50
+    )
+    assert len(photos) == 1
+    p = photos[0]
+    assert p.provider == "panoramax"
+    assert p.id.startswith("pano_")
+    assert p.compass_angle_deg == 142.5
+    assert p.is_panorama_360 is True
+    assert p.image_url == "https://panoramax.ign.fr/api/pictures/e475/sd.jpg"
+    assert "e47515db" in (p.viewer_url or "")
+
+
+def test_mapillary_optional_token_and_bbox_clamping() -> None:
+    disabled = MapillaryProvider(access_token="")
+    assert disabled.is_available() is False
+
+    enabled = MapillaryProvider(access_token="MLY|test-token")
+    assert enabled.is_available() is True
+
+    # Contrainte stricte API Mapillary v4 : bbox < 0.01° de côté même si rayon élevé
+    min_lng, min_lat, max_lng, max_lat = MapillaryProvider.build_clamped_bbox(48.8566, 2.3522, radius_m=2000)
+    assert (max_lat - min_lat) < 0.01
+    assert (max_lng - min_lng) < 0.01
+
+    graph_payload = {
+        "data": [
+            {
+                "id": "1234567890",
+                "geometry": {"type": "Point", "coordinates": [2.3523, 48.8567]},
+                "compass_angle": 275.4,
+                "is_pano": False,
+                "thumb_1024_url": "https://scontent.example/1234.jpg",
+                "captured_at": 1730000000000,
+            }
+        ]
+    }
+    photos = MapillaryProvider.parse_graph_response(
+        graph_payload, center_lat=48.8566, center_lng=2.3522, radius_m=50
+    )
+    assert len(photos) == 1
+    assert photos[0].id == "mly_1234567890"
+    assert photos[0].compass_angle_deg == 275.4
+    assert photos[0].viewer_url == "https://www.mapillary.com/app/?pKey=1234567890"
+
+
+def test_wikimedia_geosearch_filters_non_raster_mimes() -> None:
+    wiki_payload = {
+        "query": {
+            "pages": {
+                "101": {
+                    "pageid": 101,
+                    "title": "File:Rome_street.jpg",
+                    "coordinates": [{"lat": 41.89021, "lon": 12.49221}],
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.wikimedia.org/full.jpg",
+                            "thumburl": "https://upload.wikimedia.org/thumb_1024.jpg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Rome_street.jpg",
+                            "mime": "image/jpeg",
+                            "timestamp": "2025-06-01T12:00:00Z",
+                            "extmetadata": {
+                                "Artist": {"value": "<a href='#'>Alice</a>"},
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                            },
+                        }
+                    ],
+                },
+                "102": {
+                    "pageid": 102,
+                    "title": "File:Vector_map.svg",
+                    "coordinates": [{"lat": 41.89021, "lon": 12.49221}],
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.wikimedia.org/map.svg",
+                            "mime": "image/svg+xml",
+                        }
+                    ],
+                },
+            }
+        }
+    }
+
+    photos = WikimediaCommonsProvider.parse_geosearch_response(
+        wiki_payload, center_lat=41.8902, center_lng=12.4922, radius_m=50
+    )
+    assert len(photos) == 1
+    assert photos[0].id == "wiki_101"
+    assert photos[0].image_url == "https://upload.wikimedia.org/thumb_1024.jpg"
+    assert "Alice" in (photos[0].attribution or "")
+
+
+@pytest.mark.asyncio
+async def test_aggregator_radius_50m_to_150m_fallback_and_azimuth_ranking() -> None:
+    calls: list[int] = []
+
+    class _StubProvider(StreetImageryProvider):
+        name = "panoramax"
+
+        def is_available(self) -> bool:
+            return True
+
+        async def search_nearby(self, lat, lng, radius_m, *, preferred_azimuth_deg=None, limit=6):
+            calls.append(radius_m)
+            if radius_m == 50:
+                return []
+            return [
+                StreetPhoto(
+                    id="pano_wrong_dir",
+                    provider="panoramax",
+                    image_url="https://example.invalid/a.jpg",
+                    lat=lat,
+                    lng=lng,
+                    distance_m=60.0,
+                    compass_angle_deg=270.0,
+                ),
+                StreetPhoto(
+                    id="pano_right_dir",
+                    provider="panoramax",
+                    image_url="https://example.invalid/b.jpg",
+                    lat=lat,
+                    lng=lng,
+                    distance_m=70.0,
+                    compass_angle_deg=92.0,
+                ),
+            ]
+
+    agg = StreetImageryAggregator(providers=[_StubProvider()])
+    outcome = await agg.search_best_photos(41.89, 12.49, preferred_azimuth_deg=90.0)
+    assert calls == [50, 150]
+    assert outcome.radius_used_m == 150
+    assert outcome.photos[0].id == "pano_right_dir"
+
+
+@pytest.mark.asyncio
+async def test_overpass_execution_rejects_unbounded_without_network() -> None:
+    res = await execute_overpass_ql("[out:json][timeout:60];node['shop'='sports'];out body;")
+    assert res["validated"] is False
+    assert res["endpoint_used"] == "rejected_by_validator"
+    assert res["error"] is not None
+
+
+def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> None:
+    settings = Settings(GEMINI_API_KEY="test-key", MAPILLARY_ACCESS_TOKEN="")
+    bundle = build_default_tool_bundle(settings)
+    assert bundle.has_tools is True
+    assert set(bundle.handlers.keys()) == {
+        "web_search",
+        "wiki_lookup",
+        "geocode_place",
+        "run_overpass_ql",
+        "osm_proximity_search",
+        "wikidata_spatial_search",
+    }
+
+    # Vérifie la validité stricte dans types.Tool du SDK google-genai
+    tool_obj = types.Tool(function_declarations=bundle.declarations)
+    assert len(tool_obj.function_declarations or []) == 6
+
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        r = client.get("/api/providers/status")
+        assert r.status_code == 200
+        by_id = {p["id"]: p for p in r.json()["providers"]}
+        assert by_id["duckduckgo"]["status"] == "ready"
+        assert by_id["osm_overpass"]["status"] == "ready"
+        assert by_id["panoramax"]["status"] == "ready"
+        assert by_id["wikimedia"]["status"] == "ready"
+        assert by_id["mapillary"]["status"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2(monkeypatch) -> None:
+    """Vérifie la boucle critique : score < 80% au cycle 1 -> cycle_refined -> score >= 80% au cycle 2 + proxy photo."""
+    sample_jpeg = _make_sample_jpeg()
+    prepared = prepare_investigation_image(sample_jpeg)
+    settings = Settings(GEMINI_API_KEY="test-key", MAX_CYCLES=2, MAX_CANDIDATES=1)
+    store = SessionStore(ttl_seconds=600)
+    session = store.create_session(
+        filename="rome.jpg",
+        config=settings.resolve_model_config(),
+        original_bytes=prepared.original_bytes,
+        original_ext=prepared.original_ext,
+        original_media_type=prepared.original_media_type,
+        gemini_jpeg_bytes=prepared.gemini_jpeg_bytes,
+    )
+
+    # Intercepte le téléchargement HTTP de la photo de rue avec des octets JPEG réels
+    async def _fake_get(self, url, *args, **kwargs):
+        return httpx.Response(
+            200,
+            content=sample_jpeg,
+            headers={"content-type": "image/jpeg"},
+            request=httpx.Request("GET", str(url)),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+
+    class _StubStreetProvider(StreetImageryProvider):
+        name = "panoramax"
+
+        def is_available(self) -> bool:
+            return True
+
+        async def search_nearby(self, lat, lng, radius_m, *, preferred_azimuth_deg=None, limit=6):
+            return [
+                StreetPhoto(
+                    id="pano_test_01",
+                    provider="panoramax",
+                    image_url="https://panoramax.example/pano_test_01.jpg",
+                    viewer_url="https://api.panoramax.xyz/#focus=pic&pic=test",
+                    lat=lat,
+                    lng=lng,
+                    distance_m=12.0,
+                    compass_angle_deg=120.0,
+                )
+            ]
+
+    call_seq: list[str] = []
+    verif_call_count = 0
+
+    class _SequenceFakeModels:
+        async def generate_content(self, *, model: str, contents, config):
+            nonlocal verif_call_count
+            schema = getattr(config, "response_schema", None)
+            name = schema.__name__ if schema is not None else "text"
+            call_seq.append(name)
+
+            if name == "_RawForensicOutput":
+                data = {
+                    "summary": "Façade italienne avec enseigne GYD sport n°45.",
+                    "estimated_hemisphere": "north",
+                    "driving_side": "right",
+                    "detected_languages": ["italien"],
+                    "ocr_strings": ["GYD sport", "45"],
+                    "initial_region_hints": ["Rome, Italie"],
+                    "clues": [
+                        {
+                            "category": "business_sign",
+                            "label": "GYD sport",
+                            "description": "Enseigne magasin de sport",
+                            "ocr_text": "GYD sport",
+                            "geo_implication": "Commerce à Rome",
+                            "confidence": 0.95,
+                            "bbox_2d": [700, 500, 850, 820],
+                        }
+                    ],
+                }
+            elif name == "_RawHypothesesOutput":
+                data = {
+                    "funnel_zones": [
+                        {"level": "country", "label": "Italie", "center_lat": 41.9, "center_lng": 12.5, "radius_km": 400},
+                        {"level": "street", "label": "Rue candidate", "center_lat": 41.88, "center_lng": 12.49, "radius_km": 0.1},
+                    ],
+                    "candidates": [
+                        {
+                            "name": "GYD sport — Rue candidate 45",
+                            "country": "Italie",
+                            "city": "Rome",
+                            "street_hint": "Via Test 45",
+                            "lat": 41.88,
+                            "lng": 12.49,
+                            "uncertainty_radius_m": 25.0,
+                            "prior_confidence": 0.85,
+                            "rationale": "Test cycle",
+                            "supporting_clues": ["clue_01"],
+                            "source": "nominatim",
+                        }
+                    ],
+                    "planned_overpass_queries": [],
+                }
+            elif name == "_RawVisualComparison":
+                verif_call_count += 1
+                score = 45 if verif_call_count == 1 else 91
+                data = {
+                    "best_photo_id": "pano_test_01",
+                    "visual_match_score": score,
+                    "matches": ["Façade cortina identique"] if score >= 80 else [],
+                    "mismatches": ["Numéro non concordant"] if score < 80 else [],
+                    "geometric_notes": "Comparaison géométrique test",
+                }
+            elif name == "_RawCritiqueOutput":
+                data = {
+                    "rejected_candidates": ["GYD sport — Rue candidate 45"],
+                    "failure_reasons": ["Score 45/100 : façade différente"],
+                    "refinement_directives": ["Chercher un autre arrondissement romain"],
+                }
+            elif name == "_RawFinalVerdictOutput":
+                data = {
+                    "best_candidate_id": "c2_cand_01",
+                    "lat": 41.88,
+                    "lng": 12.49,
+                    "estimated_error_m": 15.0,
+                    "confidence_score": 92,
+                    "location_label": "Via Test 45, Rome, Italie",
+                    "country": "Italie",
+                    "city": "Rome",
+                    "address_or_street": "Via Test 45",
+                    "summary": "Confirmation visuelle street-level au cycle 2.",
+                    "key_evidence": ["Correspondance Panoramax 91/100"],
+                    "caveats": [],
+                }
+            else:
+                data = {}
+
+            return SimpleNamespace(text=json.dumps(data), parsed=None, candidates=[], function_calls=[])
+
+    gw = GeminiGateway(settings=settings, client=SimpleNamespace(aio=SimpleNamespace(models=_SequenceFakeModels())))
+    ctx = AgentContext(
+        state=session.state,
+        event_bus=session.event_bus,
+        gateway=gw,
+        gemini_image_bytes=prepared.gemini_jpeg_bytes,
+        imagery_aggregator=StreetImageryAggregator(providers=[_StubStreetProvider()]),
+        session_store=store,
+        tool_bundle=ToolBundle(),
+        cancel_event=session.cancel_event,
+    )
+
+    state = await OrchestratorAgent().run(ctx, prepared.exif)
+    assert state.status == "completed"
+    assert state.current_cycle == 2
+    assert len(state.critiques) == 1
+    assert state.critiques[0].best_score == 45
+    assert state.verdict is not None
+    assert state.verdict.visual_match_score == 91
+    assert state.verdict.street_coverage_available is True
+    assert state.verdict.best_evidence_photo is not None
+    assert state.verdict.best_evidence_photo.proxy_url == f"/api/investigations/{state.investigation_id}/photos/pano_test_01"
+
+    # Vérifie que la photo est bien servie localement par le proxy sécurisé
+    resolved_photo = store.resolve_photo(state.investigation_id, "pano_test_01")
+    assert resolved_photo is not None
+
+    event_types = [ev.type for ev in session.event_bus.history]
+    assert "cycle_refined" in event_types
+    assert "candidate_verified" in event_types
+    assert "final_report" in event_types
+
+
+def test_phase25_contact_sheet_multi_angle_wikimedia_indoor_and_antispam() -> None:
+    from backend.tools.image_utils import build_contact_sheet, extract_multi_angle_views
+
+    # 1. Panorama 360° (2:1) -> extrait 2 vues latérales (gauche / droite)
+    pano_bytes = _make_sample_jpeg(1000, 500)
+    views = extract_multi_angle_views(pano_bytes, pano_heading_deg=90.0)
+    assert len(views) == 2
+    assert {tag for tag, _ in views} == {"facade_gauche", "facade_droite"}
+
+    # 2. Planche-contact 4 tuiles -> JPEG valide composite
+    sheet = build_contact_sheet([(f"v{i}", _make_sample_jpeg(320, 240)) for i in range(4)])
+    with Image.open(io.BytesIO(sheet)) as sheet_img:
+        assert sheet_img.width > 900
+        assert sheet_img.height > 600
+
+    # 3. Wikimedia rejette les photos d'intérieur (plafond / chapelle / fresque)
+    indoor_payload = {
+        "query": {
+            "pages": {
+                "201": {
+                    "pageid": 201,
+                    "title": "File:Santa_Croce_Gerusalemme_St_Helen_Chapel_ceiling_2.jpg",
+                    "coordinates": [{"lat": 41.886, "lon": 12.515}],
+                    "imageinfo": [{"url": "https://upload.wikimedia.org/c.jpg", "mime": "image/jpeg"}],
+                }
+            }
+        }
+    }
+    assert WikimediaCommonsProvider.parse_geosearch_response(
+        indoor_payload, center_lat=41.886, center_lng=12.515, radius_m=50
+    ) == []
+
+    # 4. Anti-spam model_switched : ne ré-émet pas si active_reasoning_model == to_model
+    settings = Settings(GEMINI_API_KEY="test-key")
+    store = SessionStore(ttl_seconds=600)
+    prep = prepare_investigation_image(_make_sample_jpeg())
+    sess = store.create_session(
+        filename="x.jpg",
+        config=settings.resolve_model_config(),
+        original_bytes=prep.original_bytes,
+        original_ext=prep.original_ext,
+        original_media_type=prep.original_media_type,
+        gemini_jpeg_bytes=prep.gemini_jpeg_bytes,
+    )
+    ctx = AgentContext(
+        state=sess.state,
+        event_bus=sess.event_bus,
+        gateway=GeminiGateway(settings=settings),
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+    )
+    cb = ctx.make_model_switch_callback("TestAgent")
+    cb("gemini-4-hydrogen", "gemini-3.5-flash-lite", "429", 429, None)
+    cb("gemini-4-hydrogen", "gemini-3.5-flash-lite", "429", 429, None)
+    cb("gemini-3.8-flash", "gemini-3.5-flash-lite", "503", 503, None)
+    switches = [ev for ev in sess.event_bus.history if ev.type == "model_switched"]
+    assert len(switches) == 1
+    assert switches[0].payload["to_model"] == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_phase25_anti_centroid_skips_city_wide_candidate() -> None:
+    settings = Settings(GEMINI_API_KEY="test-key")
+    store = SessionStore(ttl_seconds=600)
+    prep = prepare_investigation_image(_make_sample_jpeg())
+    sess = store.create_session(
+        filename="x.jpg",
+        config=settings.resolve_model_config(),
+        original_bytes=prep.original_bytes,
+        original_ext=prep.original_ext,
+        original_media_type=prep.original_media_type,
+        gemini_jpeg_bytes=prep.gemini_jpeg_bytes,
+    )
+    ctx = AgentContext(
+        state=sess.state,
+        event_bus=sess.event_bus,
+        gateway=GeminiGateway(settings=settings),
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+        imagery_aggregator=StreetImageryAggregator(),
+    )
+    city_centroid = GeoCandidate(
+        id="c1_cand_03",
+        rank=3,
+        cycle=1,
+        name="Milan (centre)",
+        country="Italie",
+        lat=45.4642,
+        lng=9.19,
+        uncertainty_radius_m=5000.0,
+        prior_confidence=0.2,
+        rationale="Ville générique",
+    )
+    res = await StreetImageryVerifierAgent().run(ctx, [city_centroid])
+    assert len(res) == 1
+    assert res[0].street_coverage_found is False
+    assert "centroïde" in (res[0].satellite_fallback_note or "").lower()
+

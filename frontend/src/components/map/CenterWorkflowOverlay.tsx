@@ -1,0 +1,598 @@
+import {
+  AlertTriangle,
+  ArrowRight,
+  Ban,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  Loader2,
+  Lock,
+  Play,
+  RotateCcw,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import type {
+  DrilldownPayload,
+  FinalVerdict,
+  GeoCandidate,
+  InvestigationStatus,
+  ModelConfigOverride,
+  ThinkingLevel,
+  VisualVerificationResult,
+} from "../../types/geoint";
+
+interface CenterWorkflowOverlayProps {
+  hasPendingFile: boolean;
+  filename: string | null;
+  status: InvestigationStatus;
+  isFinalLocked: boolean;
+  excludedCount: number;
+  currentCycle: number;
+  activeAgent: string | null;
+  activeStep: string | null;
+  activeModel: string | null;
+  startedAtMs: number | null;
+  activeTimeBudget: number | null;
+  errorMessage: string | null;
+  candidates: GeoCandidate[];
+  verifications: VisualVerificationResult[];
+  verdict: FinalVerdict | null;
+  selectedCandidateId: string | null;
+  defaultThinking: ThinkingLevel;
+  defaultTimeBudget: number | null;
+  baseOverride: ModelConfigOverride;
+  onSelectCandidate: (id: string) => void;
+  onStartCycle1: (override: ModelConfigOverride) => void;
+  onRunNextCycle: (payload: DrilldownPayload) => void;
+  onRetryCycle: (override: ModelConfigOverride) => void;
+  onDismissError: () => void;
+  onLockFinal: (candidateId?: string | null) => void;
+  onCancel: () => void;
+}
+
+const TIME_CHOICES: Array<{ value: number | null; label: string }> = [
+  { value: 30, label: "30s" },
+  { value: 60, label: "1 min" },
+  { value: 120, label: "2 min" },
+  { value: 180, label: "3 min" },
+  { value: null, label: "Libre" },
+];
+
+const THINKING_CHOICES: Array<{ value: ThinkingLevel; label: string }> = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+];
+
+const PIPELINE_STEPS = [
+  { id: "ForensicExtractorAgent", label: "Extraction Forensique & Zoom OCR Multi-Crops HD" },
+  { id: "GeoHypothesizerAgent", label: "Triangulation OSINT (DDG · Bellingcat OSM · Wikidata)" },
+  { id: "StreetImageryVerifierAgent", label: "Street Scout Multi-Angles (Panoramax · Mapillary)" },
+  { id: "OrchestratorAgent", label: "Arbitrage du Cycle & Estimation du Rayon" },
+] as const;
+
+function formatTimer(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.max(0, Math.floor(sec % 60));
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+export function CenterWorkflowOverlay({
+  hasPendingFile,
+  filename,
+  status,
+  isFinalLocked,
+  excludedCount,
+  currentCycle,
+  activeAgent,
+  activeStep,
+  activeModel,
+  startedAtMs,
+  activeTimeBudget,
+  errorMessage,
+  candidates,
+  verifications,
+  verdict,
+  selectedCandidateId,
+  defaultThinking,
+  defaultTimeBudget,
+  baseOverride,
+  onSelectCandidate,
+  onStartCycle1,
+  onRunNextCycle,
+  onRetryCycle,
+  onDismissError,
+  onLockFinal,
+  onCancel,
+}: CenterWorkflowOverlayProps) {
+  const [chosenBudget, setChosenBudget] = useState<number | null>(defaultTimeBudget ?? 120);
+  const [chosenThinking, setChosenThinking] = useState<ThinkingLevel>(defaultThinking);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (status !== "running" && status !== "queued") return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 400);
+    return () => window.clearInterval(id);
+  }, [status]);
+
+  const latestCandidates = useMemo(() => {
+    if (candidates.length === 0) return [];
+    const maxC = Math.max(...candidates.map((c) => c.cycle));
+    return candidates.filter((c) => c.cycle === maxC).sort((a, b) => a.rank - b.rank);
+  }, [candidates]);
+
+  const focusedCandidate =
+    latestCandidates.find((c) => c.id === selectedCandidateId) ?? latestCandidates[0] ?? null;
+
+  const focusedVerif = useMemo(() => {
+    if (!focusedCandidate) return null;
+    return verifications.find((v) => v.candidate_id === focusedCandidate.id) ?? null;
+  }, [focusedCandidate, verifications]);
+
+  // 1. APRÈS DÉPÔT PHOTO : Fenêtre centrale pour choisir le temps du Cycle 1
+  if (hasPendingFile && status === "idle") {
+    return (
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+          <div>
+            <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
+              Configuration · Cycle 1
+            </div>
+            <h2 className="mt-0.5 text-sm font-semibold text-zinc-100 truncate max-w-[310px]">
+              {filename || "Image chargée"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
+            title="Annuler"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+              <Clock className="h-3.5 w-3.5 text-zinc-400" />
+              <span>Temps de recherche pour ce cycle</span>
+            </label>
+            <div className="grid grid-cols-5 gap-1.5">
+              {TIME_CHOICES.map((opt) => {
+                const active = chosenBudget === opt.value;
+                return (
+                  <button
+                    key={String(opt.value)}
+                    type="button"
+                    onClick={() => setChosenBudget(opt.value)}
+                    className={`rounded-lg border py-2 font-mono text-[11px] transition-all cursor-pointer ${
+                      active
+                        ? "border-white/45 bg-white/15 text-white font-semibold shadow-sm"
+                        : "border-white/10 bg-black/40 text-zinc-400 hover:border-white/25 hover:text-zinc-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+              <Sparkles className="h-3.5 w-3.5 text-zinc-400" />
+              <span>Profondeur de réflexion</span>
+            </label>
+            <div className="grid grid-cols-4 gap-1.5">
+              {THINKING_CHOICES.map((opt) => {
+                const active = chosenThinking === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setChosenThinking(opt.value)}
+                    className={`rounded-lg border py-1.5 font-mono text-[11px] transition-all cursor-pointer ${
+                      active
+                        ? "border-white/45 bg-white/15 text-white font-semibold"
+                        : "border-white/10 bg-black/40 text-zinc-400 hover:border-white/25 hover:text-zinc-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              onStartCycle1({
+                ...baseOverride,
+                thinking_level: chosenThinking,
+                time_budget_seconds: chosenBudget,
+                max_cycles: 1,
+              })
+            }
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors shadow-lg cursor-pointer"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            <span>Lancer le Cycle 1</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 2. PENDANT UN CYCLE : Fenêtre de chargement AU MILIEU DE L'ÉCRAN avec les étapes
+  if (status === "running" || status === "queued") {
+    const elapsedS = startedAtMs ? Math.max(0, (nowMs - startedAtMs) / 1000) : 0;
+    const remainingS = activeTimeBudget ? Math.max(0, activeTimeBudget - elapsedS) : null;
+    const activeIdx = Math.max(
+      0,
+      PIPELINE_STEPS.findIndex((s) => s.id === activeAgent)
+    );
+
+    return (
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[440px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+        <div className="flex items-center justify-between border-b border-white/10 pb-3">
+          <div className="flex items-center gap-2.5">
+            <Loader2 className="h-4 w-4 text-zinc-200 animate-spin" />
+            <div>
+              <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
+                Cycle #{currentCycle} en cours
+              </div>
+              <div className="text-xs font-semibold text-zinc-100">
+                Analyse Multi-Agents GEOINT
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
+              {remainingS !== null ? `${formatTimer(remainingS)} rest.` : formatTimer(elapsedS)}
+            </span>
+          </div>
+        </div>
+
+        {/* Liste claire des étapes de recherche */}
+        <div className="mt-4 space-y-2">
+          {PIPELINE_STEPS.map((step, idx) => {
+            const done = idx < activeIdx;
+            const current = idx === activeIdx;
+            return (
+              <div
+                key={step.id}
+                className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs transition-all ${
+                  current
+                    ? "border-white/30 bg-white/10 text-white"
+                    : done
+                      ? "border-white/8 bg-white/[0.03] text-zinc-300"
+                      : "border-transparent bg-transparent text-zinc-500"
+                }`}
+              >
+                {done ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                ) : current ? (
+                  <span className="h-2 w-2 rounded-full bg-white animate-ping shrink-0 mx-0.5" />
+                ) : (
+                  <span className="h-1.5 w-1.5 rounded-full bg-zinc-600 shrink-0 mx-1" />
+                )}
+                <span className="truncate">{step.label}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-3.5 flex items-center justify-between border-t border-white/10 pt-3 text-[11px]">
+          <div className="min-w-0 pr-3">
+            <div className="truncate text-zinc-300">{activeStep || "Traitement..."}</div>
+            {activeModel && (
+              <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] text-zinc-500">
+                <Cpu className="h-3 w-3" />
+                <span className="truncate">{activeModel}</span>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="shrink-0 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/12 cursor-pointer"
+          >
+            Stop
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. ERREUR OU INTERRUPTION DU CYCLE : La fenêtre centrale NE SE FERME PAS et propose de relancer immédiatement
+  if (status === "failed" || status === "cancelled") {
+    const isCancelled = status === "cancelled";
+    return (
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[450px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
+                {isCancelled ? `Cycle #${currentCycle} interrompu` : `Incident · Cycle #${currentCycle}`}
+              </div>
+              <div className="mt-0.5 text-sm font-semibold text-zinc-100">
+                {isCancelled ? "Recherche mise en pause" : "Le cycle n'a pas pu aller à son terme"}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onDismissError}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
+            title="Revenir"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="mt-3 rounded-xl border border-white/10 bg-black/45 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-zinc-300 break-words">
+          {errorMessage || "Réponse interrompue ou délai dépassé auprès du fournisseur IA."}
+        </div>
+
+        <div className="mt-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1">
+              <span className="font-mono text-[10px] text-zinc-400 mr-1">Durée :</span>
+              {TIME_CHOICES.map((opt) => (
+                <button
+                  key={String(opt.value)}
+                  type="button"
+                  onClick={() => setChosenBudget(opt.value)}
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                    chosenBudget === opt.value
+                      ? "border-white/45 bg-white/15 text-white"
+                      : "border-white/10 bg-black/40 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1">
+              {THINKING_CHOICES.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setChosenThinking(opt.value)}
+                  className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                    chosenThinking === opt.value
+                      ? "border-white/45 bg-white/15 text-white"
+                      : "border-white/10 bg-black/40 text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onRetryCycle({
+                  ...baseOverride,
+                  thinking_level: chosenThinking,
+                  time_budget_seconds: chosenBudget,
+                  max_cycles: 1,
+                })
+              }
+              className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Relancer le Cycle #{currentCycle}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onDismissError}
+              className="rounded-xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-zinc-300 hover:bg-white/[0.12] transition-colors cursor-pointer"
+            >
+              Retour
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 4. FIN D'UN CYCLE (NON VERROUILLÉ) : Options pour Continuer (avec nouveau temps), Exclure & Refaire, ou Verrouiller Final
+  if (status === "completed" && !isFinalLocked) {
+    if (!focusedCandidate && !verdict) {
+      return (
+        <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+          <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
+            Cycle #{currentCycle} sans candidat retenu
+          </div>
+          <p className="mt-1.5 text-xs text-zinc-300">
+            Aucun point géographique exploitable n&apos;a été consolidé sur ce cycle. Vous pouvez relancer avec davantage de temps.
+          </p>
+          <button
+            type="button"
+            onClick={() =>
+              onRetryCycle({
+                ...baseOverride,
+                thinking_level: chosenThinking,
+                time_budget_seconds: chosenBudget ?? 120,
+                max_cycles: 1,
+              })
+            }
+            className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>Relancer le Cycle #{currentCycle}</span>
+          </button>
+        </div>
+      );
+    }
+    const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 1500;
+    const nextStage: "district" | "street" = radiusM > 1200 ? "district" : "street";
+    const nextStageLabel =
+      nextStage === "district" ? "Quartier précis" : "Rue & Adresse exacte";
+
+    const triggerContinue = () => {
+      const lat = focusedCandidate?.lat ?? verdict?.lat ?? 0;
+      const lng = focusedCandidate?.lng ?? verdict?.lng ?? 0;
+      const label = focusedCandidate
+        ? [focusedCandidate.street_hint, focusedCandidate.name, focusedCandidate.city, focusedCandidate.country]
+            .filter(Boolean)
+            .join(", ")
+        : verdict?.location_label || "Zone cible";
+
+      onRunNextCycle({
+        mode: "continue_zone",
+        target_stage: nextStage,
+        focus_label: label,
+        focus_lat: lat,
+        focus_lng: lng,
+        focus_radius_m:
+          nextStage === "district" ? Math.max(1500, Math.min(10000, radiusM)) : Math.max(350, Math.min(1800, radiusM)),
+        thinking_level: chosenThinking,
+        time_budget_seconds: chosenBudget,
+        model_config_override: baseOverride,
+      });
+    };
+
+    const triggerRetryExclude = () => {
+      onRunNextCycle({
+        mode: "retry_exclude",
+        target_stage: nextStage,
+        exclude_current_candidates: true,
+        thinking_level: chosenThinking,
+        time_budget_seconds: chosenBudget,
+        model_config_override: baseOverride,
+      });
+    };
+
+    return (
+      <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[560px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass p-4 text-zinc-100">
+        {/* En-tête résultat du cycle + sélecteur candidats #1/#2/#3 */}
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+              <span>Cycle #{currentCycle} terminé</span>
+              {excludedCount > 0 && <span>· {excludedCount} faux lieux exclus</span>}
+            </div>
+            <div className="mt-0.5 text-sm font-semibold text-white truncate">
+              {focusedCandidate ? focusedCandidate.name : verdict?.location_label}
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
+              Rayon d&apos;incertitude : ±{Math.round(radiusM)} m
+              {focusedVerif && focusedVerif.street_coverage_found
+                ? ` · Match visuel ${focusedVerif.visual_match_score}%`
+                : focusedCandidate
+                  ? ` · Confiance ${Math.round(focusedCandidate.prior_confidence * 100)}%`
+                  : ""}
+            </div>
+          </div>
+
+          {latestCandidates.length > 1 && (
+            <div className="flex items-center gap-1 shrink-0">
+              {latestCandidates.slice(0, 3).map((c) => {
+                const isSel = c.id === focusedCandidate?.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => onSelectCandidate(c.id)}
+                    className={`rounded-lg border px-2 py-1 font-mono text-[11px] transition-all cursor-pointer ${
+                      isSel
+                        ? "border-white/50 bg-white/20 text-white font-semibold"
+                        : "border-white/10 bg-black/40 text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    #{c.rank}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Sélecteur de durée + réflexion pour le prochain cycle */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-center gap-1">
+            <span className="font-mono text-[10px] text-zinc-400 mr-1">Durée prochain cycle :</span>
+            {TIME_CHOICES.map((opt) => (
+              <button
+                key={String(opt.value)}
+                type="button"
+                onClick={() => setChosenBudget(opt.value)}
+                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                  chosenBudget === opt.value
+                    ? "border-white/45 bg-white/15 text-white"
+                    : "border-white/10 bg-black/40 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {THINKING_CHOICES.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setChosenThinking(opt.value)}
+                className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer ${
+                  chosenThinking === opt.value
+                    ? "border-white/45 bg-white/15 text-white"
+                    : "border-white/10 bg-black/40 text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 3 Actions : Continuer dans cette zone / Refaire en excluant / Verrouiller résultat final */}
+        <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={triggerContinue}
+            className="flex items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
+          >
+            <span className="truncate">Continuer → {nextStageLabel}</span>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={triggerRetryExclude}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.12] transition-colors cursor-pointer"
+            title="Exclut les candidats actuels et relance le cycle vers un nouveau résultat"
+          >
+            <Ban className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+            <span className="truncate">Exclure &amp; Refaire</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onLockFinal(focusedCandidate?.id ?? null)}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-white/20 bg-white/[0.08] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.15] transition-colors cursor-pointer"
+            title="Valider définitivement ce lieu (masque le rayon d'incertitude)"
+          >
+            <Lock className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+            <span className="truncate">Résultat Final</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}

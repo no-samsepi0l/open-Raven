@@ -1,0 +1,140 @@
+import { useState } from "react";
+import { AgentGraphModal } from "./components/agents/AgentGraphModal";
+import { DossierPanel } from "./components/left-panel/DossierPanel";
+import { TacticalGlobeMap } from "./components/map/TacticalGlobeMap";
+import { FeedAndComparePanel } from "./components/right-panel/FeedAndComparePanel";
+import { TopBar } from "./components/topbar/TopBar";
+import { useInvestigation } from "./hooks/useInvestigation";
+import { useModelSettings } from "./hooks/useModelSettings";
+import { useResizablePanels } from "./hooks/useResizablePanels";
+
+export function App() {
+  const { models, providers, backendOnline, config, updateConfig, toOverridePayload } = useModelSettings();
+  const {
+    state,
+    pendingFile,
+    stageFileForCycle1,
+    launchCycle1,
+    runNextCycle,
+    retryCycle,
+    dismissWorkflowError,
+    lockFinalResult,
+    cancel,
+    selectedClueId,
+    setSelectedClueId,
+    selectedCandidateId,
+    setSelectedCandidateId,
+  } = useInvestigation();
+  const { leftWidth, rightWidth, startResizeLeft, startResizeRight } = useResizablePanels();
+
+  // Le panneau de droite est caché par défaut pour une interface épurée style OceanIR
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [agentGraphOpen, setAgentGraphOpen] = useState(false);
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-black text-zinc-100">
+      <TopBar
+        models={models}
+        providers={providers}
+        backendOnline={backendOnline}
+        config={config}
+        runtimeActiveModel={state.activeModel}
+        status={state.status}
+        investigationId={state.investigationId}
+        drawerOpen={drawerOpen}
+        onToggleDrawer={() => setDrawerOpen((o) => !o)}
+        onOpenAgentGraph={() => setAgentGraphOpen(true)}
+        onUpdateConfig={updateConfig}
+        onCancel={() => void cancel()}
+      />
+
+      <main className="relative flex flex-1 min-h-0 w-full overflow-hidden">
+        <div style={{ width: leftWidth }} className="h-full shrink-0">
+          <DossierPanel
+            imageUrl={state.imageUrl}
+            filename={state.filename}
+            status={state.status}
+            exif={state.exif}
+            clues={state.clues}
+            selectedClueId={selectedClueId}
+            onSelectClue={setSelectedClueId}
+            onUploadFile={stageFileForCycle1}
+          />
+        </div>
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={startResizeLeft}
+          className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-white/25 transition-colors"
+        />
+
+        <TacticalGlobeMap
+          hasPendingFile={pendingFile !== null}
+          filename={state.filename}
+          status={state.status}
+          isFinalLocked={state.isFinalLocked}
+          excludedCount={state.excludedCount}
+          activeAgent={state.activeAgent}
+          activeStep={state.activeStep}
+          activeModel={state.activeModel}
+          currentCycle={state.currentCycle}
+          timeBudgetSeconds={state.timeBudgetSeconds}
+          startedAtMs={state.startedAtMs}
+          errorMessage={state.errorMessage}
+          zoneHistory={state.zoneHistory}
+          candidates={state.candidates}
+          verifications={state.verifications}
+          verdict={state.verdict}
+          selectedCandidateId={selectedCandidateId}
+          defaultThinking={config.thinking_level}
+          defaultTimeBudget={config.time_budget_seconds}
+          baseOverride={toOverridePayload()}
+          onSelectCandidate={setSelectedCandidateId}
+          onStartCycle1={(ov) => void launchCycle1(ov)}
+          onRunNextCycle={(payload) => void runNextCycle(payload)}
+          onRetryCycle={(ov) => void retryCycle(ov)}
+          onDismissError={dismissWorkflowError}
+          onLockFinal={(candId) => void lockFinalResult(candId)}
+          onCancel={() => void cancel()}
+        />
+
+        {drawerOpen && (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              onMouseDown={startResizeRight}
+              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-white/25 transition-colors"
+            />
+            <div style={{ width: rightWidth }} className="h-full shrink-0">
+              <FeedAndComparePanel
+                status={state.status}
+                events={state.feedEvents}
+                targetImageUrl={state.imageUrl}
+                candidates={state.candidates}
+                verifications={state.verifications}
+                verdict={state.verdict}
+                selectedClueId={selectedClueId}
+                selectedCandidateId={selectedCandidateId}
+                defaultThinking={config.thinking_level}
+                defaultTimeBudget={config.time_budget_seconds}
+                modelOverride={toOverridePayload()}
+                onSelectClue={setSelectedClueId}
+                onSelectCandidate={setSelectedCandidateId}
+                onDrilldown={(payload) => void runNextCycle(payload)}
+              />
+            </div>
+          </>
+        )}
+      </main>
+
+      <AgentGraphModal
+        open={agentGraphOpen}
+        onClose={() => setAgentGraphOpen(false)}
+        investigation={state}
+        configuredModel={config.reasoning_model}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,321 @@
+"""Schémas Pydantic v2 de l'état partagé d'une enquête GEOINT."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+from backend.schemas.models import ResolvedModelConfig
+
+ClueCategory = Literal[
+    "license_plate",
+    "road_sign",
+    "bollard",
+    "utility_pole",
+    "architecture",
+    "road_marking",
+    "vegetation",
+    "sun_shadow",
+    "language_script",
+    "business_sign",
+    "transit",
+    "landmark",
+    "topography",
+    "other",
+]
+
+GeoZoneLevel = Literal["world", "continent", "country", "region", "city", "district", "street"]
+InvestigationStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+
+
+class BoundingBox(BaseModel):
+    """Coordonnées normalisées Gemini [ymin, xmin, ymax, xmax] sur l'échelle explicite [0, 1000]."""
+
+    scale: Literal[1000] = Field(
+        default=1000,
+        description="Échelle normalisée explicite Gemini [0, 1000] alignée après exif_transpose()",
+    )
+    ymin: int = Field(ge=0, le=1000)
+    xmin: int = Field(ge=0, le=1000)
+    ymax: int = Field(ge=0, le=1000)
+    xmax: int = Field(ge=0, le=1000)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "BoundingBox":
+        if self.ymax <= self.ymin or self.xmax <= self.xmin:
+            raise ValueError(
+                f"BoundingBox invalide (ymax > ymin et xmax > xmin requis sur [0, 1000]): "
+                f"[{self.ymin}, {self.xmin}, {self.ymax}, {self.xmax}]"
+            )
+        return self
+
+    def as_list(self) -> list[int]:
+        """Retourne [ymin, xmin, ymax, xmax] normalisé sur [0, 1000]."""
+        return [self.ymin, self.xmin, self.ymax, self.xmax]
+
+    @classmethod
+    def from_raw_box(cls, raw: list[int | float] | dict[str, int | float] | None) -> "BoundingBox | None":
+        """Normalise et sécurise une bounding box issue d'un modèle vers [0, 1000]."""
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            vals = [raw.get("ymin"), raw.get("xmin"), raw.get("ymax"), raw.get("xmax")]
+        elif isinstance(raw, (list, tuple)) and len(raw) == 4:
+            vals = list(raw)
+        else:
+            return None
+
+        if any(v is None for v in vals):
+            return None
+
+        nums = [float(v) for v in vals]
+        # Si le modèle renvoie [0..1], convertit automatiquement en [0..1000]
+        if max(nums) <= 1.0 and min(nums) >= 0.0:
+            nums = [n * 1000.0 for n in nums]
+
+        ymin, xmin, ymax, xmax = (max(0, min(1000, int(round(n)))) for n in nums)
+        if ymin > ymax:
+            ymin, ymax = ymax, ymin
+        if xmin > xmax:
+            xmin, xmax = xmax, xmin
+        if ymax <= ymin or xmax <= xmin:
+            return None
+
+        return cls(scale=1000, ymin=ymin, xmin=xmin, ymax=ymax, xmax=xmax)
+
+
+class ExifMetadata(BaseModel):
+    """Métadonnées extraites sur l'image brute avant exif_transpose()."""
+
+    has_exif: bool = False
+    width: int
+    height: int
+    raw_width: int
+    raw_height: int
+    orientation_applied: bool = False
+    aspect_ratio: float
+    format: str
+    camera_make: str | None = None
+    camera_model: str | None = None
+    datetime_original: str | None = None
+    gps_lat: float | None = None
+    gps_lng: float | None = None
+    gps_altitude_m: float | None = None
+    gps_img_direction_deg: float | None = None
+    focal_length_mm: float | None = None
+    raw_tags: dict[str, str] = Field(default_factory=dict)
+
+
+class VisualClue(BaseModel):
+    """Indice visuel forensique structuré avec certitude et bounding box normalisée."""
+
+    id: str
+    category: ClueCategory
+    label: str
+    description: str
+    ocr_text: str | None = None
+    geo_implication: str
+    confidence: float = Field(ge=0.0, le=1.0)
+    bbox: BoundingBox | None = None
+
+
+class ForensicReport(BaseModel):
+    """Sortie structurée de ForensicExtractorAgent."""
+
+    summary: str
+    estimated_hemisphere: Literal["north", "south", "unknown"] = "unknown"
+    estimated_sun_azimuth_deg: float | None = None
+    estimated_camera_heading_deg: float | None = None
+    driving_side: Literal["left", "right", "unknown"] = "unknown"
+    detected_languages: list[str] = Field(default_factory=list)
+    ocr_strings: list[str] = Field(default_factory=list)
+    clues: list[VisualClue] = Field(default_factory=list)
+    initial_region_hints: list[str] = Field(default_factory=list)
+    model_used: str
+
+
+class WebSearchRecord(BaseModel):
+    """Trace d'une requête de recherche Web OSINT."""
+
+    id: str
+    cycle: int
+    source: Literal["duckduckgo", "wikipedia", "wikidata", "google_grounding"]
+    query: str
+    result_count: int
+    snippets: list[dict[str, str]] = Field(default_factory=list)
+    duration_ms: int = 0
+
+
+class OverpassQueryRecord(BaseModel):
+    """Trace d'une requête Overpass QL validée et exécutée."""
+
+    id: str
+    cycle: int
+    purpose: str
+    query_ql: str
+    endpoint_used: str = ""
+    validated: bool = True
+    elements_found: int = 0
+    extracted_points: list[dict[str, float | str]] = Field(default_factory=list)
+    error: str | None = None
+    duration_ms: int = 0
+
+
+class GeoZone(BaseModel):
+    """Zone de recherche progressive Macro -> Micro sur la carte."""
+
+    level: GeoZoneLevel
+    label: str
+    center_lat: float = Field(ge=-90.0, le=90.0)
+    center_lng: float = Field(ge=-180.0, le=180.0)
+    radius_km: float = Field(gt=0.0)
+    bbox: tuple[float, float, float, float] | None = None
+
+
+class GeoCandidate(BaseModel):
+    """Candidat géographique classé produit par GeoHypothesizerAgent."""
+
+    id: str
+    rank: int = Field(ge=1)
+    cycle: int = Field(ge=1)
+    name: str
+    country: str
+    region: str | None = None
+    city: str | None = None
+    street_hint: str | None = None
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    uncertainty_radius_m: float = Field(gt=0.0)
+    prior_confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str
+    supporting_clues: list[str] = Field(default_factory=list)
+    source: Literal["exif_gps", "overpass", "nominatim", "web_search", "visual_reasoning"] = "visual_reasoning"
+
+
+class StreetPhoto(BaseModel):
+    """Photo street-level issue d'un StreetImageryProvider (servie par ID interne)."""
+
+    id: str
+    provider: Literal["panoramax", "mapillary", "wikimedia", "google_street_view"]
+    image_url: str
+    proxy_url: str | None = Field(
+        default=None,
+        description="Endpoint proxy sécurisé /api/investigations/{id}/photos/{photo_id}",
+    )
+    viewer_url: str | None = None
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    distance_m: float = Field(ge=0.0)
+    compass_angle_deg: float | None = None
+    azimuth_delta_deg: float | None = None
+    is_panorama_360: bool = False
+    captured_at: str | None = None
+    attribution: str | None = None
+
+
+class VisualVerificationResult(BaseModel):
+    """Résultat de la comparaison géométrique et structurelle pour un candidat."""
+
+    candidate_id: str
+    cycle: int
+    street_coverage_found: bool
+    search_radius_used_m: int = 50
+    providers_queried: list[str] = Field(default_factory=list)
+    photos_inspected: list[StreetPhoto] = Field(default_factory=list)
+    best_photo: StreetPhoto | None = None
+    visual_match_score: int = Field(default=0, ge=0, le=100)
+    matches: list[str] = Field(default_factory=list)
+    mismatches: list[str] = Field(default_factory=list)
+    geometric_notes: str = ""
+    satellite_fallback_note: str | None = None
+    model_used: str
+
+
+class CycleCritique(BaseModel):
+    """Synthèse critique déclenchant un cycle de raffinement ciblé."""
+
+    cycle: int
+    best_score: int = Field(ge=0, le=100)
+    rejected_candidates: list[str] = Field(default_factory=list)
+    failure_reasons: list[str] = Field(default_factory=list)
+    refinement_directives: list[str] = Field(default_factory=list)
+
+
+class ExcludedLocation(BaseModel):
+    """Faux résultat explicitement rejeté par l'utilisateur (exclu des cycles suivants)."""
+
+    label: str
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    exclusion_radius_m: float = Field(default=600.0, ge=30.0)
+
+
+class VerificationLinks(BaseModel):
+    """Liens directs de vérification manuelle pour l'analyste."""
+
+    google_maps: str
+    google_street_view: str
+    openstreetmap: str
+    panoramax: str
+    mapillary: str
+
+
+class FinalVerdict(BaseModel):
+    """Verdict GEOINT final émis par OrchestratorAgent."""
+
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    estimated_error_m: float = Field(gt=0.0)
+    confidence_score: int = Field(ge=0, le=100)
+    visual_match_score: int = Field(ge=0, le=100)
+    location_label: str
+    country: str
+    region: str | None = None
+    city: str | None = None
+    address_or_street: str | None = None
+    best_candidate_id: str | None = None
+    best_evidence_photo: StreetPhoto | None = None
+    street_coverage_available: bool = False
+    summary: str
+    key_evidence: list[str] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+    verification_links: VerificationLinks
+
+
+class InvestigationState(BaseModel):
+    """État partagé complet d'une enquête multi-agents."""
+
+    investigation_id: str
+    status: InvestigationStatus = "queued"
+    created_at: datetime
+    completed_at: datetime | None = None
+    filename: str
+    image_url: str
+    config: ResolvedModelConfig
+    active_reasoning_model: str
+    current_cycle: int = 1
+    exif: ExifMetadata | None = None
+    forensic_report: ForensicReport | None = None
+    zone_history: list[GeoZone] = Field(default_factory=list)
+    web_searches: list[WebSearchRecord] = Field(default_factory=list)
+    overpass_queries: list[OverpassQueryRecord] = Field(default_factory=list)
+    candidates: list[GeoCandidate] = Field(default_factory=list)
+    verifications: list[VisualVerificationResult] = Field(default_factory=list)
+    critiques: list[CycleCritique] = Field(default_factory=list)
+    excluded_locations: list[ExcludedLocation] = Field(default_factory=list)
+    is_final_locked: bool = False
+    verdict: FinalVerdict | None = None
+    error_message: str | None = None
+
+
+class InvestigationStartResponse(BaseModel):
+    """Réponse 202 Accepted de POST /api/investigate."""
+
+    investigation_id: str
+    status: InvestigationStatus
+    stream_url: str
+    image_url: str
+    cancel_url: str
+    resolved_config: ResolvedModelConfig

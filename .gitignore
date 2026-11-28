@@ -1,0 +1,48 @@
+# === Environnement & Secrets (JAMAIS versionnés) ===
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+*.p12
+secrets.*
+
+# === Exports d'enquêtes locales ===
+open-raven-*.json
+open-raven-*.md
+
+# === Python / Backend ===
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+backend/.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+*.egg-info/
+dist/
+build/
+
+# === Node / Frontend ===
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# === IDE, OS & Fichiers temporaires ===
+.idea/
+.vscode/
+*.swp
+*.swo
+*.log
+.DS_Store
+tmp/
+/tmp/open_raven_sessions/

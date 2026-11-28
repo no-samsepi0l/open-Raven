@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.18
+pydantic>=2.10.0
+pydantic-settings>=2.7.0
+python-dotenv>=1.0.1
+google-genai>=1.15.0
+httpx>=0.28.0
+Pillow>=11.0.0
+ExifRead>=3.0.0
+ddgs>=8.0.0
+rich>=13.9.0
+pytest>=8.3.0
+pytest-asyncio>=0.25.0

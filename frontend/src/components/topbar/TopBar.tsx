@@ -1,0 +1,117 @@
+import { Columns2, Crosshair, Network, OctagonX } from "lucide-react";
+import type { StoredAiSettings } from "../../hooks/useModelSettings";
+import type { InvestigationStatus, ModelInfo, ProviderStatusItem } from "../../types/geoint";
+import { AiSettingsPanel } from "./AiSettingsPanel";
+import { ExportMenu } from "./ExportMenu";
+import { ModelQuickSelector } from "./ModelQuickSelector";
+import { ProviderStatusBar } from "./ProviderStatusBar";
+
+interface TopBarProps {
+  models: ModelInfo[];
+  providers: ProviderStatusItem[];
+  backendOnline: boolean;
+  config: StoredAiSettings;
+  runtimeActiveModel: string | null;
+  status: InvestigationStatus;
+  investigationId: string | null;
+  drawerOpen: boolean;
+  onToggleDrawer: () => void;
+  onOpenAgentGraph: () => void;
+  onUpdateConfig: (patch: Partial<StoredAiSettings>) => void;
+  onCancel: () => void;
+}
+
+export function TopBar({
+  models,
+  providers,
+  backendOnline,
+  config,
+  runtimeActiveModel,
+  status,
+  investigationId,
+  drawerOpen,
+  onToggleDrawer,
+  onOpenAgentGraph,
+  onUpdateConfig,
+  onCancel,
+}: TopBarProps) {
+  const isRunning = status === "running" || status === "queued";
+
+  return (
+    <header className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-black/80 px-3.5 backdrop-blur-2xl">
+      <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2">
+          <div className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-white/[0.05]">
+            <Crosshair className="h-4 w-4 text-zinc-200" />
+            {isRunning && (
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-white animate-ping" />
+            )}
+          </div>
+          <div className="leading-none">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-semibold tracking-[0.2em] text-zinc-100">OPEN-RAVEN</span>
+              <span className="rounded border border-white/12 bg-white/[0.05] px-1 py-0.5 font-mono text-[9px] text-zinc-300">
+                OCEAN·IR
+              </span>
+            </div>
+            <div className="mt-0.5 font-mono text-[9px] tracking-wider text-zinc-500">
+              GEOINT MULTI-AGENT SYSTEM
+            </div>
+          </div>
+        </div>
+
+        <div className="h-5 w-px bg-white/10" />
+
+        <ModelQuickSelector
+          models={models}
+          selectedModel={config.reasoning_model}
+          runtimeActiveModel={runtimeActiveModel}
+          onSelect={(modelId) => onUpdateConfig({ reasoning_model: modelId })}
+        />
+      </div>
+
+      <ProviderStatusBar providers={providers} backendOnline={backendOnline} />
+
+      <div className="flex items-center gap-2">
+        {isRunning && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/12 transition-colors cursor-pointer"
+          >
+            <OctagonX className="h-3.5 w-3.5 text-zinc-300" />
+            <span>Stop</span>
+          </button>
+        )}
+
+        {/* Bouton Graphe Dynamique des Agents */}
+        <button
+          type="button"
+          onClick={onOpenAgentGraph}
+          className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-white/25 hover:bg-white/10 transition-colors cursor-pointer"
+          title="Ouvrir le graphe dynamique des agents et méthodes OSINT"
+        >
+          <Network className="h-3.5 w-3.5 text-zinc-300" />
+          <span className="hidden md:inline">Graphe Agents</span>
+        </button>
+
+        <AiSettingsPanel models={models} config={config} onUpdate={onUpdateConfig} />
+        <ExportMenu investigationId={investigationId} />
+
+        {/* Tiroir droit optionnel (masqué par défaut) */}
+        <button
+          type="button"
+          onClick={onToggleDrawer}
+          className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+            drawerOpen
+              ? "border-white/35 bg-white/15 text-white"
+              : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200 hover:bg-white/8"
+          }`}
+          title={drawerOpen ? "Masquer le tiroir d'inspection" : "Ouvrir le comparateur Street-Level / Logs"}
+        >
+          <Columns2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </header>
+  );
+}
