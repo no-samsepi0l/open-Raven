@@ -15,11 +15,12 @@ from backend.prompts.verifier_prompt import (
     build_verifier_user_prompt,
 )
 from backend.schemas.investigation import GeoCandidate, StreetPhoto, VisualVerificationResult
+from backend.tools.aerial_verifier import verify_candidate_with_aerial_orthophoto
 from backend.tools.image_utils import build_contact_sheet, extract_multi_angle_views
 
 logger = logging.getLogger(__name__)
 
-MAX_STREET_VERIFY_UNCERTAINTY_M = 1200.0
+MAX_STREET_VERIFY_UNCERTAINTY_M = 3500.0
 
 
 class _RawContactSheetTriage(BaseModel):
@@ -130,19 +131,62 @@ class StreetImageryVerifierAgent(BaseAgent):
                 model_used=ctx.state.active_reasoning_model,
             )
 
+        primary_r = 50 if candidate.uncertainty_radius_m <= 400 else 120
+        fallback_r = 150 if candidate.uncertainty_radius_m <= 400 else 300
         outcome = await ctx.imagery_aggregator.search_best_photos(
             candidate.lat,
             candidate.lng,
             preferred_azimuth_deg=preferred_azimuth,
-            primary_radius_m=50,
-            fallback_radius_m=150,
+            primary_radius_m=primary_r,
+            fallback_radius_m=fallback_r,
             max_results=4,
         )
 
         if not outcome.photos:
+            # Piste 1 : Si aucune photo street-level libre n'existe et que le candidat est assez précis (<= 650 m),
+            # assemble une orthophoto satellite Esri Zoom 18/19 centrée et vérifie la géométrie vue du ciel avec Gemini !
+            if (
+                outcome.providers_queried
+                and candidate.uncertainty_radius_m <= 650.0
+                and not ctx.is_time_budget_low(reserve_s=10.0)
+            ):
+                try:
+                    (
+                        aerial_photo,
+                        aerial_score,
+                        aerial_matches,
+                        aerial_mismatches,
+                        aerial_notes,
+                        aerial_model,
+                    ) = await verify_candidate_with_aerial_orthophoto(
+                        ctx=ctx,
+                        candidate=candidate,
+                        http_client=http_client,
+                    )
+                    if aerial_photo is not None:
+                        return VisualVerificationResult(
+                            candidate_id=candidate.id,
+                            cycle=cycle,
+                            street_coverage_found=False,
+                            search_radius_used_m=outcome.radius_used_m,
+                            providers_queried=[*outcome.providers_queried, "esri_aerial"],
+                            photos_inspected=[aerial_photo],
+                            best_photo=aerial_photo,
+                            visual_match_score=aerial_score,
+                            matches=aerial_matches,
+                            mismatches=aerial_mismatches,
+                            geometric_notes=aerial_notes,
+                            satellite_fallback_note=(
+                                f"Aucune photo au sol libre dans {outcome.radius_used_m} m — vérification aérienne "
+                                f"orthophoto HD exécutée par Gemini ({aerial_score}/85)."
+                            ),
+                            model_used=aerial_model,
+                        )
+                except Exception as aerial_exc:
+                    logger.warning("Échec vérification aérienne orthophoto (%s) : %s", candidate.id, aerial_exc)
+
             note = (
-                "Aucun provider d'imagerie street-level activé (Phase 2 requise pour Panoramax / Mapillary / Wikimedia). "
-                "Vue satellite recommandée pour vérification manuelle."
+                "Aucun provider d'imagerie street-level activé. Vue satellite recommandée pour vérification manuelle."
                 if not outcome.providers_queried
                 else f"Aucune photo street-level trouvée dans un rayon de {outcome.radius_used_m} m sur "
                 f"{', '.join(outcome.providers_queried)}. Bascule explicite sur la vue satellite de la zone."

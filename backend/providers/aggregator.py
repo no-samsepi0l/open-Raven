@@ -85,8 +85,8 @@ class StreetImageryAggregator:
         def sort_key(photo: StreetPhoto) -> tuple[int, float, float]:
             delta = azimuth_delta(photo.compass_angle_deg, preferred_azimuth_deg)
             photo.azimuth_delta_deg = delta
-            # Priorise l'imagerie street-level dédiée (Panoramax / Mapillary) avant Wikimedia Commons
-            provider_tier = 0 if photo.provider in ("panoramax", "mapillary") else 1
+            # Priorise l'imagerie street-level dédiée (Panoramax / KartaView / Mapillary) avant Wikimedia Commons
+            provider_tier = 0 if photo.provider in ("panoramax", "kartaview", "mapillary") else 1
             # Les panoramas 360° couvrent tous les azimuts
             angle_penalty = 0.0 if photo.is_panorama_360 else (delta if delta is not None else 90.0)
             return (provider_tier, photo.distance_m + angle_penalty * 0.6, photo.distance_m)

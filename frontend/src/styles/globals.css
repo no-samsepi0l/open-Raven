@@ -71,7 +71,12 @@
 }
 
 .raven-space-backdrop {
-  background-color: #000000;
+  background-color: #353535;
+}
+
+.raven-space-backdrop .maplibregl-map,
+.raven-space-backdrop .maplibregl-canvas {
+  background: transparent !important;
 }
 
 @keyframes ocean-pulse-ring {

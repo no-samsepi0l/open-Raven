@@ -87,6 +87,12 @@ class FinalizeRequest(BaseModel):
     candidate_id: str | None = None
 
 
+class ReverseSampleDecisionRequest(BaseModel):
+    """Confirmation ou rejet manuel par l'utilisateur d'un échantillon de recherche d'image inversée."""
+
+    decision: Literal["pending", "confirmed", "rejected"]
+
+
 class ModelsResponse(BaseModel):
     """Réponse de GET /api/models."""
 

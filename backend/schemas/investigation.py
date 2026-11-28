@@ -14,18 +14,34 @@ ClueCategory = Literal[
     "road_sign",
     "bollard",
     "utility_pole",
+    "street_furniture",
+    "drainage_curb",
     "architecture",
+    "building_fixture",
+    "reflection_interior",
     "road_marking",
+    "vehicle",
     "vegetation",
+    "soil_geology",
     "sun_shadow",
     "language_script",
     "business_sign",
     "transit",
     "landmark",
     "topography",
+    "atmosphere_camera",
     "other",
 ]
 
+EnvironmentType = Literal["urban", "suburban", "rural_village", "rural_road", "coastal", "mountain", "unknown"]
+UrbanScale = Literal[
+    "capital_metropolis",
+    "secondary_regional_city",
+    "small_town",
+    "village_hamlet",
+    "rural_road",
+    "unknown",
+]
 GeoZoneLevel = Literal["world", "continent", "country", "region", "city", "district", "street"]
 InvestigationStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 
@@ -108,8 +124,34 @@ class ExifMetadata(BaseModel):
     raw_tags: dict[str, str] = Field(default_factory=dict)
 
 
+class ClueFootprintZone(BaseModel):
+    """Zone géographique dans laquelle un élément observé (flore, sol, poteau, architecture...) est typique."""
+
+    label: str
+    center_lat: float = Field(ge=-90.0, le=90.0)
+    center_lng: float = Field(ge=-180.0, le=180.0)
+    radius_km: float = Field(ge=1.0, le=6000.0)
+    specificity_weight: float = Field(default=0.7, ge=0.1, le=1.0)
+
+
+class ClueConvergenceZone(BaseModel):
+    """Zone d'intersection mathématique où le maximum d'indices indépendants convergent simultanément."""
+
+    rank: int = Field(ge=1)
+    label: str
+    center_lat: float = Field(ge=-90.0, le=90.0)
+    center_lng: float = Field(ge=-180.0, le=180.0)
+    effective_radius_km: float = Field(ge=1.0)
+    convergence_score: float = Field(ge=0.0, le=1.0)
+    matched_clues_count: int = Field(ge=0)
+    total_zoned_clues: int = Field(ge=0)
+    matching_clue_ids: list[str] = Field(default_factory=list)
+    matching_clue_labels: list[str] = Field(default_factory=list)
+    contradicting_clue_labels: list[str] = Field(default_factory=list)
+
+
 class VisualClue(BaseModel):
-    """Indice visuel forensique structuré avec certitude et bounding box normalisée."""
+    """Indice visuel forensique structuré avec certitude, bounding box et empreintes géographiques."""
 
     id: str
     category: ClueCategory
@@ -119,29 +161,47 @@ class VisualClue(BaseModel):
     geo_implication: str
     confidence: float = Field(ge=0.0, le=1.0)
     bbox: BoundingBox | None = None
+    regional_zones: list[ClueFootprintZone] = Field(default_factory=list)
 
 
 class ForensicReport(BaseModel):
     """Sortie structurée de ForensicExtractorAgent."""
 
     summary: str
+    environment_type: EnvironmentType = "unknown"
+    urban_scale: UrbanScale = "unknown"
+    plausible_secondary_cities: list[str] = Field(default_factory=list)
+    franchise_or_chain_brands: list[str] = Field(default_factory=list)
+    anti_urban_bias_note: str | None = None
     estimated_hemisphere: Literal["north", "south", "unknown"] = "unknown"
     estimated_sun_azimuth_deg: float | None = None
     estimated_camera_heading_deg: float | None = None
+    road_azimuth_deg: float | None = None
+    road_curve_ahead: Literal["straight", "left", "right", "unknown"] = "unknown"
+    horizon_max_angle_deg: float | None = None
+    horizon_profile_shape: str | None = None
     driving_side: Literal["left", "right", "unknown"] = "unknown"
     detected_languages: list[str] = Field(default_factory=list)
     ocr_strings: list[str] = Field(default_factory=list)
     clues: list[VisualClue] = Field(default_factory=list)
+    convergence_zones: list[ClueConvergenceZone] = Field(default_factory=list)
     initial_region_hints: list[str] = Field(default_factory=list)
     model_used: str
 
 
 class WebSearchRecord(BaseModel):
-    """Trace d'une requête de recherche Web OSINT."""
+    """Trace d'une requête de recherche Web ou d'image inversée OSINT."""
 
     id: str
     cycle: int
-    source: Literal["duckduckgo", "wikipedia", "wikidata", "google_grounding"]
+    source: Literal[
+        "duckduckgo",
+        "wikipedia",
+        "wikidata",
+        "google_grounding",
+        "reverse_image",
+        "dem_horizon",
+    ]
     query: str
     result_count: int
     snippets: list[dict[str, str]] = Field(default_factory=list)
@@ -191,14 +251,24 @@ class GeoCandidate(BaseModel):
     prior_confidence: float = Field(ge=0.0, le=1.0)
     rationale: str
     supporting_clues: list[str] = Field(default_factory=list)
-    source: Literal["exif_gps", "overpass", "nominatim", "web_search", "visual_reasoning"] = "visual_reasoning"
+    source: Literal[
+        "exif_gps",
+        "overpass",
+        "nominatim",
+        "web_search",
+        "reverse_image_95",
+        "zone_intersection",
+        "road_geometry",
+        "dem_horizon",
+        "visual_reasoning",
+    ] = "visual_reasoning"
 
 
 class StreetPhoto(BaseModel):
-    """Photo street-level issue d'un StreetImageryProvider (servie par ID interne)."""
+    """Photo street-level ou orthophoto aérienne centrée (servie par ID interne)."""
 
     id: str
-    provider: Literal["panoramax", "mapillary", "wikimedia", "google_street_view"]
+    provider: Literal["panoramax", "kartaview", "mapillary", "wikimedia", "esri_aerial", "google_street_view"]
     image_url: str
     proxy_url: str | None = Field(
         default=None,
@@ -241,6 +311,26 @@ class CycleCritique(BaseModel):
     rejected_candidates: list[str] = Field(default_factory=list)
     failure_reasons: list[str] = Field(default_factory=list)
     refinement_directives: list[str] = Field(default_factory=list)
+
+
+class ReverseImageSample(BaseModel):
+    """Échantillon visuel issu de la recherche inversée, trié par score IA et confirmable par l'utilisateur."""
+
+    id: str
+    cycle: int = 1
+    source: str
+    title: str
+    page_url: str
+    image_url: str
+    proxy_url: str | None = None
+    crop_proxy_url: str | None = None
+    extracted_location: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    similarity_score: int = Field(default=0, ge=0, le=100)
+    is_exact_match_95: bool = False
+    ai_rationale: str = ""
+    user_decision: Literal["pending", "confirmed", "rejected"] = "pending"
 
 
 class ExcludedLocation(BaseModel):
@@ -303,6 +393,7 @@ class InvestigationState(BaseModel):
     overpass_queries: list[OverpassQueryRecord] = Field(default_factory=list)
     candidates: list[GeoCandidate] = Field(default_factory=list)
     verifications: list[VisualVerificationResult] = Field(default_factory=list)
+    reverse_image_samples: list[ReverseImageSample] = Field(default_factory=list)
     critiques: list[CycleCritique] = Field(default_factory=list)
     excluded_locations: list[ExcludedLocation] = Field(default_factory=list)
     is_final_locked: bool = False

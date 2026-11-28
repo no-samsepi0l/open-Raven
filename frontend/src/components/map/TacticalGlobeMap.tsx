@@ -7,12 +7,15 @@ import type {
   GeoZone,
   InvestigationStatus,
   ModelConfigOverride,
+  ReverseImageSample,
   ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
 import { CenterWorkflowOverlay } from "./CenterWorkflowOverlay";
 import { MapHudOverlay } from "./MapHudOverlay";
+import { OceanIrStarfieldCanvas } from "./OceanIrStarfieldCanvas";
 import { buildGeodesicCircleGeoJson, loadRavenMapStyle, type MapBaseMode } from "./mapStyles";
+import { createOceanIrAtmosphereLayer, type OceanIrAtmosphereLayer } from "./oceanIrAtmosphereLayer";
 
 interface TacticalGlobeMapProps {
   hasPendingFile: boolean;
@@ -30,12 +33,14 @@ interface TacticalGlobeMapProps {
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedCandidateId: string | null;
   defaultThinking: ThinkingLevel;
   defaultTimeBudget: number | null;
   baseOverride: ModelConfigOverride;
   onSelectCandidate: (candidateId: string) => void;
+  onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
   onRunNextCycle: (payload: DrilldownPayload) => void;
   onRetryCycle: (override: ModelConfigOverride) => void;
@@ -91,12 +96,14 @@ export function TacticalGlobeMap({
   zoneHistory,
   candidates,
   verifications,
+  reverseSamples,
   verdict,
   selectedCandidateId,
   defaultThinking,
   defaultTimeBudget,
   baseOverride,
   onSelectCandidate,
+  onDecideReverseSample,
   onStartCycle1,
   onRunNextCycle,
   onRetryCycle,
@@ -106,6 +113,7 @@ export function TacticalGlobeMap({
 }: TacticalGlobeMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const atmosphereLayerRef = useRef<OceanIrAtmosphereLayer | null>(null);
   const markersRef = useRef<maplibregl.Marker[]>([]);
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
   const userInteractedRef = useRef<boolean>(false);
@@ -114,7 +122,7 @@ export function TacticalGlobeMap({
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
-  const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 12.0, zoom: 1.55, pitch: 20 });
+  const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8 });
 
   const latestCycleCandidates = useMemo(() => {
     if (candidates.length === 0) return [];
@@ -145,16 +153,26 @@ export function TacticalGlobeMap({
       const map = new maplibregl.Map({
         container: mapContainerRef.current,
         style,
-        center: [12.0, 24.0],
+        center: [18.0, 24.0],
         zoom: 1.55,
-        pitch: 20,
+        pitch: 8,
         bearing: 0,
         maxPitch: 70,
-        canvasContextAttributes: { antialias: true },
+        canvasContextAttributes: { antialias: true, alpha: true },
         attributionControl: { compact: true },
       });
 
       map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
+
+      const mountOceanIrAtmosphere = () => {
+        if (map.getLayer("oceanir-globe-lighting")) return;
+        const atmosphereLayer = createOceanIrAtmosphereLayer();
+        atmosphereLayerRef.current = atmosphereLayer;
+        const styleLayers = map.getStyle()?.layers ?? [];
+        const firstSymbolId = styleLayers.find((l) => l.type === "symbol")?.id;
+        const beforeId = firstSymbolId ?? (map.getLayer("search-zone-active-fill") ? "search-zone-active-fill" : undefined);
+        map.addLayer(atmosphereLayer, beforeId);
+      };
 
       const stopIdleSpin = () => {
         userInteractedRef.current = true;
@@ -175,10 +193,12 @@ export function TacticalGlobeMap({
 
       map.on("style.load", () => {
         map.setProjection({ type: "globe" });
+        mountOceanIrAtmosphere();
       });
 
       map.on("load", () => {
         map.setProjection({ type: "globe" });
+        mountOceanIrAtmosphere();
         setMapReady(true);
       });
 
@@ -195,6 +215,7 @@ export function TacticalGlobeMap({
       ro?.disconnect();
       markersRef.current.forEach((m) => m.remove());
       targetMarkerRef.current?.remove();
+      atmosphereLayerRef.current = null;
       mapRef.current?.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -232,6 +253,7 @@ export function TacticalGlobeMap({
     if (map.getLayer("esri-satellite-layer")) {
       map.setLayoutProperty("esri-satellite-layer", "visibility", isSat ? "visible" : "none");
     }
+    atmosphereLayerRef.current?.setSatelliteMode(isSat);
   }, [baseMode, mapReady]);
 
   // 4. Bascule Globe 3D <-> Plan 2D
@@ -381,7 +403,13 @@ export function TacticalGlobeMap({
 
   return (
     <section className="raven-space-backdrop relative flex-1 min-w-0 h-full overflow-hidden">
-      <div ref={mapContainerRef} className="h-full w-full" />
+      <OceanIrStarfieldCanvas
+        lng={cameraHud.lng}
+        lat={cameraHud.lat}
+        zoom={cameraHud.zoom}
+        isGlobe={isGlobe}
+      />
+      <div ref={mapContainerRef} className="relative z-10 h-full w-full" />
 
       <CenterWorkflowOverlay
         hasPendingFile={hasPendingFile}
@@ -398,12 +426,14 @@ export function TacticalGlobeMap({
         errorMessage={errorMessage}
         candidates={candidates}
         verifications={verifications}
+        reverseSamples={reverseSamples}
         verdict={verdict}
         selectedCandidateId={selectedCandidateId}
         defaultThinking={defaultThinking}
         defaultTimeBudget={defaultTimeBudget}
         baseOverride={baseOverride}
         onSelectCandidate={onSelectCandidate}
+        onDecideReverseSample={onDecideReverseSample}
         onStartCycle1={onStartCycle1}
         onRunNextCycle={onRunNextCycle}
         onRetryCycle={onRetryCycle}

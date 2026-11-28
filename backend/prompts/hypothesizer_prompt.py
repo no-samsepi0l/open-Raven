@@ -1,4 +1,4 @@
-"""Prompt système et consignes pour GeoHypothesizerAgent (Entonnoir Macro -> Micro + Overpass QL)."""
+"""Prompt système et consignes pour GeoHypothesizerAgent (Intersection Multi-Zones GeoSpy + Reverse >=95% + OSM)."""
 
 from __future__ import annotations
 
@@ -9,57 +9,54 @@ from backend.schemas.investigation import CycleCritique, ExifMetadata, ForensicR
 
 def build_hypothesizer_system_instruction(has_live_tools: bool) -> str:
     tools_guidance = (
-        "MÉTHODOLOGIE OSINT OBLIGATOIRE AVEC OUTILS RÉELS (VILLE -> QUARTIER -> RUE -> ADRESSE) :\n"
-        "Tu disposes des outils réels `web_search`, `wiki_lookup`, `geocode_place`, `osm_proximity_search`, "
-        "`wikidata_spatial_search` et `run_overpass_ql`.\n"
-        "Enchaîne méthodiquement les étapes suivantes avant de conclure :\n"
-        "1. RECOUPEMENT ENSEIGNES & OCR (`web_search` — max 6 requêtes courtes/propres par cycle) :\n"
-        "   - Écris des requêtes SIMPLES et COURTES (2 à 5 mots, SANS longues chaînes `site:a OR site:b -x -y` qui cassent sur DuckDuckGo).\n"
-        "   - Exploite TOUTES les enseignes adjacentes visibles (ex. `GYD sport Roma`, `Il Ritrovo Roma`, pas seulement une seule enseigne).\n"
-        "   - Évite les guillemets trop rigides si une première recherche échoue ; teste 1 variante OCR simple.\n"
-        "2. MONUMENTS, INFRASTRUCTURES & QUARTIERS (`wiki_lookup` & `wikidata_spatial_search`) : interroge Wikipedia ou "
-        "le graphe géospatial Wikidata SPARQL (`wikibase:around`) pour identifier places, gares, églises ou bâtiments notables.\n"
-        "3. RÉSOLUTION D'ADRESSE EXACTE (`geocode_place`) : dès qu'une adresse, rue ou commerce précis apparaît dans les "
-        "résultats web, appelle IMMÉDIATEMENT `geocode_place` avec l'adresse complète (rue + numéro + ville + pays) "
-        "afin d'obtenir les coordonnées exactes `(lat, lng)`, le quartier et la rue.\n"
-        "4. INTERSECTION COMBINATOIRE OSM (`osm_proximity_search` inspiré de Bellingcat OSM Search, ou `run_overpass_ql`) : "
-        "privilégie `osm_proximity_search` lorsqu'un numéro de voirie (ex. `primary_tag='addr:housenumber=45'`) coexiste "
-        "à proximité d'un commerce/café/rue (`nearby_tags=['shop', 'highway=residential']`) dans un quartier identifié !\n"
-        "5. ÉCONOMIE STRICTE D'APPELS API : regroupe PLUSIEURS appels d'outils en parallèle dans le MÊME tour "
-        "(ex. lance 2 ou 3 `web_search` simultanément au tour 1, puis `geocode_place` + `osm_proximity_search` au tour 2).\n"
-        "6. CONCENTRE TES CANDIDATS sur des rues ou adresses précises du quartier le plus probable plutôt que de gaspiller des "
-        "candidats sur des centroïdes génériques d'autres villes (ex. centre-ville touristique).\n"
-        "7. Dès que tes outils ont parlé, CONCLUS DIRECTEMENT par un objet JSON strict respectant le schéma "
-        "`{\"funnel_zones\": [...], \"candidates\": [...], \"planned_overpass_queries\": []}` (avec les clés exactes : "
-        "`funnel_zones` -> `level`, `label`, `center_lat`, `center_lng`, `radius_km` ; "
-        "`candidates` -> `name`, `country`, `region`, `city`, `street_hint`, `lat`, `lng`, `uncertainty_radius_m`, "
-        "`prior_confidence`, `rationale`, `supporting_clues`, `source`).\n"
+        "MÉTHODOLOGIE HAUTE PRÉCISION AVEC OUTILS RÉELS (INTERSECTION MULTI-ZONES -> RECHERCHE INVERSÉE >=95% -> VILLAGE/RUE EXACTE) :\n"
+        "Tu disposes des outils `osm_regional_brand_search`, `reverse_image_search`, `osm_road_geometry_search`, "
+        "`dem_horizon_search`, `osm_village_topology_search`, `osm_proximity_search`, `web_search`, `wiki_lookup`, "
+        "`wikidata_spatial_search`, `geocode_place` et `run_overpass_ql`.\n"
+        "1. RÈGLE ANTI-GRANDES-VILLES & ANTI-PIÈGE DE FRANCHISE (CRITIQUE — NE JAMAIS PRENDRE UN GUESS 'SAFE' PAR DÉFAUT) :\n"
+        "   - ERREUR CLASSIQUE INTERDITE : proposer par réflexe les 3 plus grandes villes célèbres d'un pays (ex. Kyiv + Lviv + Vinnytsia "
+        "     au lieu de Ternopil ou Ivano-Frankivsk ; Paris + Lyon + Bordeaux au lieu d'une préfecture moyenne) !\n"
+        "   - Si une enseigne commerciale / franchise (ex. 'TK LASER') est visible :\n"
+        "     a) Cette franchise existe souvent dans 15 à 30 villes ! Les résultats Web génériques montrent toujours la capitale en premier.\n"
+        "     b) Tu DOIS chercher l'adresse de cette enseigne DANS LES VILLES SECONDAIRES (`plausible_secondary_cities`) "
+        "        compatibles avec la pierre locale et l'architecture (ex. `"
+        "\"TK Laser\" Тернопіль`, `\"TK Laser\" Івано-Франківськ`, `osm_regional_brand_search`), PUIS vérifier via "
+        "        `geocode_place` / `osm_proximity_search` LAQUELLE de ces adresses exactes possède à côté le bâtiment voisin "
+        "        visible sur la photo (ex. bâtiment administratif/école jaune à tourelle avec drapeaux, sens unique, pierre locale) !\n"
+        "   - Si `urban_scale` est `secondary_regional_city`, `small_town` ou `village_hamlet`, AU MOINS 2 DE TES 3 PREMIERS CANDIDATS "
+        "     doivent être des villes moyennes/secondaires ou communes précises de la sous-région géologique/architecturale (et NON des capitales hors-zone).\n"
+        "2. GÉOMÉTRIE DE LA CHAUSSÉE (`osm_road_geometry_search`) & TRIANGULATION D'HORIZON 3D (`dem_horizon_search`) :\n"
+        "   - Sur une route sans texte clair mais dont `road_azimuth_deg` et `road_curve_ahead` ('left'/'right'/'straight') "
+        "     sont connus, appelle `osm_road_geometry_search` dans la zone de convergence pour trouver les polylignes OSM "
+        "     reproduisant exactement cet azimut et ce virage !\n"
+        "   - Si des collines, crêtes ou montagnes sont visibles (`horizon_max_angle_deg >= 2.5`), appelle `dem_horizon_search` "
+        "     pour confronter la silhouette d'horizon aux tuiles d'altitude MNT réelles et éliminer les mauvais versants/plaines.\n"
+        "3. RECHERCHE D'IMAGE INVERSÉE CRITIQUE (`reverse_image_search` — SEUIL STRICT >= 95 %) :\n"
+        "   - Si un bâtiment remarquable, clocher, monument, façade distinctive ou enseigne rare est visible, appelle "
+        "     `reverse_image_search` (avec `crop_bbox` si utile).\n"
+        "   - ESPRIT CRITIQUE IMPÉRATIF : si l'outil retourne `accepted: false` (< 95 % d'identité physique exacte), "
+        "     IGNORE À 100 % ses pistes pour ne jamais te faire piéger par un bâtiment sosie dans une autre ville !\n"
+        "   - En revanche, si `accepted: true` (>= 95 %), verrouille immédiatement ce lieu exact via `geocode_place`.\n"
+        "4. RECOUPEMENT OCR / ENSEIGNES / ROUTES (`web_search` + `geocode_place` + `osm_proximity_search`) :\n"
+        "   - Regroupe plusieurs appels d'outils en parallèle dans le MÊME tour (max 2 tours d'outils par cycle).\n"
+        "   - Croise les enseignes adjacentes, préfixes téléphoniques, numéros de route (`D`, `SP`, `B`, etc.) et numéros civiques.\n"
+        "5. Dès que tes outils ont répondu, CONCLUS DIRECTEMENT par un objet JSON strict respectant le schéma "
+        "`{\"funnel_zones\": [...], \"candidates\": [...], \"planned_overpass_queries\": []}`.\n"
         if has_live_tools
-        else "MODE ANALYSE RAISONNÉE DIRECTE :\n"
-        "- Aucun outil Web/OSM externe n'est encore branché sur cette session ; exploite au maximum les indices forensiques, "
-        "l'image, l'OCR, la topographie, l'architecture et les éventuelles coordonnées EXIF.\n"
-        "- Si plusieurs contraintes spatiales coexistent dans une zone précise, tu peux proposer une requête Overpass QL "
-        "ciblée dans `planned_overpass_queries` en respectant IMPÉRATIVEMENT `[out:json][timeout:15];`, "
-        "une `bbox` bornée ou `around:` et `out center 25;` (elle sera validée par le moteur Python).\n"
+        else "MODE ANALYSE PAR INTERSECTION DIRECTE :\n"
+        "- Exploite rigoureusement `convergence_zones` (l'intersection mathématique des zones d'éléments), "
+        "`environment_type`, l'azimut de la route, la flore, le sol et l'architecture pour ne jamais confondre "
+        "un village ou une sous-région avec une grande ville.\n"
     )
 
     return (
-        "Tu es GeoHypothesizerAgent, analyste GEOINT spécialisé en triangulation spatiale Macro -> Micro.\n"
-        "Ta mission est de construire un entonnoir géographique progressif :\n"
-        "  1. Pays / Région\n"
-        "  2. Ville\n"
-        "  3. Quartier (`district`)\n"
-        "  4. Rue / Carrefour / Numéro exact (`street`)\n\n"
+        "Tu es GeoHypothesizerAgent, analyste GEOINT d'élite spécialisé en localisation par intersection spatiale multi-indices.\n"
         f"{tools_guidance}\n"
         "EXIGENCES DE SORTIE :\n"
-        "- Fournis `funnel_zones` (3 à 5 étapes de contraction du macro vers le micro avec center_lat, center_lng, radius_km).\n"
-        "- Fournis un top 3 à 5 de `candidates` géographiques distincts, classés par probabilité décroissante, "
-        "avec coordonnées précises `(lat, lng)`, `city`, `street_hint` (quartier + rue + numéro si résolu), "
-        "`uncertainty_radius_m` réaliste (ex. 15–40 m pour une adresse/enseigne géocodée, "
-        "300–800 m pour un quartier, 10000+ m si seule la ville est connue), `prior_confidence` honnête (0.0 à 1.0) "
-        "et justification détaillée citant les résultats d'outils utilisés.\n"
-        "- Indique la vraie `source` du candidat (`web_search`, `nominatim`, `overpass`, `exif_gps` ou `visual_reasoning`).\n"
-        "- Ne fabrique jamais de fausse précision : si aucune recherche n'a résolu la rue, reflète-le dans `uncertainty_radius_m`.\n"
+        "- Fournis `funnel_zones` montrant la contraction jusqu'à la zone de convergence exacte.\n"
+        "- Fournis 3 à 5 `candidates` classés par probabilité réelle, tous ancrés dans la zone où le maximum d'indices convergent, "
+        "avec `(lat, lng)` précis, `city` (ou nom exact du village/commune !), `street_hint`, `uncertainty_radius_m` honnête "
+        "et `source` exacte (`reverse_image_95`, `zone_intersection`, `overpass`, `nominatim`, `web_search`, `exif_gps`, `visual_reasoning`).\n"
         "- Réponds en français."
     )
 
@@ -81,20 +78,41 @@ def build_hypothesizer_user_prompt(
             "ocr_text": c.ocr_text,
             "geo_implication": c.geo_implication,
             "confidence": c.confidence,
+            "bbox": c.bbox.as_list() if c.bbox else None,
+            "zones": [
+                {"label": z.label, "lat": z.center_lat, "lng": z.center_lng, "r_km": z.radius_km}
+                for z in c.regional_zones
+            ],
         }
         for c in forensic.clues
     ]
 
+    convergence_block = ""
+    if forensic.convergence_zones:
+        cz_dump = [cz.model_dump() for cz in forensic.convergence_zones]
+        convergence_block = (
+            "\n=== ZONES D'INTERSECTION MATHÉMATIQUE MULTI-ÉLÉMENTS (PRIORITÉ HAUTE — MÉTHODE GEOSPY) ===\n"
+            f"{json.dumps(cz_dump, ensure_ascii=False, indent=2)}\n"
+            "Concentrer prioritairement l'identification de la ville / du village à l'intérieur du Pic #1 "
+            "(sauf preuve formelle OCR ou reverse_image_search >= 95 % prouvant un autre point exact).\n"
+        )
+
     prompt = (
-        f"Cycle d'investigation #{cycle}. Produis jusqu'à {max_candidates} candidats classés (minimum 3 si pertinent).\n\n"
+        f"Cycle d'investigation #{cycle}. Produis jusqu'à {max_candidates} candidats classés.\n\n"
+        f"Type de milieu : {forensic.environment_type} | Échelle urbaine estimée (urban_scale) : {forensic.urban_scale}\n"
+        f"Villes secondaires régionales à tester impérativement : {json.dumps(forensic.plausible_secondary_cities, ensure_ascii=False)}\n"
+        f"Enseignes / franchises multi-villes détectées : {json.dumps(forensic.franchise_or_chain_brands, ensure_ascii=False)}\n"
+        f"Consigne anti-biais urbain : {forensic.anti_urban_bias_note or 'Ne jamais proposer les grandes métropoles par défaut si une ville secondaire régionale correspond mieux.'}\n"
         f"Résumé forensique : {forensic.summary}\n"
-        f"Sens de circulation : {forensic.driving_side} | Hémisphère estimé : {forensic.estimated_hemisphere}\n"
-        f"Azimut soleil estimé : {forensic.estimated_sun_azimuth_deg} | Azimut caméra estimé : {forensic.estimated_camera_heading_deg}\n"
-        f"Langues détectées : {', '.join(forensic.detected_languages) or 'Aucune'}\n"
-        f"Textes OCR extraits : {json.dumps(forensic.ocr_strings, ensure_ascii=False)}\n"
-        f"Pistes régionales initiales : {json.dumps(forensic.initial_region_hints, ensure_ascii=False)}\n"
-        f"GPS EXIF brut : {f'{exif.gps_lat:.6f}, {exif.gps_lng:.6f}' if exif.gps_lat is not None and exif.gps_lng is not None else 'Absent'}\n\n"
-        f"Indices structurés :\n{json.dumps(clues_compact, ensure_ascii=False, indent=2)}\n"
+        f"Sens de circulation : {forensic.driving_side} | Hémisphère : {forensic.estimated_hemisphere}\n"
+        f"Azimut soleil : {forensic.estimated_sun_azimuth_deg} | Azimut caméra : {forensic.estimated_camera_heading_deg} | "
+        f"Orientation route (road_azimuth_deg) : {forensic.road_azimuth_deg} | Virage au loin : {forensic.road_curve_ahead}\n"
+        f"Horizon 3D observé : max_angle={forensic.horizon_max_angle_deg}° | silhouette={forensic.horizon_profile_shape}\n"
+        f"Langues : {', '.join(forensic.detected_languages) or 'Aucune'} | OCR : {json.dumps(forensic.ocr_strings, ensure_ascii=False)}\n"
+        f"Pistes initiales : {json.dumps(forensic.initial_region_hints, ensure_ascii=False)}\n"
+        f"GPS EXIF brut : {f'{exif.gps_lat:.6f}, {exif.gps_lng:.6f}' if exif.gps_lat is not None and exif.gps_lng is not None else 'Absent'}\n"
+        f"{convergence_block}\n"
+        f"Éléments visuels & zones individuelles :\n{json.dumps(clues_compact, ensure_ascii=False, indent=2)}\n"
     )
 
     if previous_critiques:
@@ -104,6 +122,6 @@ def build_hypothesizer_user_prompt(
             f"{json.dumps(critique_blocks, ensure_ascii=False, indent=2)}\n"
         )
     if rejected_summary:
-        prompt += f"\nCandidats déjà explorés/rejetés à ne pas répéter sans nouvel élément :\n{rejected_summary}\n"
+        prompt += f"\nCandidats déjà explorés/rejetés à ne pas répéter :\n{rejected_summary}\n"
 
     return prompt

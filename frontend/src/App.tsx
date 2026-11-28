@@ -18,6 +18,7 @@ export function App() {
     runNextCycle,
     retryCycle,
     dismissWorkflowError,
+    setReverseSampleDecision,
     lockFinalResult,
     cancel,
     selectedClueId,
@@ -85,12 +86,14 @@ export function App() {
           zoneHistory={state.zoneHistory}
           candidates={state.candidates}
           verifications={state.verifications}
+          reverseSamples={state.reverseSamples}
           verdict={state.verdict}
           selectedCandidateId={selectedCandidateId}
           defaultThinking={config.thinking_level}
           defaultTimeBudget={config.time_budget_seconds}
           baseOverride={toOverridePayload()}
           onSelectCandidate={setSelectedCandidateId}
+          onDecideReverseSample={(id, dec) => void setReverseSampleDecision(id, dec)}
           onStartCycle1={(ov) => void launchCycle1(ov)}
           onRunNextCycle={(payload) => void runNextCycle(payload)}
           onRetryCycle={(ov) => void retryCycle(ov)}
@@ -110,19 +113,19 @@ export function App() {
             <div style={{ width: rightWidth }} className="h-full shrink-0">
               <FeedAndComparePanel
                 status={state.status}
+                currentCycle={state.currentCycle}
                 events={state.feedEvents}
                 targetImageUrl={state.imageUrl}
+                zoneHistory={state.zoneHistory}
                 candidates={state.candidates}
                 verifications={state.verifications}
+                reverseSamples={state.reverseSamples}
                 verdict={state.verdict}
                 selectedClueId={selectedClueId}
                 selectedCandidateId={selectedCandidateId}
-                defaultThinking={config.thinking_level}
-                defaultTimeBudget={config.time_budget_seconds}
-                modelOverride={toOverridePayload()}
                 onSelectClue={setSelectedClueId}
                 onSelectCandidate={setSelectedCandidateId}
-                onDrilldown={(payload) => void runNextCycle(payload)}
+                onDecideReverseSample={(id, dec) => void setReverseSampleDecision(id, dec)}
               />
             </div>
           </>

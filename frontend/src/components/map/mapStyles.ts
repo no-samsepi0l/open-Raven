@@ -3,18 +3,33 @@ import { MAP_TILE_SOURCES } from "../../config";
 
 export type MapBaseMode = "dark" | "satellite";
 
-const PURE_BLACK_SKY: StyleSpecification["sky"] = {
-  "sky-color": "#000000",
-  "horizon-color": "#000000",
-  "fog-color": "#000000",
+/**
+ * Ciel MapLibre transparent (`alpha: 0` + `atmosphere-blend: 0`) afin que :
+ * 1. Le canevas stellaire `#353535` (OceanIR) brille avec une netteté parfaite derrière le globe.
+ * 2. L'atmosphère Rayleigh bleue native de MapLibre soit désactivée au profit de notre shader monochrome OceanIR.
+ */
+const OCEAN_IR_TRANSPARENT_SKY: StyleSpecification["sky"] = {
+  "sky-color": "rgba(0, 0, 0, 0)",
+  "horizon-color": "rgba(0, 0, 0, 0)",
+  "fog-color": "rgba(0, 0, 0, 0)",
   "sky-horizon-blend": 0,
   "horizon-fog-blend": 0,
   "fog-ground-blend": 0,
   "atmosphere-blend": 0,
 };
 
+/**
+ * Éclairage directionnel haut-gauche (315° NO) aligné sur le shader du globe OceanIR
+ * pour illuminer de manière cohérente les bâtiments 3D extrudés à fort zoom.
+ */
+const OCEAN_IR_DIRECTIONAL_LIGHT: StyleSpecification["light"] = {
+  anchor: "viewport",
+  color: "#e4e4e7",
+  intensity: 0.48,
+  position: [1.35, 315, 38],
+};
+
 const HIDDEN_CLUTTER_LAYERS = new Set([
-  "water_name",
   "place_other",
   "place_village",
   "place_suburb",
@@ -23,6 +38,42 @@ const HIDDEN_CLUTTER_LAYERS = new Set([
   "road_oneway_opposite",
   "highway_name_motorway",
 ]);
+
+function buildOceanIrMacroLabelsGeoJson(): GeoJSON.FeatureCollection {
+  const continents: Array<{ name: string; coords: [number, number] }> = [
+    { name: "EUROPE", coords: [16.5, 49.5] },
+    { name: "AFRICA", coords: [19.5, 5.5] },
+    { name: "ASIA", coords: [88.0, 48.0] },
+    { name: "NORTH AMERICA", coords: [-101.0, 44.0] },
+    { name: "SOUTH AMERICA", coords: [-58.0, -14.0] },
+    { name: "OCEANIA", coords: [134.5, -24.5] },
+  ];
+
+  const oceans: Array<{ name: string; coords: [number, number] }> = [
+    { name: "North\nAtlantic\nOcean", coords: [-37.0, 32.0] },
+    { name: "South\nAtlantic\nOcean", coords: [-19.0, -24.0] },
+    { name: "Indian\nOcean", coords: [77.0, -21.0] },
+    { name: "North\nPacific\nOcean", coords: [-152.0, 26.0] },
+    { name: "South\nPacific\nOcean", coords: [-128.0, -25.0] },
+    { name: "Arctic Ocean", coords: [12.0, 79.0] },
+  ];
+
+  return {
+    type: "FeatureCollection",
+    features: [
+      ...continents.map((c) => ({
+        type: "Feature" as const,
+        properties: { kind: "continent", label: c.name },
+        geometry: { type: "Point" as const, coordinates: c.coords },
+      })),
+      ...oceans.map((o) => ({
+        type: "Feature" as const,
+        properties: { kind: "ocean", label: o.name },
+        geometry: { type: "Point" as const, coordinates: o.coords },
+      })),
+    ],
+  };
+}
 
 export function buildGraticuleGeoJson(): GeoJSON.FeatureCollection {
   const features: GeoJSON.Feature[] = [];
@@ -114,9 +165,9 @@ function buildOverlayLayers(): LayerSpecification[] {
       type: "line",
       source: "graticule",
       paint: {
-        "line-color": "#d4d4d8",
+        "line-color": "#a1a1aa",
         "line-width": 0.4,
-        "line-opacity": ["interpolate", ["linear"], ["zoom"], 0, 0.06, 4, 0.02, 6, 0],
+        "line-opacity": 0,
       },
     },
     {
@@ -144,94 +195,174 @@ function buildOverlayLayers(): LayerSpecification[] {
   ];
 }
 
+function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): LayerSpecification[] {
+  return [
+    {
+      id: "oceanir-continent-labels",
+      type: "symbol",
+      source: "oceanir-macro-labels",
+      filter: ["==", ["get", "kind"], "continent"],
+      minzoom: 0.7,
+      maxzoom: 4.4,
+      layout: {
+        "text-field": ["get", "label"],
+        "text-font": regularFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 1, 10.5, 3.5, 13],
+        "text-letter-spacing": 0.16,
+        "text-transform": "uppercase",
+        "text-allow-overlap": false,
+      },
+      paint: {
+        "text-color": "#737373",
+        "text-halo-color": "#181818",
+        "text-halo-width": 1.2,
+        "text-opacity": ["interpolate", ["linear"], ["zoom"], 0.8, 0.85, 3.8, 0.65, 4.4, 0],
+      },
+    },
+    {
+      id: "oceanir-ocean-labels",
+      type: "symbol",
+      source: "oceanir-macro-labels",
+      filter: ["==", ["get", "kind"], "ocean"],
+      minzoom: 0.7,
+      maxzoom: 4.6,
+      layout: {
+        "text-field": ["get", "label"],
+        "text-font": italicFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 1, 10.5, 3.5, 12.5],
+        "text-letter-spacing": 0.12,
+        "text-line-height": 1.28,
+        "text-justify": "center",
+        "text-allow-overlap": false,
+      },
+      paint: {
+        "text-color": "#8c8c8c",
+        "text-halo-color": "#090909",
+        "text-halo-width": 1.25,
+        "text-opacity": ["interpolate", ["linear"], ["zoom"], 0.8, 0.9, 3.9, 0.7, 4.6, 0],
+      },
+    },
+  ];
+}
+
 /**
- * Style OceanIR Monochrome Argenté & Noir profond (ZÉRO trait orange sur les routes !).
+ * Palette monochrome exacte OceanIR :
+ * - Continents mats #1e1e1e, Océans profonds #090909, Frontières nettes continues #686868,
+ * - Labels pays gris argenté #a3a3a3, ZÉRO trait orange ni frontière maritime parasite.
  */
 function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecification | null {
   const id = layer.id;
-  if (HIDDEN_CLUTTER_LAYERS.has(id)) {
+  if (
+    HIDDEN_CLUTTER_LAYERS.has(id) ||
+    id.startsWith("place_continent") ||
+    id.includes("maritime")
+  ) {
     return null;
   }
 
   if (layer.type === "background") {
-    return { ...layer, paint: { ...layer.paint, "background-color": "#0b0c0f" } };
+    return { ...layer, paint: { ...layer.paint, "background-color": "#1e1e1e" } };
   }
 
   if (layer.type === "fill") {
     if (id === "water") {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#020203" } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#090909" } };
     }
-    if (id.startsWith("landcover_") || id.startsWith("landuse_")) {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#0e1014", "fill-opacity": 0.55 } };
+    if (id.startsWith("landcover_") || id.startsWith("landuse_") || id.startsWith("park")) {
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#212121", "fill-opacity": 0.25 } };
     }
     if (id === "building") {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#14161b", "fill-opacity": 0.85 } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#262626", "fill-opacity": 0.85 } };
     }
     if (id.startsWith("aeroway") || id.startsWith("road_area")) {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#121318" } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#232323" } };
     }
   }
 
   if (layer.type === "line") {
     if (id === "waterway") {
-      return { ...layer, paint: { ...layer.paint, "line-color": "#050608" } };
+      return { ...layer, paint: { ...layer.paint, "line-color": "#0d0d0d" } };
     }
     if (id.startsWith("boundary_country")) {
+      const restPaint = { ...(layer.paint ?? {}) };
+      delete (restPaint as Record<string, unknown>)["line-dasharray"];
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#343844", "line-opacity": 0.85 },
+        minzoom: Math.min(layer.minzoom ?? 0.5, 0.5),
+        paint: {
+          ...restPaint,
+          "line-color": "#686868",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.75, 4, 1.0, 8, 1.4],
+          "line-opacity": ["interpolate", ["linear"], ["zoom"], 0.8, 0.78, 2, 0.9, 8, 0.92],
+        },
       };
     }
     if (id.startsWith("boundary_state")) {
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#191b22", "line-opacity": 0.5 },
+        minzoom: Math.max(layer.minzoom ?? 4.5, 4.5),
+        paint: { ...layer.paint, "line-color": "#303030", "line-opacity": 0.45 },
       };
     }
-    // Autoroutes & axes majeurs : gris acier / argenté discret (aucun orange !)
+    // Autoroutes & axes majeurs : gris neutre discret (aucun orange !)
     if (id.includes("motorway")) {
       const isCasing = id.includes("casing");
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": isCasing ? "#060709" : "#2f333e" },
+        paint: { ...layer.paint, "line-color": isCasing ? "#141414" : "#363636" },
       };
     }
     if (id.includes("highway_major")) {
       const isCasing = id.includes("casing");
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": isCasing ? "#060709" : "#23262f" },
+        paint: { ...layer.paint, "line-color": isCasing ? "#141414" : "#2c2c2c" },
       };
     }
     if (id.includes("highway_minor") || id.includes("highway_path") || id.includes("aeroway")) {
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#171920" },
+        paint: { ...layer.paint, "line-color": "#252525" },
       };
     }
     if (id.startsWith("railway")) {
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#1c1f27" },
+        paint: { ...layer.paint, "line-color": "#2a2a2a" },
       };
     }
   }
 
   if (layer.type === "symbol") {
+    if (id.startsWith("water_name")) {
+      return {
+        ...layer,
+        minzoom: Math.max(layer.minzoom ?? 5, 5),
+        paint: {
+          ...layer.paint,
+          "text-color": "#808080",
+          "text-halo-color": "#090909",
+          "text-halo-width": 1.2,
+        },
+      };
+    }
+
     let minzoom = layer.minzoom;
-    if (id === "place_country_major") minzoom = 2.5;
-    else if (id === "place_country_minor" || id === "place_country_other") minzoom = 5.5;
-    else if (id === "place_city_large") minzoom = 4.8;
-    else if (id === "place_city") minzoom = 7.5;
-    else if (id === "place_town") minzoom = 11.5;
+    if (id === "place_country_major" || id === "place_country_1" || id === "place_country") minzoom = 1.3;
+    else if (id === "place_country_minor" || id === "place_country_other" || id === "place_country_2") minzoom = 2.6;
+    else if (id === "place_city_large" || id === "place_capital") minzoom = 4.8;
+    else if (id === "place_city") minzoom = 7.2;
+    else if (id === "place_town") minzoom = 11.2;
     else if (id === "highway_name_other") minzoom = 15.5;
 
     const textColor =
-      id.startsWith("place_country") || id === "place_city_large"
-        ? "#b4b8c2"
-        : id.startsWith("place_")
-          ? "#7c808b"
-          : "#5b5f69";
+      id.startsWith("place_country")
+        ? "#a3a3a3"
+        : id === "place_city_large" || id === "place_capital"
+          ? "#969696"
+          : id.startsWith("place_")
+            ? "#7d7d7d"
+            : "#666666";
 
     return {
       ...layer,
@@ -239,8 +370,8 @@ function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecificat
       paint: {
         ...layer.paint,
         "text-color": textColor,
-        "text-halo-color": "#000000",
-        "text-halo-width": 1.4,
+        "text-halo-color": "#141414",
+        "text-halo-width": 1.3,
       },
     };
   }
@@ -287,7 +418,8 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
   return {
     version: 8,
     projection: { type: "globe" },
-    sky: PURE_BLACK_SKY,
+    sky: OCEAN_IR_TRANSPARENT_SKY,
+    light: OCEAN_IR_DIRECTIONAL_LIGHT,
     sources: {
       "esri-dark-base": {
         type: "raster",
@@ -313,7 +445,7 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
       },
     },
     layers: [
-      { id: "obsidian-bg", type: "background", paint: { "background-color": "#000000" } },
+      { id: "obsidian-bg", type: "background", paint: { "background-color": "#1e1e1e" } },
       {
         id: "esri-dark-base-layer",
         type: "raster",
@@ -321,9 +453,9 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
         layout: { visibility: "visible" },
         paint: {
           "raster-brightness-min": 0.0,
-          "raster-brightness-max": 0.42,
-          "raster-contrast": 0.32,
-          "raster-saturation": -0.85,
+          "raster-brightness-max": 0.44,
+          "raster-contrast": 0.28,
+          "raster-saturation": -1.0,
         },
       },
       {
@@ -338,19 +470,40 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
   };
 }
 
+function extractStyleFonts(layers: LayerSpecification[]): { regular: string[]; italic: string[] } {
+  let regular: string[] | null = null;
+  let italic: string[] | null = null;
+
+  for (const layer of layers) {
+    if (layer.type !== "symbol" || !layer.layout) continue;
+    const raw = layer.layout["text-font"];
+    if (!Array.isArray(raw) || raw.length === 0 || typeof raw[0] !== "string") continue;
+    const fontArr = raw as string[];
+    const joined = fontArr.join(" ").toLowerCase();
+    if (!italic && joined.includes("italic")) {
+      italic = fontArr;
+    } else if (!regular) {
+      regular = fontArr;
+    }
+  }
+
+  const fallback = regular ?? italic ?? ["Noto Sans Regular"];
+  return { regular: regular ?? fallback, italic: italic ?? fallback };
+}
+
 export async function loadRavenMapStyle(): Promise<StyleSpecification> {
   try {
     const resp = await fetch(MAP_TILE_SOURCES.openFreeMapDarkStyle);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const baseStyle = (await resp.json()) as StyleSpecification;
 
+    const { regular, italic } = extractStyleFonts(baseStyle.layers || []);
+
     const tunedLayers: LayerSpecification[] = (baseStyle.layers || [])
       .map(restyleLayerToOceanIrSilver)
       .filter((l): l is LayerSpecification => l !== null);
 
-    const firstPlaceLabelIdx = tunedLayers.findIndex(
-      (l) => l.type === "symbol" && (l.id.startsWith("place") || l.id.startsWith("highway_name"))
-    );
+    const firstSymbolIdx = tunedLayers.findIndex((l) => l.type === "symbol");
 
     const buildings3D = build3DBuildingsLayer();
     const satelliteLayer: LayerSpecification = {
@@ -365,17 +518,22 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
     const hasOpenMapTiles = Boolean(baseStyle.sources && "openmaptiles" in baseStyle.sources);
     const insertLayers = hasOpenMapTiles ? [buildings3D, satelliteLayer] : [satelliteLayer];
 
-    if (firstPlaceLabelIdx >= 0) {
-      mergedLayers.splice(firstPlaceLabelIdx, 0, ...insertLayers);
+    if (firstSymbolIdx >= 0) {
+      mergedLayers.splice(firstSymbolIdx, 0, ...insertLayers);
     } else {
       mergedLayers.push(...insertLayers);
+    }
+
+    if (baseStyle.glyphs) {
+      mergedLayers.push(...buildMacroLabelLayers(regular, italic));
     }
     mergedLayers.push(...buildOverlayLayers());
 
     return {
       ...baseStyle,
       projection: { type: "globe" },
-      sky: PURE_BLACK_SKY,
+      sky: OCEAN_IR_TRANSPARENT_SKY,
+      light: OCEAN_IR_DIRECTIONAL_LIGHT,
       sources: {
         ...baseStyle.sources,
         "esri-satellite": {
@@ -384,6 +542,10 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
           tileSize: 256,
           attribution: "© Esri World Imagery",
           maxzoom: 19,
+        },
+        "oceanir-macro-labels": {
+          type: "geojson",
+          data: buildOceanIrMacroLabelsGeoJson(),
         },
         graticule: {
           type: "geojson",

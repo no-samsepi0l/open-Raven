@@ -395,3 +395,292 @@ async def test_google_search_grounding_429_auto_disables_grounding_and_succeeds_
     assert gw._grounding_quota_unavailable is True  # noqa: SLF001
 
 
+def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
+    """Vérifie que l'intersection multi-zones écarte une fausse capitale et que la recherche inversée bloque tout score < 95 %."""
+    from backend.providers.kartaview import KartaViewProvider
+    from backend.schemas.investigation import ClueFootprintZone, VisualClue
+    from backend.tools.reverse_image import (
+        _CandidateVisualHit,
+        _RawSingleMatchAudit,
+        filter_verified_reverse_matches,
+    )
+    from backend.tools.spatial_intersection import compute_clue_zone_intersections
+
+    # 1. Scénario Bergame / Préalpes lombardes vs faux positif Rome
+    clues = [
+        VisualClue(
+            id="c1",
+            category="architecture",
+            label="Briques cortina",
+            description="Façade italienne",
+            geo_implication="Italie centrale ou du Nord",
+            confidence=0.85,
+            regional_zones=[
+                ClueFootprintZone(label="Latium / Rome", center_lat=41.90, center_lng=12.49, radius_km=90, specificity_weight=0.6),
+                ClueFootprintZone(label="Lombardie Est", center_lat=45.69, center_lng=9.67, radius_km=110, specificity_weight=0.6),
+            ],
+        ),
+        VisualClue(
+            id="c2",
+            category="topography",
+            label="Piémont préalpin calcaire au Nord",
+            description="Relief préalpin abrupt",
+            geo_implication="Préalpes lombardes / vénitiennes",
+            confidence=0.92,
+            regional_zones=[
+                ClueFootprintZone(label="Préalpes Bergame-Brescia", center_lat=45.72, center_lng=9.70, radius_km=65, specificity_weight=0.95),
+            ],
+        ),
+        VisualClue(
+            id="c3",
+            category="vegetation",
+            label="Flore continentale humide préalpine",
+            description="Châtaigniers et épicéas bas",
+            geo_implication="Nord Italie",
+            confidence=0.82,
+            regional_zones=[
+                ClueFootprintZone(label="Arc préalpin italien", center_lat=45.75, center_lng=9.80, radius_km=140, specificity_weight=0.85),
+            ],
+        ),
+        VisualClue(
+            id="c4",
+            category="bollard",
+            label="Borne SP provinciale lombarde",
+            description="Délinéateur italien route provinciale",
+            geo_implication="Province de Bergame",
+            confidence=0.88,
+            regional_zones=[
+                ClueFootprintZone(label="Province de Bergame (BG)", center_lat=45.70, center_lng=9.68, radius_km=45, specificity_weight=0.95),
+            ],
+        ),
+    ]
+
+    hotspots = compute_clue_zone_intersections(clues, top_k=2)
+    assert len(hotspots) >= 1
+    top = hotspots[0]
+    assert top.matched_clues_count == 4
+    # Le pic #1 est bien centré sur Bergame (~45.7, ~9.7) et NON sur Rome (~41.9, ~12.5) !
+    assert 45.2 <= top.center_lat <= 46.2
+    assert 9.1 <= top.center_lng <= 10.3
+
+    # 2. Garde-fou strict >= 95 % sur la recherche d'image inversée
+    cands = [
+        _CandidateVisualHit(source="ddgs_images", title="Sosie Milan 91%", page_url="https://ex/1", image_url="https://ex/1.jpg"),
+        _CandidateVisualHit(source="wikimedia_commons", title="Église exacte Bergame", page_url="https://ex/2", image_url="https://ex/2.jpg", lat=45.704, lng=9.662),
+    ]
+    # Un match à 94 % doit être REJETÉ !
+    rejected_only, best_rej = filter_verified_reverse_matches(
+        cands,
+        [_RawSingleMatchAudit(candidate_number=1, is_exact_same_physical_place=True, identity_score=94)],
+    )
+    assert rejected_only == []
+    assert best_rej == 94
+
+    # Un match à 97 % avec is_exact_same_physical_place=True est ACCEPTÉ !
+    accepted, best_acc = filter_verified_reverse_matches(
+        cands,
+        [
+            _RawSingleMatchAudit(candidate_number=1, is_exact_same_physical_place=False, identity_score=88),
+            _RawSingleMatchAudit(candidate_number=2, is_exact_same_physical_place=True, identity_score=97, extracted_location_name="Città Alta, Bergamo"),
+        ],
+    )
+    assert len(accepted) == 1
+    assert best_acc == 97
+    assert accepted[0]["lat"] == 45.704
+
+    # 3. Parsing KartaView gratuit sans clé
+    kv_photos = KartaViewProvider.parse_kartaview_response(
+        {
+            "result": {
+                "data": [
+                    {
+                        "id": "998877",
+                        "sequenceId": "1122",
+                        "sequenceIndex": "4",
+                        "lat": "45.7041",
+                        "lng": "9.6621",
+                        "heading": "182.5",
+                        "fileurlLTh": "//img.openstreetcam.org/998877.jpg",
+                        "projection": "PLANE",
+                    }
+                ]
+            }
+        },
+        center_lat=45.7040,
+        center_lng=9.6620,
+        radius_m=100,
+    )
+    assert len(kv_photos) == 1
+    assert kv_photos[0].provider == "kartaview"
+    assert kv_photos[0].image_url == "https://img.openstreetcam.org/998877.jpg"
+
+
+def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> None:
+    """Valide mathématiquement les Pistes 1 (Orthophoto centrée), 2 (Azimut + Virage OSM) et 4 (Horizon 3D MNT)."""
+    import math
+
+    from backend.tools.aerial_verifier import latlng_to_world_pixels, stitch_centered_orthophoto
+    from backend.tools.dem_horizon import (
+        ElevationRasterPatch,
+        _latlng_to_tile_float,
+        compute_skyline_signature,
+        decode_terrarium_rgb,
+    )
+    from backend.tools.osm_geometry_matcher import match_polylines_by_geometry
+
+    # --- Piste 1 : Assemblage orthophoto 560x560 centré au sous-pixel près ---
+    lat, lng, z = 45.7040, 9.6620, 18
+    wx, wy = latlng_to_world_pixels(lat, lng, z)
+    tx_c, ty_c = int(wx // 256), int(wy // 256)
+    tile_bytes = _make_jpeg(256, 256)
+    tiles = {
+        (tx, ty): tile_bytes
+        for tx in range(tx_c - 1, tx_c + 2)
+        for ty in range(ty_c - 1, ty_c + 2)
+    }
+    ortho = stitch_centered_orthophoto(tiles, lat=lat, lng=lng, zoom=z, crop_size=560, road_azimuth_deg=35.0)
+    assert ortho is not None
+    with Image.open(io.BytesIO(ortho)) as ortho_img:
+        assert ortho_img.size == (560, 560)
+
+    # --- Piste 2 : Matcher vectoriel OSM (route plein Nord ~0° qui tourne à DROITE vers le Nord-Est + carrefour) ---
+    osm_elements = [
+        {
+            "type": "way",
+            "id": 101,
+            "nodes": [1, 2, 3, 4],
+            "tags": {"highway": "secondary", "ref": "D 42", "name": "Route de la Crête"},
+            "geometry": [
+                {"lat": 45.0000, "lon": 5.0000},
+                {"lat": 45.0005, "lon": 5.0000},  # ~55 m plein Nord (cap 0°)
+                {"lat": 45.0010, "lon": 5.0003},  # commence à tourner à droite
+                {"lat": 45.0014, "lon": 5.0010},  # franc virage à droite (~50° ENE)
+            ],
+        },
+        {
+            "type": "way",
+            "id": 102,
+            "nodes": [3, 99],  # partage le noeud 3 -> crée un vrai carrefour !
+            "tags": {"highway": "unclassified"},
+            "geometry": [
+                {"lat": 45.0010, "lon": 5.0003},
+                {"lat": 45.0010, "lon": 4.9990},
+            ],
+        },
+    ]
+    matched_right = match_polylines_by_geometry(
+        osm_elements,
+        target_azimuth_deg=2.0,
+        expected_curve="right",
+        require_junction_ahead=True,
+    )
+    assert len(matched_right) == 1
+    assert matched_right[0]["osm_id"] == "way/101"
+    assert matched_right[0]["curve"] == "right"
+    assert matched_right[0]["has_junction_ahead"] is True
+
+    # Si l'on exige un virage à gauche ('left') au cap 2°, cette route ne doit PAS matcher
+    matched_left = match_polylines_by_geometry(
+        osm_elements,
+        target_azimuth_deg=2.0,
+        expected_curve="left",
+    )
+    assert matched_left == []
+
+    # --- Piste 4 : Triangulation d'horizon 3D sur grille MNT Terrarium ---
+    # (128 * 256 + 0 + 0) - 32768 = 0.0 m (niveau de la mer)
+    assert math.isclose(decode_terrarium_rgb(128, 0, 0), 0.0, abs_tol=1e-3)
+    # (133 * 256 + 220 + 0) - 32768 = 1500.0 m
+    assert math.isclose(decode_terrarium_rgb(133, 220, 0), 1500.0, abs_tol=1e-3)
+
+    obs_lat, obs_lng = 45.50, 6.50
+    xf, yf = _latlng_to_tile_float(obs_lat, obs_lng, 11)
+    tx0, ty0 = int(xf) - 1, int(yf) - 1
+    w, h = 768, 768
+    grid = [200.0] * (w * h)
+
+    # Place un pic montagneux culminant à 2100 m exactement 3 km au Nord (cap 0°) de l'observateur
+    peak_lat = obs_lat + (3.0 / 111.32)
+    pxf, pyf = _latlng_to_tile_float(peak_lat, obs_lng, 11)
+    p_cx, p_cy = int((pxf - tx0) * 256.0), int((pyf - ty0) * 256.0)
+    for dy in range(-5, 6):
+        for dx in range(-5, 6):
+            gx, gy = p_cx + dx, p_cy + dy
+            if 0 <= gx < w and 0 <= gy < h:
+                grid[gy * w + gx] = 2100.0
+
+    patch = ElevationRasterPatch(zoom=11, tx_min=tx0, ty_min=ty0, width=w, height=h, grid_m=grid)
+    sig_north = compute_skyline_signature(patch, obs_lat=obs_lat, obs_lng=obs_lng, heading_deg=0.0)
+    sig_south = compute_skyline_signature(patch, obs_lat=obs_lat, obs_lng=obs_lng, heading_deg=180.0)
+    assert sig_north is not None and sig_south is not None
+    assert sig_north["max_elevation_angle_deg"] > 20.0
+    assert sig_north["profile_shape"] == "central_peak"
+    assert sig_south["max_elevation_angle_deg"] < 1.0
+    assert sig_south["profile_shape"] == "flat"
+
+
+@pytest.mark.asyncio
+async def test_reverse_sample_user_confirmation_and_rejection_endpoint() -> None:
+    """Vérifie l'API interactive permettant à l'utilisateur de confirmer ou rejeter un échantillon inversé trié par IA."""
+    from backend.schemas.investigation import ReverseImageSample
+
+    settings = Settings(GEMINI_API_KEY="test-key")
+    store = SessionStore(ttl_seconds=600)
+    prep = prepare_investigation_image(_make_jpeg())
+    session = store.create_session(
+        filename="ternopil.jpg",
+        config=settings.resolve_model_config(),
+        original_bytes=prep.original_bytes,
+        original_ext=prep.original_ext,
+        original_media_type=prep.original_media_type,
+        gemini_jpeg_bytes=prep.gemini_jpeg_bytes,
+    )
+    session.state.reverse_image_samples = [
+        ReverseImageSample(
+            id="rev_1_abc",
+            cycle=1,
+            source="wikimedia_commons",
+            title="Gymnasium Kopernyka Ternopil",
+            page_url="https://commons.wikimedia.org/wiki/File:Ternopil.jpg",
+            image_url="https://upload.wikimedia.org/t.jpg",
+            extracted_location="вулиця Коперника, Тернопіль",
+            lat=49.5535,
+            lng=25.5948,
+            similarity_score=84,
+            is_exact_match_95=False,
+            ai_rationale="Même tourelle d'angle et façade jaune.",
+        ),
+        ReverseImageSample(
+            id="rev_1_false",
+            cycle=1,
+            source="ddgs_images",
+            title="Sosie Lviv",
+            page_url="https://example.org/lviv",
+            image_url="https://example.org/lviv.jpg",
+            extracted_location="Lviv Centre",
+            lat=49.8397,
+            lng=24.0297,
+            similarity_score=52,
+        ),
+    ]
+
+    app = create_app(settings=settings, session_store=store)
+    inv_id = session.state.investigation_id
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_conf = await client.post(
+            f"/api/investigations/{inv_id}/reverse-samples/rev_1_abc",
+            json={"decision": "confirmed"},
+        )
+        assert r_conf.status_code == 200
+        assert r_conf.json()["user_decision"] == "confirmed"
+
+        r_rej = await client.post(
+            f"/api/investigations/{inv_id}/reverse-samples/rev_1_false",
+            json={"decision": "rejected"},
+        )
+        assert r_rej.status_code == 200
+        assert r_rej.json()["user_decision"] == "rejected"
+        assert len(session.state.excluded_locations) == 1
+
+

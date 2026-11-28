@@ -10,7 +10,16 @@ from google.genai import types
 from backend.agents.base import AgentContext, ToolBundle
 from backend.core.config import Settings, get_settings
 from backend.schemas.investigation import OverpassQueryRecord, WebSearchRecord
-from backend.tools.osm_geospatial import build_bellingcat_proximity_ql, execute_overpass_ql, geocode_osm
+from backend.tools.dem_horizon import match_horizon_on_dem
+from backend.tools.osm_geometry_matcher import search_osm_road_geometry
+from backend.tools.osm_geospatial import (
+    build_bellingcat_proximity_ql,
+    build_village_or_road_topology_ql,
+    execute_overpass_ql,
+    geocode_osm,
+    search_brand_across_region_osm,
+)
+from backend.tools.reverse_image import reverse_image_search_and_verify
 from backend.tools.solar_calc import compute_solar_position, parse_exif_datetime
 from backend.tools.web_search import (
     lookup_wikipedia_and_wikidata,
@@ -161,6 +170,144 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "radius_km": types.Schema(type=types.Type.NUMBER, description="Rayon en km (0.2 à 10.0)."),
                 },
                 required=["lat", "lng"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="reverse_image_search",
+            description=(
+                "Recherche d'image inversée critique (Google Images/Lens si clé SerpApi + Wikimedia Commons + DuckDuckGo Images) "
+                "avec vérification visuelle multimodale stricte : NE VALIDE UN RÉSULTAT QUE SI L'IDENTITÉ PHYSIQUE EXACTE DU BÂTIMENT "
+                "OU DU LIEU EST >= 95 %. En dessous de 95 %, l'outil rejette automatiquement les faux sosies."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "visual_query": types.Schema(
+                        type=types.Type.STRING,
+                        description=(
+                            "Description visuelle/OCR précise du bâtiment, église, château, monument, devanture ou relief distinctif "
+                            "à rechercher par correspondance d'image."
+                        ),
+                    ),
+                    "crop_bbox": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.INTEGER),
+                        description="Optionnel : bounding box [ymin, xmin, ymax, xmax] sur [0, 1000] isolant le bâtiment/monument cible.",
+                    ),
+                },
+                required=["visual_query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="osm_village_topology_search",
+            description=(
+                "Trouve les villages, bourgs ou petites communes exactes dans la zone d'intersection des indices "
+                "en croisant le type de localité ('village', 'town', 'hamlet' ou route 'ref~D 12') avec les éléments "
+                "topologiques visibles autour (ex. ['amenity=place_of_worship', 'waterway', 'railway', 'junction=roundabout']). "
+                "Idéal pour ne jamais se tromper de village sur Street View / Geotastic."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "purpose": types.Schema(type=types.Type.STRING, description="Objectif de la recherche de village/topologie."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude du centre de convergence."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude du centre de convergence."),
+                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Rayon en mètres (500 à 5000)."),
+                    "place_or_road_tag": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ex. 'village', 'hamlet', 'town', ou tag routier 'ref~SP 14'.",
+                    ),
+                    "nearby_features": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.STRING),
+                        description="Éléments proches requis (ex. ['amenity=place_of_worship', 'waterway=river']).",
+                    ),
+                },
+                required=["purpose", "center_lat", "center_lng", "place_or_road_tag"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="osm_road_geometry_search",
+            description=(
+                "Matcher géométrique vectoriel sur les polylignes routières OpenStreetMap : trouve les tronçons exacts "
+                "dont l'orientation boussole (`road_azimuth_deg` en degrés 0..360), le sens du virage au fond "
+                "(`curve_direction`: 'straight', 'left', 'right', 'any') et la présence éventuelle d'un carrefour "
+                "reproduisent la géométrie vue sur la photo."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "purpose": types.Schema(type=types.Type.STRING, description="Objectif de la recherche géométrique."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude du centre."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude du centre."),
+                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Rayon en mètres (300 à 5000)."),
+                    "road_azimuth_deg": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Azimut boussole de la route devant la caméra (0=Nord, 90=Est, 180=Sud, 270=Ouest).",
+                    ),
+                    "curve_direction": types.Schema(
+                        type=types.Type.STRING,
+                        description="Sens du virage visible au loin : 'straight', 'left', 'right' ou 'any'.",
+                    ),
+                    "highway_filter": types.Schema(
+                        type=types.Type.STRING,
+                        description="Classes OSM séparées par '|' (ex. 'secondary|tertiary|unclassified').",
+                    ),
+                    "require_junction_ahead": types.Schema(
+                        type=types.Type.BOOLEAN,
+                        description="True si un carrefour ou rond-point est visible devant la caméra.",
+                    ),
+                },
+                required=["purpose", "center_lat", "center_lng", "road_azimuth_deg"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="dem_horizon_search",
+            description=(
+                "Triangulation d'horizon 3D par lancer de rayons sur Modèle Numérique de Terrain (tuiles AWS Terrarium 0 €) : "
+                "compare la hauteur angulaire (`observed_max_angle_deg`) et la forme de la ligne de crête/montagne "
+                "(`observed_shape`: 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall') "
+                "selon la direction de visée `viewing_azimuth_deg` pour localiser la vallée ou le piémont exact."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude centrale."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude centrale."),
+                    "search_radius_km": types.Schema(type=types.Type.NUMBER, description="Rayon d'analyse en km (2 à 20)."),
+                    "viewing_azimuth_deg": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Direction boussole vers laquelle l'horizon est observé (0..360).",
+                    ),
+                    "observed_max_angle_deg": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Angle vertical estimé du relief au-dessus de l'horizontale en degrés (ex. 0.5 plat, 5 collines, 14 montagne).",
+                    ),
+                    "observed_shape": types.Schema(
+                        type=types.Type.STRING,
+                        description="Forme de la silhouette : 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall'.",
+                    ),
+                },
+                required=["center_lat", "center_lng", "viewing_azimuth_deg", "observed_max_angle_deg"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="osm_regional_brand_search",
+            description=(
+                "Énumère TOUTES les succursales d'une enseigne / franchise commerciale (ex. 'TK Laser') à travers "
+                "toute une macro-région (jusqu'à 550 km autour du centre de convergence, incluant toutes les villes "
+                "moyennes et secondaires comme Ternopil, Ivano-Frankivsk, Rivne, etc.) pour ne jamais être piégé par "
+                "le biais SEO des seules capitales."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "brand_name": types.Schema(type=types.Type.STRING, description="Nom exact de l'enseigne (ex. 'TK Laser')."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude centrale de la région."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude centrale de la région."),
+                    "span_deg": types.Schema(type=types.Type.NUMBER, description="Largeur régionale en degrés (2.0 à 6.0)."),
+                },
+                required=["brand_name", "center_lat", "center_lng"],
             ),
         ),
     ]
@@ -341,6 +488,186 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                 solar_info = {"sun_azimuth_deg": az, "sun_elevation_deg": el}
         return {"count": len(items), "places": items, "solar_check": solar_info}
 
+    async def _handle_reverse_image(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        visual_query = str(args.get("visual_query") or "").strip()
+        raw_bbox = args.get("crop_bbox")
+        crop_bbox = (
+            [int(x) for x in raw_bbox[:4]]
+            if isinstance(raw_bbox, list) and len(raw_bbox) == 4
+            else None
+        )
+        outcome, duration_ms = await reverse_image_search_and_verify(
+            visual_query=visual_query,
+            ctx=ctx,
+            crop_bbox_0_1000=crop_bbox,
+            serpapi_api_key=cfg.serpapi_api_key,
+            user_agent=cfg.http_user_agent,
+        )
+        verified_list = outcome.get("verified_matches") or []
+        snippets = (
+            [
+                {
+                    "title": f"[VALIDÉ {m['identity_score']}%] {m['title']}",
+                    "url": str(m.get("url") or ""),
+                    "snippet": str(m.get("justification") or ""),
+                }
+                for m in verified_list
+            ]
+            if outcome.get("accepted")
+            else [
+                {
+                    "title": f"[REJETÉ < 95% (max {outcome.get('best_rejected_score', 0)}%)] Sosies écartés",
+                    "url": "",
+                    "snippet": str(outcome.get("message") or ""),
+                }
+            ]
+        )
+        record = WebSearchRecord(
+            id=f"rev_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="reverse_image",
+            query=f"[Reverse >=95%] {visual_query}",
+            result_count=len(verified_list),
+            snippets=snippets,
+            duration_ms=duration_ms,
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_village_topology(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        purpose = str(args.get("purpose") or "Topologie village/route OSM").strip()
+        try:
+            ql = build_village_or_road_topology_ql(
+                center_lat=float(args["center_lat"]),
+                center_lng=float(args["center_lng"]),
+                search_radius_m=float(args.get("search_radius_m", 4000)),
+                place_type=str(args["place_or_road_tag"]),
+                nearby_feature_tags=[str(x) for x in (args.get("nearby_features") or [])],
+            )
+        except Exception as exc:
+            return {"validated": False, "error": str(exc), "extracted_points": []}
+
+        outcome = await execute_overpass_ql(ql, user_agent=cfg.http_user_agent)
+        record = OverpassQueryRecord(
+            id=f"ovp_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            purpose=f"[Village/Topo] {purpose}",
+            query_ql=outcome["query_ql"],
+            endpoint_used=outcome["endpoint_used"],
+            validated=outcome["validated"],
+            elements_found=outcome["elements_found"],
+            extracted_points=outcome["extracted_points"],
+            error=outcome["error"],
+            duration_ms=outcome["duration_ms"],
+        )
+        ctx.state.overpass_queries.append(record)
+        ctx.emit("overpass_query", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_road_geometry(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        purpose = str(args.get("purpose") or "Matcher géométrique route OSM").strip()
+        curve_raw = str(args.get("curve_direction") or "any").strip().lower()
+        curve_dir = curve_raw if curve_raw in ("straight", "left", "right", "any") else "any"
+        outcome = await search_osm_road_geometry(
+            center_lat=float(args["center_lat"]),
+            center_lng=float(args["center_lng"]),
+            search_radius_m=float(args.get("search_radius_m", 3000)),
+            road_azimuth_deg=float(args["road_azimuth_deg"]),
+            curve_direction=curve_dir,  # type: ignore[arg-type]
+            highway_filter=str(args.get("highway_filter") or "primary|secondary|tertiary|unclassified|residential"),
+            require_junction_ahead=bool(args.get("require_junction_ahead", False)),
+            user_agent=cfg.http_user_agent,
+        )
+        record = OverpassQueryRecord(
+            id=f"ovp_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            purpose=f"[Géométrie Route] {purpose}",
+            query_ql=str(outcome.get("query_ql") or ""),
+            endpoint_used=str(outcome.get("endpoint_used") or ""),
+            validated=bool(outcome.get("validated", True)),
+            elements_found=int(outcome.get("elements_found", 0)),
+            extracted_points=list(outcome.get("extracted_points") or []),
+            error=outcome.get("error"),
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.overpass_queries.append(record)
+        ctx.emit("overpass_query", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_dem_horizon(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        raw_shape = str(args.get("observed_shape") or "ridge_wall").strip().lower()
+        valid_shapes = {
+            "flat",
+            "rising_left_to_right",
+            "rising_right_to_left",
+            "central_peak",
+            "valley_u",
+            "ridge_wall",
+        }
+        shape = raw_shape if raw_shape in valid_shapes else "ridge_wall"
+        outcome = await match_horizon_on_dem(
+            center_lat=float(args["center_lat"]),
+            center_lng=float(args["center_lng"]),
+            search_radius_km=float(args.get("search_radius_km", 10.0)),
+            viewing_azimuth_deg=float(args["viewing_azimuth_deg"]),
+            observed_max_angle_deg=float(args["observed_max_angle_deg"]),
+            observed_shape=shape,  # type: ignore[arg-type]
+            user_agent=cfg.http_user_agent,
+        )
+        best_locs = outcome.get("best_locations") or []
+        snippets = [
+            {
+                "title": f"Score Horizon {loc['dem_horizon_score']}% · ({loc['lat']}, {loc['lng']})",
+                "url": "",
+                "snippet": (
+                    f"Alt. obs {loc['observer_elevation_m']}m | crête max {loc['max_elevation_angle_deg']}° "
+                    f"({loc['profile_shape']}) à {loc['ridge_distance_km']} km"
+                ),
+            }
+            for loc in best_locs[:4]
+        ]
+        record = WebSearchRecord(
+            id=f"dem_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="dem_horizon",
+            query=(
+                f"MNT 3D cap {float(args['viewing_azimuth_deg']):.0f}° · "
+                f"crête ~{float(args['observed_max_angle_deg']):.1f}° ({shape})"
+            ),
+            result_count=len(best_locs),
+            snippets=snippets,
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_regional_brand(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        brand = str(args.get("brand_name") or "").strip()
+        outcome = await search_brand_across_region_osm(
+            brand,
+            center_lat=float(args["center_lat"]),
+            center_lng=float(args["center_lng"]),
+            span_deg=float(args.get("span_deg", 5.0)),
+            user_agent=cfg.http_user_agent,
+        )
+        record = OverpassQueryRecord(
+            id=f"ovp_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            purpose=f"[Succursales Régionales] {brand}",
+            query_ql=str(outcome.get("query_ql") or ""),
+            endpoint_used=str(outcome.get("endpoint_used") or ""),
+            validated=bool(outcome.get("validated", True)),
+            elements_found=int(outcome.get("elements_found", 0)),
+            extracted_points=list(outcome.get("extracted_points") or []),
+            error=outcome.get("error"),
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.overpass_queries.append(record)
+        ctx.emit("overpass_query", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
     return ToolBundle(
         declarations=declarations,
         handlers={
@@ -350,5 +677,10 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "run_overpass_ql": _handle_overpass_ql,
             "osm_proximity_search": _handle_osm_proximity,
             "wikidata_spatial_search": _handle_wikidata_spatial,
+            "reverse_image_search": _handle_reverse_image,
+            "osm_village_topology_search": _handle_village_topology,
+            "osm_road_geometry_search": _handle_road_geometry,
+            "dem_horizon_search": _handle_dem_horizon,
+            "osm_regional_brand_search": _handle_regional_brand,
         },
     )

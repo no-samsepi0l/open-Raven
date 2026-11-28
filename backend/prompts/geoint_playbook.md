@@ -1,95 +1,130 @@
-# Playbook Forensique OSINT / GEOINT — Open-Raven
+# Playbook Forensique OSINT / GEOINT Haute Précision — Open-Raven (Méthode d'Intersection Régionale)
 
-Ce référentiel structure l'extraction visuelle systématique d'une image afin de réduire la zone de recherche de l'échelle planétaire jusqu'à la rue et au bâtiment exacts. **Règle d'or : ne jamais deviner un lieu sans corréler plusieurs indices indépendants.**
-
----
-
-## 1. Plaques d'immatriculation
-- **Union Européenne :** Bande bleue gauche (`Euroband`) + code pays (`F`, `D`, `I`, `E`, `B`, `NL`, `PL`, `CZ`, `PT`, `A`, `CH` sans bande bleue, etc.).
-  - **France :** Bande bleue gauche + bande bleue droite (logo région + n° département), format `AA-123-AA`, fond blanc.
-  - **Italie :** Bande bleue gauche + bande bleue droite (plus courte à l'avant), format `AA 123 AA`.
-  - **Royaume-Uni :** Blanc à l'avant, **jaune** à l'arrière, police Charles Wright.
-  - **Pays-Bas & Luxembourg :** Fond **jaune** avant et arrière.
-  - **Belgique :** Fond blanc, caractères **rouge bordeaux** (`1-ABC-123`).
-  - **Suisse :** Compacte à l'avant, drapeau suisse + écusson cantonal (ex. `GE`, `VD`, `ZH`) sans Euroband.
-  - **Norvège / Suède / Danemark :** Formats courts ; plaques vertes commerciales en Norvège ; bordure rouge au Danemark (utilitaires jaune/blanc).
-- **Amérique du Nord :** Format court (30×15 cm), absence fréquente de plaque avant dans certains États/provinces (ex. Québec, Floride, Pennsylvanie, Alberta), couleurs/designs distincts par État.
-- **Japon :** Format court quasi carré ; fond blanc/lettres vertes (particuliers), **fond jaune/lettres noires** (Kei cars), fond vert/lettres blanches (commerciaux).
-- **Corée du Sud :** Plaques longues blanches (ou anciennes vertes), caractères Hangul au centre.
-- **Australie / Nouvelle-Zélande :** Formats courts variés par État ; Nouvelle-Zélande fond blanc simple `ABC123`.
+Ce référentiel structure l'extraction exhaustive des signaux bio-physiques, infrastructurels et culturels d'une image.
+**Principe fondamental (Intersection Multi-Zones type GeoSpy / PlonkIt) :**
+1. Ne jamais deviner une grande ville ou une capitale par défaut (« biais métropolitain »).
+2. Extraire **tous les micro-éléments indépendants** visibles (lumière, botanique, pédologie/géologie, topographie, marquages routiers, mobilier de sécurité, poteaux/isolateurs, toitures/matériaux vernaculaires, plaques, indicatifs).
+3. Délimiter pour **chaque élément** la ou les zones géographiques où cet élément est typique, puis localiser **l'intersection stricte** où toutes ces conditions sont réunies simultanément.
 
 ---
 
-## 2. Signalisation routière & Typographie
-- **Convention de Vienne (Europe, majeure partie Asie/Afrique) :** Triangles à bordure rouge pour danger, disques bleus pour obligation, disques bordure rouge pour interdiction.
-  - **Passages piétons :** Nombre de rayures + silhouette (ex. 5 rayures Espagne/France, 8 rayures Allemagne/Suisse, fond bleu/jaune en Suède/Pologne, ceinture/chapeau selon pays).
-  - **Panneaux de direction :**
-    - France : Autoroutes bleu, grandes directions vert, locales blanc, cartouches `A` rouge, `N` rouge, `D` jaune, `C` blanc ; police *Caractères*.
-    - Allemagne : Autoroutes bleu, fédérales (`B`) jaune avec texte noir ; police *DIN 1451*.
-    - Suisse : Autoroutes **vert**, routes principales **bleu**, locales blanc.
-    - Italie : Autoroutes **vert**, routes locales bleu/blanc ; police *Alfabeto Normale*.
-    - Espagne : Autoroutes bleu (`AP`/`A`), nationales rouge, police *Carretera Convencional*.
-    - Royaume-Uni : Autoroutes bleu, routes primaires vert (texte blanc/jaune), police *Transport*.
-- **MUTCD (USA, Canada, Australie, Nouvelle-Zélande, Amérique latine) :** Losanges **jaunes** pour les dangers ; panneaux d'intersection verts/bleus ; limitation en `MPH` (USA/UK) vs `km/h` (Canada, Australie, reste du monde) ; `STOP` vs `ARRÊT` (Québec) vs `ALTO` (Mexique/Amérique centrale) vs `PARE` (Amérique du Sud).
-- **Japon :** Triangle inversé rouge `止まれ` (STOP), panneaux de direction bleus avec romaji + kanji, miroirs convexes ronds oranges aux carrefours étroits.
+## 1. Typologie du Milieu (Anti-Biais Métropolitain)
+Avant toute hypothèse de ville, qualifier rigoureusement le tissu visible :
+- **`urban`** : Immeubles continus R+4 et plus, trottoirs larges, commerces denses, feux tricolores urbains, transports lourds.
+- **`suburban`** : Pavillons individuels lotis, clôtures résidentielles, zones commerciales périphériques, trottoirs bas.
+- **`rural_village`** : Bourg ou village groupé (R+1/R+2), église/mairie centrale, maisons anciennes en pierre/crépi local, rue étroite sans marquage lourd. **Interdiction absolue de proposer une métropole si le tissu est villageois.**
+- **`rural_road`** : Route de campagne hors agglomération (champs, forêts, haies, fossés). Chercher le département/province/comté exact par intersection (sol + flore + poteaux + marquages + relief).
+- **`coastal` / `mountain`** : Littoral (orientation mer/terre par rapport à l'azimut solaire !) ou vallée/col de montagne (altitude déduite de la limite forestière).
 
 ---
 
-## 3. Bollards, Bornes & Glissières
-- **France :** Potelet blanc cylindrique/trapézoïdal avec **anneau réflecteur rouge** unique en partie haute (ou gris pour virages).
-- **Allemagne :** Potelet blanc avec bandeau noir incliné en haut + **réflecteur blanc rectangulaire** (droite) / deux ronds blancs (gauche).
-- **Autriche :** Bandeau noir incliné avec **réflecteur rouge rectangulaire** (droite) / blanc (gauche).
-- **Suisse :** Bandeau noir avec réflecteur blanc rectangulaire et capuchon arrondi.
-- **Italie :** Potelet blanc à tête noire inclinée avec réflecteur rouge (droite) / blanc (gauche) en forme de trapèze.
-- **Espagne :** Potelet blanc fin avec bande noire oblique et réflecteur jaune/blanc.
-- **Pologne / Tchéquie / Slovaquie :** Bande rouge horizontale (Pologne : 1 bande rouge + réflecteur rouge ; Tchéquie : 2 bandes orange sur certains tronçons).
-- **Australie / Nouvelle-Zélande :** Poteaux blancs fins avec réflecteur rouge (gauche) / blanc (droite) ; NZ bande rouge enveloppante.
+## 2. Phytogéographie, Botanique & Phénologie (Indicateurs Bio-Climatiques)
+Identifier les genres/espèces précis plutôt que « des arbres » :
+- **Bassin Méditerranéen :** *Pinus pinea* (pin parasol à houppier tabulaire : Latium, Toscane, littoral ibérique, Provence), *Cupressus sempervirens* (cyprès colonnaires : Toscane, Ombrie, Provence), *Olea europaea* (oliviers : Pouilles, Andalousie/Jaén, Péloponnèse, Crète), *Nerium oleander*, figuiers de Barbarie (*Opuntia* : Sicile, Sardaigne, Sud Espagne, Mexique, Maghreb).
+- **Europe Tempérée & Atlantique :** Platanes d'alignement (*Platanus* taillés : Midi de la France, vallée du Rhône), chênes pubescents/verts (Sud-Ouest FR, Quercy/Dordogne), bocage à haies vives + pommiers (Normandie, Bretagne, Sud Angleterre, Irlande), hêtres/épicéas (Ardennes, Forêt-Noire, Vosges, Carpates).
+- **Boréal & Nordique :** Bouleaux nains/blancs (*Betula*) + pins sylvestres élancés + lichen clair au sol (Suède centrale/nord, Finlande, Norvège intérieure, Carélie).
+- **Subtropical & Hémisphère Sud :** *Araucaria angustifolia* (Paraná / Santa Catarina / Rio Grande do Sul au Brésil !), *Eucalyptus* (Australie, mais aussi Portugal central/nord, Galice, Californie, Afrique du Sud, Chili), fougères arborescentes (Nouvelle-Zélande, Tasmanie, Victoria), palmiers à huile (*Elaeis* : Malaisie, Indonésie/Sumatra-Bornéo) vs cocotiers côtiers vs *Washingtonia* élancés (Californie, Basse-Californie, Levant espagnol).
+- **Cultures agricoles :** Vignobles en terrasses (Douro, Lavaux, Moselle, Cinque Terre) vs plaine, lavande (Plateau de Valensole/Drôme), colza jaune, maïs, rizières inondées.
 
 ---
 
-## 4. Poteaux électriques, Mobilier urbain & Réseaux
-- **Poteaux béton à alvéoles (trous) :** Très caractéristiques de la **France** (section carrée/trapézoïdale), **Pologne** (trous circulaires/ovales en échelle), **Roumanie** (base peinte en blanc, trous), **Hongrie**, **Italie** (poteaux cylindriques lisses ou béton fin).
-- **Bandes de signalisation diagonales jaunes et noires :** Japon (bandes verticales/obliques basses), Taïwan (bandes diagonales jusqu'au sol), Corée du Sud (bandes jaunes/noires hautes).
-- **Poteaux bois cylindriques + transformateurs cylindriques gris suspendus :** Amérique du Nord (USA/Canada).
-- **Plaques de rues :**
-  - Paris / France : Émaillées **bleu marine bordure verte/blanche** avec arrondissement (`11e ARR.`).
-  - Londres : Blanc bordure noire + nom du Borough en rouge/noir.
-  - Belgique : Bleu avec mention bilingue FR/NL (Bruxelles) ou code postal.
-  - Japon : Plaques verticales métalliques indiquant quartier (`chōme-ban-gō`).
-- **Bouches d'incendie, boîtes aux lettres, poubelles, abribus (JCDecaux, ClearChannel), caténaires de tramway.**
+## 3. Pédologie (Couleur des Sols), Géologie & Granulats d'Asphalte
+Observer les bas-côtés non goudronnés, talus, tranchées rocheuses et la teinte même du bitume :
+- **Latérite rouge intense / ferrallitique :** Brésil (intérieur São Paulo, Paraná, Minas Gerais, Goiás), Nord Argentine (Misiones), Cambodge/Thaïlande Est, Ouganda/Kenya/Rwanda, Australie intérieure, Géorgie/Alabama (argile rouge).
+- **Calcaire blanc / craie / karst :** Causses/Quercy/Charentes/Champagne (France), Pouilles & Karst adriatique (Croatie/Monténégro/Albanie), Sud Angleterre, Yucatán.
+- **Ocre jaune / sableux :** Landes/Gironde, Castille-La Manche, Algarve/Alentejo, Sahel, Outback.
+- **Basalte / scories volcaniques noires :** Islande, Açores, Canaries, La Réunion, Sicile (Etna), Auvergne (pierre de Volvic sombre), Hawaï, Kyushu/Hokkaido, Java.
+- **Couleur de l'asphalte :** Bitume rosé/rougeâtre (granite rose : Bretagne, Écosse, certaines régions suédoises/finlandaises), bitume très clair calcaire (Sud Europe), bitume gris-noir basaltique.
 
 ---
 
-## 5. Marquages au sol & Sens de circulation
-- **Conduite à gauche :** Royaume-Uni, Irlande, Japon, Australie, Nouvelle-Zélande, Afrique du Sud, Thaïlande, Inde, Indonésie, Malaisie, Singapour, Hong Kong, Chypre, Malte, Kenya, etc. (observer le côté des panneaux, l'orientation des véhicules garés, les lignes stop).
-- **Lignes jaunes centrales :** Amérique du Nord (double jaune continue), Amérique latine, Corée du Sud, Japon (ligne orange continue = interdiction de dépasser), Norvège (ligne centrale jaune), Afrique du Sud (bordure jaune extérieure).
-- **Lignes blanches intégrales :** Majeure partie de l'Europe continentale.
-- **Pistes cyclables teintées en rouge/brique :** Pays-Bas, Belgique (Flandre), Danemark (bandes bleues aux intersections).
-- **Zig-zags blancs aux passages piétons :** Royaume-Uni, Australie, Singapour, Hong Kong.
+## 4. Marquages Routiers, Chaussée & Bordures
+- **Lignes de rive (extérieures) :**
+  - **Tirets blancs courts/serrés sur les bords :** Danemark, Suède (tirets courts, longs espaces), Pays-Bas/Belgique (certaines routes secondaires), Royaume-Uni (zones spécifiques).
+  - **Ligne extérieure jaune continue :** Afrique du Sud, Eswatini, Lesotho, Botswana, Namibie, Moyen-Orient (EAU/Oman/Qatar/Arabie), Amérique du Nord (gauche sur chaussées séparées).
+  - **Absence totale de lignes de rive sur route secondaire étroite :** Très fréquent sur les routes départementales/communales françaises (`D`/`C`), irlandaises, rurales polonaises ou japonaises.
+- **Lignes centrales :**
+  - Double jaune / jaune tireté : Amériques (USA, Canada, Mexique, Brésil, Colombie, Pérou, Chili, Argentine), Norvège (jaune ! contrairement à Suède/Finlande blanches), Corée du Sud, Taïwan, Philippines.
+  - Ligne centrale blanche longue + tirets serrés : France (`T1/T3`), Espagne, Italie (lignes blanches + bandes bleues = stationnement payant, jaunes = réservé, blanches = gratuit).
+- **Sens de circulation :** Gauche (UK, Irlande, Japon, Australie, NZ, Afrique australe, Inde/Sri Lanka/Bangladesh, Thaïlande, Malaisie, Singapour, Indonésie, Kenya/Ouganda/Tanzanie, Malte, Chypre).
 
 ---
 
-## 6. Architecture, Matériaux & Urbanisme
-- **Toitures :** Ardoise sombre (Nord/Ouest France, Belgique, Pays de Galles, Ardennes), tuiles canal terre cuite (Sud Europe / Méditerranée), tuiles plates vernissées (Bourgogne, Europe centrale), tôle ondulée peinte (Nordiques, Océanie, zones tropicales), toits en croupe sombres vernis (Japon).
-- **Façades :** Haussmannien pierre de taille + balcons filants au 2e et 5e étage (Paris/grandes villes FR), brique rouge + joints clairs (Nord FR, Belgique, Pays-Bas, UK), façades pastel + volets persiennes (Italie, Provence, Espagne), colombages (Alsace, Allemagne, Normandie), bardage bois peint rouge/ocre/blanc (Scandinavie, Amérique du Nord).
-- **Fenêtres :** À guillotine (UK, Irlande, USA), oscillo-battantes ouvrant vers l'intérieur + volets roulants intégrés (Allemagne, Europe centrale), volets battants bois/PVC (France, Italie, Espagne).
+## 5. Bollards (Délinéateurs), Glissières & Mobilier Routier
+- **France :** Cylindre blanc à sommet arrondi + **bandeau réflecteur rouge** circulaire (ou gris/blanc). Bornes kilométriques à chapeau **jaune** (`D` départementale), **rouge** (`N` nationale), **blanc** (`C` communale) — **lire le numéro de route !**
+- **Italie :** Potelet blanc à tranche noire oblique + réflecteur **rouge trapézoïdal à droite / blanc à gauche** ; bornes kilométriques métalliques `SS` (bleues) ou `SP` (blanches avec code province à 2 lettres ex. `SP 14 RM`, `BG`, `FI` !).
+- **Espagne :** Potelet blanc à bande noire oblique + réflecteur **jaune orangé trapézoïdal** ; panneaux kilométriques colorés par réseau (`A-` orange/vert/jaune selon communauté autonome).
+- **Allemagne / Autriche / Suisse / Slovénie :** Bandeau noir oblique ; Allemagne = réflecteur blanc vertical (droite) + 2 points blancs (gauche) ; Autriche/Slovénie = réflecteur **rouge** vertical (droite) ; Suisse = réflecteur blanc incurvé spécifique.
+- **Pologne :** Bande horizontale **rouge** faisant le tour complet du potelet.
+- **Tchéquie / Slovaquie :** Deux plots réflecteurs **oranges** dans un bandeau noir oblique.
+- **Finlande / Suède / Norvège :** Piquets fins ou jalons à neige oranges/rouges ; Suède = réflecteurs blancs latéraux sur potelets flexibles.
+- **Australie / Nouvelle-Zélande :** Planchette blanche plate à réflecteur **rouge à gauche** ; Nouvelle-Zélande = large bande rouge enveloppant le potelet !
+- **Glissières (Guardrails) :** Profil **A** (2 vagues arrondies : majeure partie Europe) vs profil **B / W** (arête centrale anguleuse : Espagne, Pologne, Amériques, Japon, Asie).
 
 ---
 
-## 7. Végétation, Sols & Topographie
-- **Biomes & flore :** Conifères/bouleaux (boréal/nordique), chênes/hêtres/platanes d'alignement (Europe tempérée, Sud France), oliviers/cyprès/pins parasols/lauriers-roses (Méditerranée), eucalyptus (Australie, Portugal, Californie), palmiers Washingtonia/Phoenix (Californie, Côte d'Azur, Espagne, Floride, Moyen-Orient), bambous/cèdres japonais (Asie de l'Est).
-- **Couleur des sols :** Latérite rouge-orangé (Brésil, Australie intérieure, Afrique subsaharienne, Sud-Est asiatique), calcaire blanc/beige (bassin méditerranéen), basalte noir (Islande, Açores, Canaries, Hawaï, Japon volcanique).
+## 6. Poteaux Électriques, Télécoms & Éclairage
+- **Béton alvéolé (« à trous ») :**
+  - **France :** Poteau béton EDF section rectangulaire à alvéoles carrées régulières.
+  - **Hongrie / Roumanie :** Poteaux béton évasés à larges ouvertures trapézoïdales (Roumanie souvent peints en blanc/jaune à la base).
+  - **Pologne :** Poteaux béton doubles en « A » à trous ronds/ovales alignés.
+- **Béton octogonal / cylindrique plein :** Italie (centrifugé gris clair), Brésil (échelle intégrée en façade dite *escada* au Nord-Est/Sud !), Argentine, Japon (plaques verticales métal + haubans jaunes).
+- **Poteaux bois créosotés :**
+  - **Scandinavie / Amérique du Nord / UK :** Bois brun foncé ; UK possède souvent une étiquette jaune « DANGER » horizontale + chapeau métallique pointu ; USA/Canada ont un transformateur « bidon » cylindrique gris suspendu.
+  - **Portugal / Espagne / Grèce :** Poteaux béton pleins ou bois court sur lignes télécoms rurales.
+- **Bandes jaunes et noires au pied des poteaux :** Taïwan (diagonales descendant jusqu'au sol !), Corée du Sud (diagonales s'arrêtant à ~30 cm du sol), Japon (bandes verticales jaunes/noires sur gaines de haubans).
 
 ---
 
-## 8. Analyse Solaire, Ombres & Azimut
-- **Estimation de l'hémisphère :** Hors tropiques, à midi solaire, le soleil est au **Sud** dans l'hémisphère Nord (ombres pointant vers le Nord) et au **Nord** dans l'hémisphère Sud (ombres pointant vers le Sud).
-- **Estimation de l'azimut caméra (`estimated_camera_heading_deg`) :** Combiner l'orientation des ombres portées, la hauteur du soleil (ombres longues = matin/fin d'après-midi ou haute latitude ; ombres courtes = midi/basse latitude), et l'orientation des façades ou d'éventuelles indications EXIF (`datetime_original`, `GPSImgDirection`).
+## 7. Architecture Vernaculaire Régionale (Sous-Nationale)
+- **France (différenciation régionale fine) :**
+  - Bretagne / Basse-Normandie : Granite gris, toits d'ardoise à forte pente (`45°+`), souches de cheminées massives aux pignons, volets blancs/bleus.
+  - Nord / Pas-de-Calais / Picardie : Briques rouges, pignons à pas-de-moineau, tuiles mécaniques sombres ou ardoises.
+  - Sud-Ouest / Occitanie / Provence : Tuiles canal terre cuite faible pente (`<25°`), génoises sous égout de toit, crépi ocre/rose/beige, volets bois persiennes.
+  - Alsace / Moselle : Colombages colorés, toits très pentus à tuiles plates (« queue de castor » *Biberschwanz*).
+  - Auvergne / Massif Central : Pierre volcanique grise/noire ou gneiss, lauzes/ardoises épaisses.
+- **Italie (différenciation Nord / Centre / Sud) :**
+  - Nord (Piémont, Lombardie, Vénétie, Trentin) : Toits débordants à pente moyenne, cheminées vénitiennes, galets de rivière dans les murs, sapins/préalpes fréquents, brume de la plaine du Pô.
+  - Centre (Toscane, Ombrie, Latium) : Moellons calcaires/tuf volcanique, briques *cortina* dans l'après-guerre urbain, volets verts/marrons, cyprès & pins parasols.
+  - Sud (Pouilles, Calabre, Sicile) : Toits-terrasses plats (maçonnerie blanche ou tuf brut non crépi souvent en attente d'étage avec fers à béton apparents !), citernes d'eau sur les toits, figuiers de Barbarie.
 
 ---
 
-## 9. Langues, Scripts, Diacritiques & Indices Commerciaux
-- **Scripts distinctifs :** Cyrillique (distinguer `І/Ї/Є` ukrainien, `Ђ/Љ/Њ` serbe, `Ъ` bulgare, `Й/Ы/Э` russe), Grec, Hangul (coréen : cercles/barres géométriques), Hiragana/Katakana + Kanji (japonais), Chinois simplifié vs traditionnel (Taïwan/HK), Thaï, Arabe, Hébreu, Devanagari.
-- **Diacritiques latins diagnostiques :**
-  - Polonais (`ł, ź, ż, ą, ę, ć, ś, ń`), Tchèque/Slovaque (`ř, ě, č, š, ž, ů`), Roumain (`ă, â, î, ș, ț`), Turc (`ğ, ş, ı, İ`), Hongrois (`ő, ű`), Allemand (`ß, ä, ö, ü`), Nordiques (`å, ø, æ` DK/NO vs `å, ä, ö` SE/FI), Espagnol (`ñ, ¿, ¡`), Portugais (`ã, õ, ç`), Français (`é, è, ê, ç, œ`), Croate/Slovène (`č, ć, đ, š, ž`).
-- **OCR haute valeur :** Noms de commerces, numéros de téléphone (indicatifs régionaux, longueur, groupement par 2 en France `01 42 ...`), noms de rues, sites web (TLD `.fr`, `.de`, `.co.uk`, `.jp`, `.es`, `.it`, `.pl`, `.nl`, `.ch`), numéros de lignes de bus/tramway, noms de banques/supermarchés/pharmacies locales.
+## 8. Plaques, Indicatifs Téléphoniques & Codes Régionaux
+- **Plaques d'immatriculation européennes particulières :**
+  - Deux bandes bleues (gauche + droite) : **Italie** (plaque avant nettement plus courte que l'arrière !), **France** (format identique avant/arrière), **Albanie**.
+  - Bande jaune à droite : **Portugal** (date mois/année sur fond jaune à droite !).
+  - Fond jaune : **Pays-Bas**, **Luxembourg**, **Royaume-Uni** (arrière uniquement !).
+  - Texte rouge : **Belgique**.
+- **Indicatifs téléphoniques géographiques (cruciaux sur camionnettes et devantures !) :**
+  - France : `01` Île-de-France, `02` Nord-Ouest, `03` Nord-Est, `04` Sud-Est/Corse, `05` Sud-Ouest.
+  - Italie : `02` Milan, `06` Rome, `011` Turin, `041` Venise, `051` Bologne, `055` Florence, `081` Naples, `091` Palerme.
+  - Espagne : `91` Madrid, `93` Barcelone, `95` Andalousie, `96` Valence, `94` Pays basque, `98` Galice/Asturies.
+  - Royaume-Uni : `020` Londres, `0121` Birmingham, `0161` Manchester, `0131` Édimbourg, `0141` Glasgow.
+
+---
+
+## 9. Géométrie Solaire, Azimut de la Route & Signatures Street View
+- **Orientation de la chaussée (`road_azimuth_deg`) :** Estimer systématiquement l'angle boussole (`0°=Nord, 90°=Est, 180°=Sud, 270°=Ouest`) dans lequel file la route devant la caméra à partir de la direction des ombres portées (soleil au Sud à midi dans l'hémisphère Nord, au Nord dans l'hémisphère Sud). Cet azimut permet de filtrer les routes exactes dans OpenStreetMap !
+- **Indices de prise de vue Street View :** Caméra basse (*low-cam* : Suisse, Japon), halo de floutage circulaire au sol, chevrons de navigation, reflets du véhicule/trekker dans les vitrines latérales (sans jamais inventer s'ils sont absents).
+
+---
+
+## 10. Signatures Urbaines Asie de l'Est (Taïwan, Japon, Corée, HK) & Monde
+- **Taïwan (signatures ultra-discriminantes) :**
+  - **Lignes de rive rouges continues (`紅線`)** peintes au bord de la chaussée/ruelle (= interdiction absolue d'arrêt/stationnement 24h/24) et lignes jaunes (`黃線`).
+  - **Grand caractère blanc `停` peint sur l'asphalte** juste avant la ligne d'arrêt d'une ruelle (`巷` / `弄`) débouchant en T (alors que le Japon écrit `止まれ` et la Corée `정지`).
+  - **Écriture en chinois traditionnel (`繁體中文`)** avec enseignes verticales suspendues ET enseignes horizontales traditionnelles parfois écrites **de droite à gauche** (ex. lire `科傷` sur le panneau comme **`傷科`** = clinique de traumatologie / *bone-setting* `國術館`, ou `蔘藥行` = herboristerie de ginseng !).
+  - **Immeubles `步登公寓` R+3/R+4 des années 1970-1980** revêtus de petits carreaux céramiques rectangulaires beiges/ocres/blancs (`二丁掛`), côtoyant des tours résidentielles blanches R+12+ (`大樓`).
+  - **Cages de sécurité métalliques saillantes aux fenêtres (`鐵窗`)** coiffées d'auvents verts ou translucides en polycarbonate/fibre de verre ondulée (`遮雨棚`), volets roulants métalliques (`鐵捲門`) bleus/gris au rez-de-chaussée, portails d'immeubles en inox ouvragé.
+  - **Caniveaux béton préfabriqués à trous ronds de levage** bordés de grilles métalliques rectangulaires (`水溝蓋`), miroirs convexes jumeaux sur poteau rayé rouge et blanc (`紅白反光桿`), files de scooters `125cc` à plaques blanches arrière, alignements de plantes subtropicales en pots devant les rez-de-chaussée.
+- **Japon :** Marquage `止まれ`, poteaux béton à plaques signalétiques verticales métalliques et gaines de haubans jaunes, plaques jaunes *Kei-car*, miroirs convexes oranges, climatisation posée au sol sur supports plastiques beiges.
+- **Corée du Sud :** Écriture Hangul, plaques d'adresse bleues pentagonales (`도로명주소`), bandes diagonales jaunes/noires s'arrêtant à ~30 cm du sol sur les poteaux, marquage `정지` / losanges blancs.
+- **Europe de l'Est & Ukraine / Pologne / Balkans :** Immeubles austro-hongrois (Galicie : Lviv, Ternopil, Ivano-Frankivsk, Tchernivtsi) vs *Khrushchyovka* en briques silico-calcaires ou panneaux préfabriqués, bordures peintes en blanc, plaques de rue bleues/blanches en cyrillique ukrainien (`вул.`).
+
+---
+
+## 11. Micro-Forensique Exhaustive : Reflets Miroirs, Drainage, CVC & Arrière-Plan
+- **Reflets dans les vitres et vitrines (`reflection_interior`) :** Toujours examiner les baies vitrées au premier plan ! Elles agissent comme un miroir montrant la façade située **derrière ou en face de la caméra** (banderoles verticales, enseignes colorées inversées gauche-droite à retourner mentalement, véhicules) ainsi que l'intérieur du commerce (lanternes, menus, décoration).
+- **Équipements techniques & réseaux (`building_fixture`, `utility_pole`, `drainage_curb`) :** Ne jamais ignorer les climatiseurs split extérieurs (marques locales, empilement sur équerres), coffrets électriques/télécoms muraux, compteurs d'eau/gaz, grilles d'avaloir, plaques d'égout, câblage aérien en façade et auvents.
+- **Règle d'or de granularité :** Chaque enseigne individuelle (même minuscule au fond du carrefour), chaque marquage au sol distinct, chaque bâtiment de style différent, chaque équipement de voirie et chaque reflet significatif constitue **un indice séparé** qui resserre l'intersection géographique.

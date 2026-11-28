@@ -14,12 +14,12 @@ export function WebSearchAccordion({ record }: { record: WebSearchRecord }) {
       >
         <div className="flex items-center gap-1.5 min-w-0">
           {open ? (
-            <ChevronDown className="h-3 w-3 text-orange-400 shrink-0" />
+            <ChevronDown className="h-3 w-3 text-zinc-200 shrink-0" />
           ) : (
             <ChevronRight className="h-3 w-3 text-zinc-500 shrink-0" />
           )}
-          <Search className="h-3 w-3 text-orange-400 shrink-0" />
-          <span className="font-mono text-[10px] uppercase text-orange-300 shrink-0">{record.source}</span>
+          <Search className="h-3 w-3 text-zinc-300 shrink-0" />
+          <span className="font-mono text-[10px] uppercase text-zinc-300 shrink-0">{record.source}</span>
           <span className="font-mono text-[11px] text-zinc-200 truncate">{record.query}</span>
         </div>
         <span className="font-mono text-[10px] text-zinc-500 shrink-0">

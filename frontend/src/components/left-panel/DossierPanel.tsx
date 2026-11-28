@@ -1,6 +1,6 @@
-import { FileImage, RefreshCw, UploadCloud } from "lucide-react";
+import { ChevronDown, ChevronUp, FileImage, Layers, RefreshCw, UploadCloud } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
-import type { ExifMetadata, InvestigationStatus, VisualClue } from "../../types/geoint";
+import type { ClueCategory, ExifMetadata, InvestigationStatus, VisualClue } from "../../types/geoint";
 import { ExifDrawer } from "./ExifDrawer";
 import { ImageViewer } from "./ImageViewer";
 
@@ -15,6 +15,30 @@ interface DossierPanelProps {
   onUploadFile: (file: File) => void;
 }
 
+const CATEGORY_LABELS: Record<ClueCategory, string> = {
+  business_sign: "Enseigne",
+  road_sign: "Signalisation",
+  road_marking: "Marquage sol",
+  drainage_curb: "Voirie / Égout",
+  architecture: "Architecture",
+  building_fixture: "Menuiserie / CVC",
+  reflection_interior: "Reflet / Vitrine",
+  utility_pole: "Poteau / Câbles",
+  street_furniture: "Mobilier urbain",
+  bollard: "Bollard",
+  vehicle: "Véhicule",
+  license_plate: "Plaque",
+  vegetation: "Végétation",
+  soil_geology: "Sol / Roche",
+  topography: "Topographie",
+  sun_shadow: "Lumière / Ombre",
+  language_script: "Écriture",
+  transit: "Transport",
+  landmark: "Repère",
+  atmosphere_camera: "Atmosphère / Cam",
+  other: "Indice",
+};
+
 export function DossierPanel({
   imageUrl,
   filename,
@@ -26,6 +50,7 @@ export function DossierPanel({
   onUploadFile,
 }: DossierPanelProps) {
   const [dragActive, setDragActive] = useState(false);
+  const [cluesOpen, setCluesOpen] = useState(true);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const handleFiles = useCallback(
@@ -39,6 +64,7 @@ export function DossierPanel({
   );
 
   const isScanning = status === "running" || status === "queued";
+  const activeClue = selectedClueId ? clues.find((c) => c.id === selectedClueId) ?? null : null;
 
   return (
     <aside className="flex h-full flex-col border-r border-white/[0.08] bg-zinc-950/65 backdrop-blur-2xl">
@@ -107,24 +133,83 @@ export function DossierPanel({
         />
       )}
 
-      {selectedClueId && (() => {
-        const active = clues.find((c) => c.id === selectedClueId);
-        if (!active) return null;
-        return (
-          <div className="border-t border-white/12 bg-white/[0.04] px-3 py-2 text-[11px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-white truncate">{active.label}</span>
-              <span className="font-mono text-[10px] text-zinc-300">
-                {Math.round(active.confidence * 100)}%
+      {activeClue && (
+        <div className="border-t border-white/15 bg-white/[0.06] px-3 py-2 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-white truncate">{activeClue.label}</span>
+            <span className="font-mono text-[10px] text-zinc-300 shrink-0">
+              {CATEGORY_LABELS[activeClue.category] ?? activeClue.category} · {Math.round(activeClue.confidence * 100)}%
+            </span>
+          </div>
+          <p className="mt-0.5 text-zinc-300 leading-snug">{activeClue.geo_implication}</p>
+          {activeClue.ocr_text && (
+            <div className="mt-1 rounded bg-black/50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-100">
+              OCR : &quot;{activeClue.ocr_text}&quot;
+            </div>
+          )}
+        </div>
+      )}
+
+      {clues.length > 0 && (
+        <div className="flex flex-col border-t border-white/[0.08] bg-black/35">
+          <button
+            type="button"
+            onClick={() => setCluesOpen((v) => !v)}
+            className="flex items-center justify-between px-3 py-1.5 text-left hover:bg-white/[0.04] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-1.5">
+              <Layers className="h-3.5 w-3.5 text-zinc-300" />
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
+                Inventaire Forensique
+              </span>
+              <span className="rounded-full border border-white/15 bg-white/[0.07] px-1.5 py-0.2 font-mono text-[10px] text-zinc-200">
+                {clues.length}
               </span>
             </div>
-            <p className="mt-0.5 text-zinc-400 leading-snug">{active.geo_implication}</p>
-            {active.ocr_text && (
-              <div className="mt-1 font-mono text-[10px] text-zinc-200">OCR : &quot;{active.ocr_text}&quot;</div>
+            {cluesOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+            ) : (
+              <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
             )}
-          </div>
-        );
-      })()}
+          </button>
+
+          {cluesOpen && (
+            <div className="max-h-52 overflow-y-auto divide-y divide-white/[0.05] px-1.5 pb-1.5">
+              {clues.map((clue, idx) => {
+                const isSel = clue.id === selectedClueId;
+                return (
+                  <button
+                    key={clue.id}
+                    type="button"
+                    onClick={() => onSelectClue(isSel ? null : clue.id)}
+                    className={`w-full rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                      isSel ? "bg-white/14 text-white" : "hover:bg-white/[0.05] text-zinc-300"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono text-[10px] text-zinc-400 shrink-0">#{idx + 1}</span>
+                        <span className="text-[11px] font-medium truncate">{clue.label}</span>
+                      </div>
+                      <span className="font-mono text-[9px] text-zinc-400 shrink-0">
+                        {CATEGORY_LABELS[clue.category] ?? clue.category} · {Math.round(clue.confidence * 100)}%
+                      </span>
+                    </div>
+                    {clue.ocr_text && (
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-200">
+                        OCR: {clue.ocr_text}
+                      </div>
+                    )}
+                    <div className="mt-0.5 line-clamp-1 text-[10px] text-zinc-500">
+                      {clue.geo_implication}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       <ExifDrawer exif={exif} />
     </aside>

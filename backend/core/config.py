@@ -39,8 +39,9 @@ class Settings(BaseSettings):
     default_thinking_level: ThinkingLevel = Field(default="medium", alias="DEFAULT_THINKING_LEVEL")
     enable_search_grounding: bool = Field(default=False, alias="ENABLE_SEARCH_GROUNDING")
 
-    # Providers géospatiaux optionnels
+    # Providers géospatiaux & OSINT optionnels
     mapillary_access_token: str = Field(default="", alias="MAPILLARY_ACCESS_TOKEN")
+    serpapi_api_key: str = Field(default="", alias="SERPAPI_API_KEY")
 
     # Serveur local & hygiène sessions
     backend_host: str = Field(default="127.0.0.1", alias="BACKEND_HOST")

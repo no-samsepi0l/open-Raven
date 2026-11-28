@@ -220,11 +220,16 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
         "run_overpass_ql",
         "osm_proximity_search",
         "wikidata_spatial_search",
+        "reverse_image_search",
+        "osm_village_topology_search",
+        "osm_road_geometry_search",
+        "dem_horizon_search",
+        "osm_regional_brand_search",
     }
 
     # Vérifie la validité stricte dans types.Tool du SDK google-genai
     tool_obj = types.Tool(function_declarations=bundle.declarations)
-    assert len(tool_obj.function_declarations or []) == 6
+    assert len(tool_obj.function_declarations or []) == 11
 
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -502,4 +507,143 @@ async def test_phase25_anti_centroid_skips_city_wide_candidate() -> None:
     assert len(res) == 1
     assert res[0].street_coverage_found is False
     assert "centroïde" in (res[0].satellite_fallback_note or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
+    """Vérifie que la Passe 2 HD 6 zones s'exécute dès >=640px, enrichit l'OCR existant et ajoute tous les micro-indices sans doublon."""
+    import io
+    from types import SimpleNamespace
+    from PIL import Image
+    from backend.agents.forensic_extractor import ForensicExtractorAgent
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1600, 960), color=(42, 46, 52)).save(buf, format="JPEG", quality=90)
+    hd_bytes = buf.getvalue()
+    prep = prepare_investigation_image(hd_bytes)
+
+    seen_schemas: list[str] = []
+
+    class _TwoPassFakeModels:
+        async def generate_content(self, *, model: str, contents, config):
+            schema = getattr(config, "response_schema", None)
+            sname = schema.__name__ if schema is not None else "raw"
+            seen_schemas.append(sname)
+            if sname == "_RawForensicOutput":
+                payload = {
+                    "summary": "Ruelle dense taïwanaise.",
+                    "environment_type": "urban",
+                    "urban_scale": "secondary_regional_city",
+                    "plausible_secondary_cities": ["Banqiao", "Zhonghe", "Taichung"],
+                    "franchise_or_chain_brands": [],
+                    "driving_side": "right",
+                    "detected_languages": ["chinois traditionnel"],
+                    "ocr_strings": ["停"],
+                    "initial_region_hints": ["Taïwan"],
+                    "clues": [
+                        {
+                            "category": "business_sign",
+                            "label": "Enseigne verticale herboristerie",
+                            "description": "Panneau vertical blanc délavé",
+                            "ocr_text": "蔘藥行",
+                            "geo_implication": "Taïwan",
+                            "confidence": 0.72,
+                            "bbox_2d": [0, 470, 315, 550],
+                            "regional_zones": [
+                                {"label": "Nord Taïwan", "center_lat": 25.02, "center_lng": 121.48, "radius_km": 45.0, "specificity_weight": 0.85}
+                            ],
+                        },
+                        {
+                            "category": "road_marking",
+                            "label": "Caractère 停 au sol",
+                            "description": "Marquage stop taïwanais",
+                            "ocr_text": "停",
+                            "geo_implication": "Taïwan",
+                            "confidence": 0.96,
+                            "bbox_2d": [750, 590, 930, 685],
+                            "regional_zones": [
+                                {"label": "Taïwan", "center_lat": 24.15, "center_lng": 120.68, "radius_km": 180.0, "specificity_weight": 0.8}
+                            ],
+                        },
+                    ],
+                }
+            else:
+                payload = {
+                    "clue_ocr_updates": [{"clue_id": "clue_01", "ocr_text": "元益蔘藥行"}],
+                    "refined_ocr_strings": ["傷科", "傳統整復推拿"],
+                    "micro_details": ["Reflet banderole violette dans vitrine gauche"],
+                    "additional_clues": [
+                        # Doublon recouvrant clue_02 -> doit être dédupliqué
+                        {
+                            "category": "road_marking",
+                            "label": "Caractère 停 au sol",
+                            "description": "Doublon test",
+                            "ocr_text": "停",
+                            "geo_implication": "Taïwan",
+                            "confidence": 0.9,
+                            "bbox_2d": [755, 592, 928, 682],
+                        },
+                        # Nouveaux micro-indices distincts -> doivent tous être ajoutés !
+                        {
+                            "category": "business_sign",
+                            "label": "Enseigne jaune 傷科 (lecture D->G)",
+                            "description": "Panneau jaune traumatologie traditionnelle",
+                            "ocr_text": "傷科",
+                            "geo_implication": "Clinique traditionnelle taïwanaise",
+                            "confidence": 0.91,
+                            "bbox_2d": [350, 515, 425, 605],
+                        },
+                        {
+                            "category": "reflection_interior",
+                            "label": "Reflet vitrine banderole violette",
+                            "description": "Banderole reflétée en miroir dans la vitre gauche",
+                            "ocr_text": "傳統整復推拿",
+                            "geo_implication": "Commerce situé derrière la caméra",
+                            "confidence": 0.82,
+                            "bbox_2d": [485, 305, 665, 342],
+                        },
+                        {
+                            "category": "street_furniture",
+                            "label": "Miroirs convexes jumeaux sur poteau rouge/blanc",
+                            "description": "Double miroir de sortie de ruelle",
+                            "geo_implication": "Voirie urbaine taïwanaise",
+                            "confidence": 0.89,
+                            "bbox_2d": [515, 612, 622, 650],
+                        },
+                        {
+                            "category": "drainage_curb",
+                            "label": "Lignes rouges 紅線 et grilles d'égout",
+                            "description": "Bordures rouges continues + dalles béton perforées",
+                            "geo_implication": "Réglementation stationnement Taïwan",
+                            "confidence": 0.94,
+                            "bbox_2d": [685, 485, 995, 765],
+                        },
+                    ],
+                }
+            return SimpleNamespace(text=json.dumps(payload), parsed=None, candidates=[], function_calls=[])
+
+    settings = Settings(GEMINI_API_KEY="test-key")
+    store = SessionStore(ttl_seconds=600)
+    sess = store.create_session(
+        filename="taiwan_alley.jpg",
+        config=settings.resolve_model_config(),
+        original_bytes=prep.original_bytes,
+        original_ext=prep.original_ext,
+        original_media_type=prep.original_media_type,
+        gemini_jpeg_bytes=prep.gemini_jpeg_bytes,
+    )
+    ctx = AgentContext(
+        state=sess.state,
+        event_bus=sess.event_bus,
+        gateway=GeminiGateway(settings=settings, client=SimpleNamespace(aio=SimpleNamespace(models=_TwoPassFakeModels()))),
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+        full_res_image_bytes=prep.original_bytes,
+    )
+    report = await ForensicExtractorAgent().run(ctx, prep.exif)
+    assert seen_schemas == ["_RawForensicOutput", "_RawMicroSweepOutput"]
+    assert len(report.clues) == 6
+    assert report.clues[0].ocr_text == "元益蔘藥行"
+    assert "元益蔘藥行" in report.franchise_or_chain_brands
+    assert "傷科" in report.ocr_strings
+
 

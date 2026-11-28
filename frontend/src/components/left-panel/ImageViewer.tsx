@@ -1,5 +1,5 @@
 import { Eye, EyeOff, Maximize2, Move, ZoomIn, ZoomOut } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { VisualClue } from "../../types/geoint";
 
 interface ImageViewerProps {
@@ -20,10 +20,17 @@ export function ImageViewer({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [showBoxes, setShowBoxes] = useState(true);
+  const [hoveredClueId, setHoveredClueId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
 
-  const boxedClues = clues.filter((c) => c.bbox !== null);
+  const indexByClueId = useMemo(() => {
+    const m = new Map<string, number>();
+    clues.forEach((c, idx) => m.set(c.id, idx + 1));
+    return m;
+  }, [clues]);
+
+  const boxedClues = useMemo(() => clues.filter((c) => c.bbox !== null), [clues]);
 
   const resetView = useCallback(() => {
     setZoom(1);
@@ -34,7 +41,7 @@ export function ImageViewer({
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.18 : -0.18;
     setZoom((z) => {
-      const next = Math.min(5, Math.max(0.85, Number((z + delta).toFixed(2))));
+      const next = Math.min(6, Math.max(0.85, Number((z + delta).toFixed(2))));
       if (next <= 1) setPan({ x: 0, y: 0 });
       return next;
     });
@@ -72,7 +79,7 @@ export function ImageViewer({
           </span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(5, Number((z + 0.25).toFixed(2))))}
+            onClick={() => setZoom((z) => Math.min(6, Number((z + 0.25).toFixed(2))))}
             className="rounded p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
           >
             <ZoomIn className="h-3.5 w-3.5" />
@@ -94,9 +101,10 @@ export function ImageViewer({
               ? "border-white/30 bg-white/12 text-zinc-100"
               : "border-white/8 bg-white/[0.03] text-zinc-500 hover:text-zinc-300"
           }`}
+          title="Afficher ou masquer les cadres d'indices sur la photo"
         >
           {showBoxes ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-          <span>Indices ({boxedClues.length})</span>
+          <span>Indices ({clues.length})</span>
         </button>
       </div>
 
@@ -121,7 +129,7 @@ export function ImageViewer({
             src={imageUrl}
             alt="Image cible"
             draggable={false}
-            className="block max-h-[calc(100vh-290px)] max-w-full w-auto h-auto object-contain rounded-sm"
+            className="block max-h-[calc(100vh-380px)] max-w-full w-auto h-auto object-contain rounded-sm"
           />
 
           {isScanning && (
@@ -139,6 +147,9 @@ export function ImageViewer({
               {boxedClues.map((clue) => {
                 const b = clue.bbox!;
                 const isSelected = clue.id === selectedClueId;
+                const isHovered = clue.id === hoveredClueId;
+                const active = isSelected || isHovered;
+                const dimmed = selectedClueId !== null && !active;
                 const w = b.xmax - b.xmin;
                 const h = b.ymax - b.ymin;
 
@@ -146,6 +157,8 @@ export function ImageViewer({
                   <g
                     key={clue.id}
                     className="pointer-events-auto cursor-pointer"
+                    onMouseEnter={() => setHoveredClueId(clue.id)}
+                    onMouseLeave={() => setHoveredClueId((prev) => (prev === clue.id ? null : prev))}
                     onClick={(e) => {
                       e.stopPropagation();
                       onSelectClue(isSelected ? null : clue.id);
@@ -156,9 +169,21 @@ export function ImageViewer({
                       y={b.ymin}
                       width={w}
                       height={h}
-                      fill={isSelected ? "rgba(255, 255, 255, 0.16)" : "rgba(255, 255, 255, 0.04)"}
-                      stroke={isSelected ? "#ffffff" : "rgba(212, 212, 216, 0.72)"}
-                      strokeWidth={isSelected ? 5 : 2.5}
+                      fill={
+                        active
+                          ? "rgba(255, 255, 255, 0.16)"
+                          : dimmed
+                            ? "rgba(255, 255, 255, 0.01)"
+                            : "rgba(255, 255, 255, 0.035)"
+                      }
+                      stroke={
+                        active
+                          ? "#ffffff"
+                          : dimmed
+                            ? "rgba(212, 212, 216, 0.28)"
+                            : "rgba(228, 228, 231, 0.68)"
+                      }
+                      strokeWidth={active ? 2.4 : 1.2}
                       vectorEffect="non-scaling-stroke"
                     />
                   </g>
@@ -170,28 +195,40 @@ export function ImageViewer({
           {showBoxes &&
             boxedClues.map((clue) => {
               const b = clue.bbox!;
+              const num = indexByClueId.get(clue.id) ?? 0;
               const isSelected = clue.id === selectedClueId;
+              const isHovered = clue.id === hoveredClueId;
+              const expanded = isSelected || isHovered || boxedClues.length <= 6;
               const topPct = b.ymin / 10;
               const leftPct = b.xmin / 10;
+
               return (
                 <button
                   key={`${clue.id}-tag`}
                   type="button"
+                  onMouseEnter={() => setHoveredClueId(clue.id)}
+                  onMouseLeave={() => setHoveredClueId((prev) => (prev === clue.id ? null : prev))}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectClue(isSelected ? null : clue.id);
                   }}
                   style={{
-                    top: `${Math.max(0.5, topPct)}%`,
-                    left: `${Math.min(78, leftPct)}%`,
+                    top: `${Math.max(1.2, topPct)}%`,
+                    left: `${Math.min(expanded ? 74 : 94, Math.max(0.5, leftPct))}%`,
                   }}
-                  className={`absolute -translate-y-full rounded px-1.5 py-0.5 font-mono text-[9px] leading-tight whitespace-nowrap shadow-md transition-all cursor-pointer ${
+                  className={`absolute -translate-y-full rounded font-mono leading-tight whitespace-nowrap shadow-md transition-all cursor-pointer ${
                     isSelected
-                      ? "z-30 bg-white text-black font-semibold scale-105"
-                      : "z-20 bg-black/85 text-zinc-200 border border-white/25 hover:bg-white/15"
+                      ? "z-30 bg-white px-1.5 py-0.5 text-[9px] text-black font-semibold scale-105"
+                      : isHovered
+                        ? "z-30 bg-zinc-900/95 px-1.5 py-0.5 text-[9px] text-white border border-white/50"
+                        : expanded
+                          ? "z-20 bg-black/85 px-1.5 py-0.5 text-[9px] text-zinc-200 border border-white/25 hover:bg-white/15"
+                          : "z-20 bg-black/85 px-1 py-0.2 text-[8px] text-zinc-200 border border-white/30 hover:border-white"
                   }`}
                 >
-                  {clue.label.slice(0, 22)} · {Math.round(clue.confidence * 100)}%
+                  {expanded
+                    ? `#${num} ${clue.label.slice(0, 22)} · ${Math.round(clue.confidence * 100)}%`
+                    : `${num}`}
                 </button>
               );
             })}
@@ -199,7 +236,7 @@ export function ImageViewer({
 
         <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500">
           <Move className="h-2.5 w-2.5" />
-          <span>Molette zoom · Glisser</span>
+          <span>Molette zoom · Survoler ou cliquer un indice</span>
         </div>
       </div>
     </div>

@@ -2,9 +2,12 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
+  Check,
   CheckCircle2,
   Clock,
   Cpu,
+  ExternalLink,
+  Images,
   Loader2,
   Lock,
   Play,
@@ -13,12 +16,14 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { resolveApiUrl } from "../../config";
 import type {
   DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
   InvestigationStatus,
   ModelConfigOverride,
+  ReverseImageSample,
   ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
@@ -38,12 +43,14 @@ interface CenterWorkflowOverlayProps {
   errorMessage: string | null;
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedCandidateId: string | null;
   defaultThinking: ThinkingLevel;
   defaultTimeBudget: number | null;
   baseOverride: ModelConfigOverride;
   onSelectCandidate: (id: string) => void;
+  onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
   onRunNextCycle: (payload: DrilldownPayload) => void;
   onRetryCycle: (override: ModelConfigOverride) => void;
@@ -95,12 +102,14 @@ export function CenterWorkflowOverlay({
   errorMessage,
   candidates,
   verifications,
+  reverseSamples,
   verdict,
   selectedCandidateId,
   defaultThinking,
   defaultTimeBudget,
   baseOverride,
   onSelectCandidate,
+  onDecideReverseSample,
   onStartCycle1,
   onRunNextCycle,
   onRetryCycle,
@@ -442,7 +451,24 @@ export function CenterWorkflowOverlay({
     const nextStageLabel =
       nextStage === "district" ? "Quartier précis" : "Rue & Adresse exacte";
 
+    const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
+
     const triggerContinue = () => {
+      if (confirmedSample && confirmedSample.lat !== null && confirmedSample.lng !== null) {
+        onRunNextCycle({
+          mode: "continue_zone",
+          target_stage: "street",
+          focus_label: confirmedSample.extracted_location || confirmedSample.title,
+          focus_lat: confirmedSample.lat,
+          focus_lng: confirmedSample.lng,
+          focus_radius_m: 450,
+          thinking_level: chosenThinking,
+          time_budget_seconds: chosenBudget,
+          model_config_override: baseOverride,
+        });
+        return;
+      }
+
       const lat = focusedCandidate?.lat ?? verdict?.lat ?? 0;
       const lng = focusedCandidate?.lng ?? verdict?.lng ?? 0;
       const label = focusedCandidate
@@ -559,6 +585,105 @@ export function CenterWorkflowOverlay({
           </div>
         </div>
 
+        {/* Échantillons de recherche d'image inversée triés par IA (confirmables / rejetables par l'utilisateur) */}
+        {reverseSamples.length > 0 && (
+          <div className="mt-3 rounded-xl border border-white/10 bg-black/50 p-2.5">
+            <div className="mb-1.5 flex items-center justify-between text-[10px]">
+              <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-zinc-300">
+                <Images className="h-3 w-3 text-zinc-400" />
+                <span>Recherche Inversée · Échantillons triés par IA ({reverseSamples.length})</span>
+              </span>
+              <span className="font-mono text-[9px] text-zinc-500">Seuil auto IA &ge; 95%</span>
+            </div>
+
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {reverseSamples.slice(0, 5).map((sample) => {
+                const imgSrc = resolveApiUrl(sample.proxy_url || sample.image_url);
+                const isConf = sample.user_decision === "confirmed";
+                const isRej = sample.user_decision === "rejected";
+                return (
+                  <div
+                    key={sample.id}
+                    className={`w-[188px] shrink-0 rounded-lg border p-1.5 transition-all ${
+                      isConf
+                        ? "border-emerald-400/55 bg-emerald-500/10"
+                        : isRej
+                          ? "border-white/5 bg-black/40 opacity-45"
+                          : "border-white/12 bg-white/[0.03]"
+                    }`}
+                  >
+                    <div className="relative h-20 w-full overflow-hidden rounded bg-black">
+                      <img src={imgSrc} alt={sample.title} className="h-full w-full object-cover" />
+                      <span
+                        className={`absolute right-1 top-1 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                          sample.similarity_score >= 95 || isConf
+                            ? "bg-emerald-500/90 text-black"
+                            : "bg-black/85 text-zinc-200 border border-white/15"
+                        }`}
+                      >
+                        {sample.similarity_score}%
+                      </span>
+                    </div>
+
+                    <div className="mt-1 flex items-center justify-between gap-1">
+                      <span
+                        className="truncate text-[10px] font-medium text-zinc-200"
+                        title={sample.extracted_location || sample.title}
+                      >
+                        {sample.extracted_location || sample.title}
+                      </span>
+                      {sample.page_url && (
+                        <a
+                          href={sample.page_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="shrink-0 text-zinc-400 hover:text-white"
+                          title="Ouvrir la source Web"
+                        >
+                          <ExternalLink className="h-2.5 w-2.5" />
+                        </a>
+                      )}
+                    </div>
+
+                    <div className="mt-1.5 grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDecideReverseSample(sample.id, isConf ? "pending" : "confirmed")
+                        }
+                        className={`flex items-center justify-center gap-0.5 rounded border py-0.5 font-mono text-[9px] cursor-pointer ${
+                          isConf
+                            ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-200 font-semibold"
+                            : "border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/12"
+                        }`}
+                        title="Confirmer que cette photo montre exactement le même lieu"
+                      >
+                        <Check className="h-2.5 w-2.5" />
+                        <span>Identique</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDecideReverseSample(sample.id, isRej ? "pending" : "rejected")
+                        }
+                        className={`flex items-center justify-center gap-0.5 rounded border py-0.5 font-mono text-[9px] cursor-pointer ${
+                          isRej
+                            ? "border-white/25 bg-white/15 text-zinc-200"
+                            : "border-white/10 bg-black/50 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                        title="Écarter ce faux sosie"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                        <span>Ignorer</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* 3 Actions : Continuer dans cette zone / Refaire en excluant / Verrouiller résultat final */}
         <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
           <button
@@ -566,7 +691,11 @@ export function CenterWorkflowOverlay({
             onClick={triggerContinue}
             className="flex items-center justify-center gap-1.5 rounded-xl bg-zinc-100 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
           >
-            <span className="truncate">Continuer → {nextStageLabel}</span>
+            <span className="truncate">
+              {confirmedSample
+                ? `Cibler l'échantillon confirmé`
+                : `Continuer → ${nextStageLabel}`}
+            </span>
             <ArrowRight className="h-3.5 w-3.5 shrink-0" />
           </button>
 

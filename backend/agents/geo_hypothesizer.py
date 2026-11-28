@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Any, Literal
@@ -10,6 +11,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from backend.agents.base import AgentContext, BaseAgent
+from backend.core.config import get_settings
 from backend.core.gemini_client import _strip_json_fences
 from backend.core.model_registry import elevate_thinking_level
 from backend.prompts.hypothesizer_prompt import (
@@ -24,7 +26,10 @@ from backend.schemas.investigation import (
     OverpassQueryRecord,
     WebSearchRecord,
 )
+from backend.tools.osm_geospatial import search_brand_across_region_osm
 from backend.tools.overpass_validator import OverpassValidationError, validate_overpass_ql
+from backend.tools.reverse_image import reverse_image_search_and_verify
+from backend.tools.web_search import search_web_ddgs
 
 
 class _RawFunnelZone(BaseModel):
@@ -47,7 +52,17 @@ class _RawCandidate(BaseModel):
     prior_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     rationale: str
     supporting_clues: list[str] = Field(default_factory=list)
-    source: Literal["exif_gps", "overpass", "nominatim", "web_search", "visual_reasoning"] = "visual_reasoning"
+    source: Literal[
+        "exif_gps",
+        "overpass",
+        "nominatim",
+        "web_search",
+        "reverse_image_95",
+        "zone_intersection",
+        "road_geometry",
+        "dem_horizon",
+        "visual_reasoning",
+    ] = "visual_reasoning"
 
 
 class _RawPlannedOverpass(BaseModel):
@@ -118,6 +133,29 @@ class GeoHypothesizerAgent(BaseAgent):
                 + "\nExplore impérativement d'autres quartiers, rues ou villes qui n'entrent dans aucune de ces zones exclues.\n"
             )
 
+        # Injection des échantillons de recherche d'image inversée confirmés ou rejetés par l'utilisateur humain
+        confirmed_rev = [s for s in ctx.state.reverse_image_samples if s.user_decision == "confirmed"]
+        rejected_rev = [s for s in ctx.state.reverse_image_samples if s.user_decision == "rejected"]
+        if confirmed_rev:
+            conf_lines = [
+                f"- IDENTIQUE CONFIRMÉ ({s.similarity_score}%) : {s.extracted_location or s.title} "
+                f"| URL: {s.page_url}"
+                + (f" | Coords: ({s.lat:.6f}, {s.lng:.6f})" if s.lat is not None and s.lng is not None else "")
+                for s in confirmed_rev
+            ]
+            user_prompt += (
+                "\n=== RECHERCHE INVERSÉE CONFIRMÉE PAR L'ANALYSTE HUMAIN (PRIORITÉ ABSOLUE 100 %) ===\n"
+                + "\n".join(conf_lines)
+                + "\nAncre obligatoirement ton candidat #1 sur ce lieu exact (via geocode_place si les coordonnées manquent).\n"
+            )
+        if rejected_rev:
+            rej_lines = [f"- FAUX SOSIE REJETÉ : {s.extracted_location or s.title}" for s in rejected_rev[:5]]
+            user_prompt += (
+                "\n=== ÉCHANTILLONS INVERSÉS REJETÉS PAR L'ANALYSTE (NE PAS PRENDRE EN COMPTE) ===\n"
+                + "\n".join(rej_lines)
+                + "\n"
+            )
+
         if ctx.focus_constraint:
             fc = ctx.focus_constraint
             stage_goal = (
@@ -140,10 +178,31 @@ class GeoHypothesizerAgent(BaseAgent):
         research_notes = ""
         tool_traces: list[dict[str, Any]] = []
         inline_hypotheses: _RawHypothesesOutput | None = None
+
+        # Pré-balayage déterministe Cycle 1 (0 appel Hydrogen) :
+        # 1) Énumère l'enseigne détectée dans TOUTES les villes secondaires plausibles (brise le piège SEO Kyiv/Lviv !)
+        # 2) Génère systématiquement les échantillons d'images inversées triés par IA pour l'utilisateur
+        if has_live_tools and cycle == 1 and not ctx.is_time_budget_low(reserve_s=16.0):
+            await self._run_cycle1_presweep(ctx, tool_traces)
+
         rem_before_tools = ctx.remaining_seconds()
-        max_rounds = 1 if (rem_before_tools is not None and rem_before_tools <= 45.0) else 2
-        # Passe 1 : boucle Tool Calling groupée (max 2 tours pour préserver le quota RPM Free Tier)
+        max_rounds = (
+            1
+            if (rem_before_tools is not None and rem_before_tools <= 38.0)
+            else 2
+            if (rem_before_tools is not None and rem_before_tools <= 70.0)
+            else 3
+        )
+        # Passe 1 : boucle Tool Calling groupée
         if (has_live_tools or ctx.state.config.enable_search_grounding) and not ctx.is_time_budget_low(reserve_s=8.0):
+            presweep_context = ""
+            if tool_traces:
+                presweep_context = (
+                    "\n=== PRÉ-BALAYAGE AUTOMATIQUE VILLES SECONDAIRES & RECHERCHE INVERSÉE ===\n"
+                    f"{json.dumps(tool_traces, ensure_ascii=False, indent=2)[:8000]}\n"
+                    "Analyse attentivement TOUTES les adresses de villes secondaires ci-dessus (ex. Ternopil, Ivano-Frankivsk...) "
+                    "et vérifie avec `geocode_place` / `osm_proximity_search` laquelle correspond exactement aux bâtiments voisins !\n"
+                )
             async def _dispatch_tool(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
                 ctx.check_cancelled()
                 handler = ctx.tool_bundle.handlers.get(tool_name)
@@ -154,7 +213,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 return result
 
             tool_result = await ctx.gateway.generate_with_tools(
-                initial_contents=[image_part, user_prompt],
+                initial_contents=[image_part, user_prompt + presweep_context],
                 config=ctx.state.config,
                 system_instruction=system_instruction,
                 function_declarations=ctx.tool_bundle.declarations,
@@ -343,3 +402,163 @@ class GeoHypothesizerAgent(BaseAgent):
             ctx.emit("map_zone_updated", payload, agent=self.name)
 
         return cycle_candidates
+
+    async def _run_cycle1_presweep(
+        self,
+        ctx: AgentContext,
+        tool_traces: list[dict[str, Any]],
+    ) -> None:
+        """
+        Exécute en parallèle au Cycle 1 :
+        1) Le balayage d'enseigne sur les villes secondaires plausibles (anti-biais SEO des grandes villes)
+        2) L'extraction et le tri IA des échantillons de recherche d'image inversée pour validation utilisateur
+        """
+        forensic = ctx.state.forensic_report
+        if forensic is None:
+            return
+
+        # 1. Balayage multi-villes secondaires & commerces uniques pour les enseignes détectées
+        brands = list(forensic.franchise_or_chain_brands)
+        for c in forensic.clues:
+            if c.category in ("business_sign", "reflection_interior") and c.ocr_text:
+                txt = c.ocr_text.strip()
+                if 2 <= len(txt) <= 32 and txt not in brands:
+                    brands.append(txt)
+
+        sec_cities = list(forensic.plausible_secondary_cities)[:5]
+        top_cz = forensic.convergence_zones[0] if forensic.convergence_zones else None
+        region_context = (
+            top_cz.label
+            if top_cz is not None
+            else (forensic.initial_region_hints[0] if forensic.initial_region_hints else "")
+        )
+        if region_context.startswith("[reverse_query]"):
+            region_context = ""
+
+        if brands:
+            primary_brand = brands[0]
+            if top_cz is not None:
+                osm_branches = await search_brand_across_region_osm(
+                    primary_brand,
+                    center_lat=top_cz.center_lat,
+                    center_lng=top_cz.center_lng,
+                    span_deg=5.2,
+                    user_agent=ctx.http_user_agent,
+                )
+                if osm_branches.get("elements_found", 0) > 0:
+                    rec = OverpassQueryRecord(
+                        id=f"ovp_{uuid.uuid4().hex[:8]}",
+                        cycle=1,
+                        purpose=f"[Succursales Régionales Auto] {primary_brand}",
+                        query_ql=str(osm_branches.get("query_ql") or ""),
+                        endpoint_used=str(osm_branches.get("endpoint_used") or ""),
+                        validated=True,
+                        elements_found=int(osm_branches.get("elements_found", 0)),
+                        extracted_points=list(osm_branches.get("extracted_points") or []),
+                        duration_ms=int(osm_branches.get("duration_ms", 0)),
+                    )
+                    ctx.state.overpass_queries.append(rec)
+                    ctx.emit("overpass_query", rec.model_dump(mode="json"), agent=self.name)
+                    tool_traces.append({"tool": "osm_regional_brand_search", "brand": primary_brand, "result": osm_branches})
+
+            # Recherche Web directe sur jusqu'à 2 enseignes distinctives (idéal pour un commerce unique ex. "元益蔘藥行")
+            direct_queries: list[str] = []
+            for b_name in brands[:2]:
+                dq = f'"{b_name}" {region_context}'.strip() if region_context else f'"{b_name}"'
+                if dq not in direct_queries:
+                    direct_queries.append(dq)
+            for city_name in sec_cities[:3]:
+                cq = f'"{primary_brand}" {city_name}'
+                if cq not in direct_queries:
+                    direct_queries.append(cq)
+
+            if direct_queries:
+                async def _search_branch_query(q: str) -> tuple[str, list[dict[str, str]], int]:
+                    ctx.executed_web_queries.add(" ".join(q.lower().split()))
+                    snips, ms = await search_web_ddgs(q, max_results=3)
+                    return q, snips, ms
+
+                city_results = await asyncio.gather(*(_search_branch_query(q) for q in direct_queries[:5]))
+                combined_branch_hits: dict[str, Any] = {}
+                for q, snips, ms in city_results:
+                    if snips:
+                        combined_branch_hits[q] = snips
+                        ws = WebSearchRecord(
+                            id=f"ws_{uuid.uuid4().hex[:8]}",
+                            cycle=1,
+                            source="duckduckgo",
+                            query=q,
+                            result_count=len(snips),
+                            snippets=snips,
+                            duration_ms=ms,
+                        )
+                        ctx.state.web_searches.append(ws)
+                        ctx.emit("web_search", ws.model_dump(mode="json"), agent=self.name)
+                if combined_branch_hits:
+                    tool_traces.append(
+                        {
+                            "tool": "secondary_cities_and_shop_ocr_sweep",
+                            "brands_tested": brands[:2],
+                            "hits": combined_branch_hits,
+                        }
+                    )
+
+        # 2. Génération automatique des échantillons d'image inversée triés par IA (affichés à l'utilisateur)
+        if not ctx.state.reverse_image_samples and not ctx.is_time_budget_low(reserve_s=18.0):
+            rev_queries = [
+                h.replace("[reverse_query]", "").strip()
+                for h in forensic.initial_region_hints
+                if h.startswith("[reverse_query]")
+            ]
+            best_arch_clue = next(
+                (
+                    c
+                    for c in sorted(forensic.clues, key=lambda x: x.confidence, reverse=True)
+                    if c.category in ("landmark", "architecture") and c.bbox is not None
+                ),
+                None,
+            )
+            primary_vq = rev_queries[0] if rev_queries else ""
+            secondary_vq = rev_queries[1] if len(rev_queries) > 1 else None
+            if not primary_vq and best_arch_clue is not None:
+                region_lbl = (
+                    sec_cities[0]
+                    if sec_cities
+                    else (top_cz.label if top_cz else (forensic.initial_region_hints[0] if forensic.initial_region_hints else ""))
+                )
+                primary_vq = f"{best_arch_clue.label} {region_lbl}".strip()
+
+            if primary_vq:
+                cfg = get_settings()
+                crop_box = best_arch_clue.bbox.as_list() if best_arch_clue and best_arch_clue.bbox else None
+                try:
+                    rev_outcome, rev_ms = await reverse_image_search_and_verify(
+                        visual_query=primary_vq,
+                        secondary_query=secondary_vq,
+                        ctx=ctx,
+                        crop_bbox_0_1000=crop_box,
+                        serpapi_api_key=cfg.serpapi_api_key,
+                        user_agent=ctx.http_user_agent,
+                    )
+                    ws_rev = WebSearchRecord(
+                        id=f"rev_{uuid.uuid4().hex[:8]}",
+                        cycle=1,
+                        source="reverse_image",
+                        query=f"[Échantillons IA] {primary_vq}",
+                        result_count=len(ctx.state.reverse_image_samples),
+                        snippets=[
+                            {
+                                "title": f"[{s.similarity_score}%] {s.extracted_location or s.title}",
+                                "url": s.page_url,
+                                "snippet": s.ai_rationale,
+                            }
+                            for s in ctx.state.reverse_image_samples[:4]
+                        ],
+                        duration_ms=rev_ms,
+                    )
+                    ctx.state.web_searches.append(ws_rev)
+                    ctx.emit("web_search", ws_rev.model_dump(mode="json"), agent=self.name)
+                    # Ne transmet à l'IA comme preuve automatique QUE si >= 95 % !
+                    tool_traces.append({"tool": "reverse_image_search", "result": rev_outcome})
+                except Exception:
+                    pass

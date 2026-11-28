@@ -274,7 +274,7 @@ def build_high_res_bbox_crops_strip(
         w, h = rgb.size
         tiles: list[tuple[str, bytes]] = []
 
-        for label, ymin, xmin, ymax, xmax in boxes[:6]:
+        for label, ymin, xmin, ymax, xmax in boxes[:9]:
             bw = max(10, xmax - xmin)
             bh = max(10, ymax - ymin)
             pad_x = int(bw * margin_ratio)
@@ -307,3 +307,70 @@ def build_high_res_bbox_crops_strip(
         return None
 
     return build_contact_sheet(tiles, tile_width=tile_size, tile_height=tile_size, max_cols=3)
+
+
+def build_exhaustiveness_inspection_sheet(
+    full_res_bytes: bytes,
+    priority_boxes: list[tuple[str, int, int, int, int]] | None = None,
+    *,
+    tile_width: int = 520,
+    tile_height: int = 390,
+) -> bytes | None:
+    """
+    Génère une planche-contact HD 6 zones à partir de l'image pleine résolution afin de forcer
+    l'inspection exhaustive des quatre quadrants, du fond de rue / horizon central zoomé et des
+    enseignes ou reflets subtils ignorés lors du survol global :
+      #1 HAUT-GAUCHE   [0..540, 0..540]
+      #2 HAUT-DROITE   [0..540, 460..1000]
+      #3 BAS-GAUCHE    [460..1000, 0..540]   (vitrines, reflets miroirs, trottoir, végétation)
+      #4 BAS-DROITE    [460..1000, 460..1000] (chaussée, marquages, grilles d'égout, bordures)
+      #5 FOND CENTRAL  [240..760, 270..730]  (carrefour au loin, miroirs, scooters, petits panneaux)
+      #6 AXE HAUT / CROP PRIORITAIRE (enseignes suspendues axiales ou découpe prioritaire zoomée)
+    """
+    if not full_res_bytes:
+        return None
+
+    with Image.open(io.BytesIO(full_res_bytes)) as src:
+        rgb = ImageOps.exif_transpose(src).convert("RGB")
+        w, h = rgb.size
+        if w < 120 or h < 120:
+            return None
+
+        sectors: list[tuple[str, int, int, int, int]] = [
+            ("Q1 Haut-Gauche", 0, 0, 540, 540),
+            ("Q2 Haut-Droite", 0, 460, 540, 1000),
+            ("Q3 Bas-Gauche/Reflet", 460, 0, 1000, 540),
+            ("Q4 Bas-Droite/Sol", 460, 460, 1000, 1000),
+            ("Z5 Fond-Carrefour", 240, 270, 760, 730),
+        ]
+        if priority_boxes:
+            lbl, ymin, xmin, ymax, xmax = priority_boxes[0]
+            pad_x = max(25, int((xmax - xmin) * 0.25))
+            pad_y = max(25, int((ymax - ymin) * 0.25))
+            sectors.append(
+                (
+                    f"Z6 {lbl[:13]}",
+                    max(0, ymin - pad_y),
+                    max(0, xmin - pad_x),
+                    min(1000, ymax + pad_y),
+                    min(1000, xmax + pad_x),
+                )
+            )
+        else:
+            sectors.append(("Z6 Haut-Centre", 0, 240, 520, 760))
+
+        tiles: list[tuple[str, bytes]] = []
+        for label, ymin, xmin, ymax, xmax in sectors:
+            px0 = int(xmin / 1000.0 * w)
+            py0 = int(ymin / 1000.0 * h)
+            px1 = max(px0 + 16, int(xmax / 1000.0 * w))
+            py1 = max(py0 + 16, int(ymax / 1000.0 * h))
+            crop = rgb.crop((px0, py0, min(w, px1), min(h, py1)))
+            fitted = ImageOps.contain(crop, (tile_width, tile_height), method=Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", (tile_width, tile_height), color=(10, 11, 14))
+            canvas.paste(fitted, ((tile_width - fitted.width) // 2, (tile_height - fitted.height) // 2))
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=91)
+            tiles.append((label, buf.getvalue()))
+
+    return build_contact_sheet(tiles, tile_width=tile_width, tile_height=tile_height, max_cols=3)

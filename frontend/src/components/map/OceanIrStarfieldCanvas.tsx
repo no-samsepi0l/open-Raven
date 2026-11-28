@@ -1,0 +1,199 @@
+import { useEffect, useRef } from "react";
+
+interface OceanIrStarfieldCanvasProps {
+  lng: number;
+  lat: number;
+  zoom: number;
+  isGlobe: boolean;
+}
+
+interface Star3D {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  alpha: number;
+  softGlow: boolean;
+}
+
+const OCEAN_IR_SPACE_BG = "#353535";
+const STAR_COUNT = 2600;
+
+/**
+ * Générateur déterministe (Mulberry32) pour obtenir une voûte étoilée
+ * identique et équilibrée à chaque session sans clignotement parasite.
+ */
+function createSeededStars(count: number): Star3D[] {
+  let seed = 0x6f636561; // "ocea"
+  const nextRand = () => {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const stars: Star3D[] = [];
+  for (let i = 0; i < count; i++) {
+    // Distribution uniforme sur la sphère céleste 3D
+    const u = nextRand() * 2 - 1;
+    const theta = nextRand() * Math.PI * 2;
+    const rXY = Math.sqrt(Math.max(0, 1 - u * u));
+    const x = rXY * Math.cos(theta);
+    const y = u;
+    const z = rXY * Math.sin(theta);
+
+    const tier = nextRand();
+    let radius: number;
+    let alpha: number;
+    let softGlow = false;
+
+    if (tier < 0.66) {
+      // Étoiles fines discrètes
+      radius = 0.52 + nextRand() * 0.34;
+      alpha = 0.18 + nextRand() * 0.24;
+    } else if (tier < 0.92) {
+      // Étoiles moyennes argentées
+      radius = 0.85 + nextRand() * 0.38;
+      alpha = 0.44 + nextRand() * 0.28;
+    } else {
+      // Étoiles franches brillantes type OceanIR
+      radius = 1.22 + nextRand() * 0.55;
+      alpha = 0.74 + nextRand() * 0.22;
+      softGlow = tier > 0.968;
+    }
+
+    stars.push({ x, y, z, radius, alpha, softGlow });
+  }
+  return stars;
+}
+
+const CELESTIAL_STARS = createSeededStars(STAR_COUNT);
+
+/**
+ * Ciel spatial gris anthracite (#353535) et champ d'étoiles 3D haute densité fidèle à OceanIR.
+ * Placé derrière le canevas WebGL transparent (`alpha: true`) de MapLibre : le disque opaque
+ * du globe terrestre masque naturellement les étoiles situées derrière la Terre.
+ */
+export function OceanIrStarfieldCanvas({
+  lng,
+  lat,
+  zoom,
+  isGlobe,
+}: OceanIrStarfieldCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
+    width: 0,
+    height: 0,
+    dpr: 1,
+  });
+  const cameraRef = useRef({ lng, lat, zoom, isGlobe });
+  cameraRef.current = { lng, lat, zoom, isGlobe };
+
+  const drawStars = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    const { width, height, dpr } = sizeRef.current;
+    if (width <= 0 || height <= 0) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = OCEAN_IR_SPACE_BG;
+    ctx.fillRect(0, 0, width, height);
+
+    const cam = cameraRef.current;
+    // Atténuation progressive lorsqu'on plonge à l'échelle rue ou en projection 2D
+    const zoomVisibility = !cam.isGlobe
+      ? 0
+      : cam.zoom <= 5.2
+        ? 1
+        : Math.max(0, 1 - (cam.zoom - 5.2) / 1.8);
+
+    if (zoomVisibility <= 0.01) return;
+
+    // Parallaxe stellaire subtile couplée à la rotation du globe
+    const yaw = (-cam.lng * 0.32 * Math.PI) / 180;
+    const pitch = (cam.lat * 0.24 * Math.PI) / 180;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const cosP = Math.cos(pitch);
+    const sinP = Math.sin(pitch);
+
+    const cx = width * 0.5;
+    const cy = height * 0.5;
+    // Focale stéréographique large couvrant tout le viewport avec une densité homogène (~1 étoile / 950 px²)
+    const focal = Math.hypot(width, height) * 0.62;
+
+    for (let i = 0; i < CELESTIAL_STARS.length; i++) {
+      const s = CELESTIAL_STARS[i];
+
+      // Rotation Y (longitude) puis X (latitude)
+      const x1 = s.x * cosY + s.z * sinY;
+      const z1 = -s.x * sinY + s.z * cosY;
+      const y2 = s.y * cosP - z1 * sinP;
+      const z2 = s.y * sinP + z1 * cosP;
+
+      if (z2 <= 0.08) continue;
+
+      // Projection stéréographique douce sans distorsion aux coins
+      const inv = focal / (1 + z2);
+      const sx = cx + x1 * inv;
+      const sy = cy - y2 * inv;
+
+      if (sx < -4 || sx > width + 4 || sy < -4 || sy > height + 4) continue;
+
+      const a = s.alpha * zoomVisibility;
+      if (s.softGlow) {
+        ctx.fillStyle = `rgba(255, 255, 255, ${(a * 0.22).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, s.radius * 2.15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = `rgba(255, 255, 255, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, s.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const updateSize = () => {
+      const parent = canvas.parentElement;
+      if (!parent) return;
+      const rect = parent.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const width = Math.max(1, Math.round(rect.width));
+      const height = Math.max(1, Math.round(rect.height));
+
+      sizeRef.current = { width, height, dpr };
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      drawStars();
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    if (canvas.parentElement) ro.observe(canvas.parentElement);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    drawStars();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lng, lat, zoom, isGlobe]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-0 z-0 h-full w-full select-none"
+    />
+  );
+}

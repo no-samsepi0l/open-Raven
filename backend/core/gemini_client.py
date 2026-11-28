@@ -354,6 +354,7 @@ class GeminiGateway:
             include_thinking = True
             slot_thinking: ThinkingLevel | None = thinking_level
             downgraded_for_empty = False
+            slot_timeout = min(effective_timeout, 35.0) if (slot_pos >= 2 and next_slot is not None) else effective_timeout
             slot_tools: list[types.Tool] | None = (
                 [t for t in tools if getattr(t, "google_search", None) is None] or None
                 if (tools and self._grounding_quota_unavailable)
@@ -382,7 +383,7 @@ class GeminiGateway:
                                 contents=contents,
                                 config=gen_config,
                             ),
-                            timeout=effective_timeout,
+                            timeout=slot_timeout,
                         )
 
                     if require_non_empty:
@@ -452,12 +453,12 @@ class GeminiGateway:
                     last_error = exc
                     logger.warning(
                         "Timeout (%.0fs) sur %s (tentative %d/%d)",
-                        effective_timeout,
+                        slot_timeout,
                         current_label,
                         attempt + 1,
                         self._max_retries + 1,
                     )
-                    self._circuit_breaker.trip(cb_key, cooldown_seconds=90.0, reason="timeout_exceeded")
+                    self._circuit_breaker.trip(cb_key, cooldown_seconds=600.0, reason="timeout_exceeded")
                     if next_slot is not None and next_label:
                         switched_from_first = True
                         if on_model_switch:

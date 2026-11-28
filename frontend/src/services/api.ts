@@ -5,6 +5,7 @@ import type {
   ModelConfigOverride,
   ModelsResponse,
   ProvidersStatusResponse,
+  ReverseImageSample,
 } from "../types/geoint";
 
 async function handleJson<T>(resp: Response): Promise<T> {
@@ -79,6 +80,22 @@ export async function finalizeInvestigation(
   if (!resp.ok) {
     throw new Error(`Échec de validation finale (HTTP ${resp.status})`);
   }
+}
+
+export async function decideReverseSample(
+  investigationId: string,
+  sampleId: string,
+  decision: "pending" | "confirmed" | "rejected"
+): Promise<ReverseImageSample> {
+  const resp = await fetch(
+    resolveApiUrl(`/api/investigations/${investigationId}/reverse-samples/${sampleId}`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    }
+  );
+  return handleJson<ReverseImageSample>(resp);
 }
 
 export function getExportUrl(investigationId: string, format: "markdown" | "json"): string {

@@ -5,24 +5,26 @@ set -euo pipefail
 MODE="${1:---staged}"
 
 # Motif couvrant : clés Google/Gemini (AIza...), tokens GitHub (ghp_/github_pat_),
-# vrais tokens Mapillary hexadécimaux (MLY|<16+ hex>), clés OpenAI/Anthropic (sk-...) et clés privées PEM.
-SECRET_REGEX='AIza[0-9A-Za-z_-]{30,}|(ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{40,}|MLY\|[0-9a-fA-F]{16,}|sk-(proj-|ant-)?[0-9A-Za-z_-]{25,}|-----BEGIN (RSA |EC |OPENSSH |PRIVATE )?KEY-----'
+# vrais tokens Mapillary hexadécimaux (MLY|<16+ hex>), clés OpenAI/Anthropic (sk-...),
+# clés SerpApi hexadécimales 64 chars assignées et clés privées PEM.
+SECRET_REGEX='AIza[0-9A-Za-z_-]{30,}|(ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{40,}|MLY\|[0-9a-fA-F]{16,}|sk-(proj-|ant-)?[0-9A-Za-z_-]{25,}|SERPAPI_API_KEY=[0-9a-fA-F]{32,}|GEMINI_API_KEYS?=AIza|-----BEGIN (RSA |EC |OPENSSH |PRIVATE )?KEY-----'
 
 if [[ "$MODE" == "--all" ]]; then
-  TRACKED_ENV=$(git ls-files | grep -E '(^|/)(\.env|\.env\..*)$' | grep -vE '\.env\.example$' || true)
+  CANDIDATE_FILES=$(git ls-files --cached --others --exclude-standard)
+  TRACKED_ENV=$(echo "$CANDIDATE_FILES" | grep -E '(^|/)(\.env|\.env\..*)$' | grep -vE '\.env\.example$' || true)
   if [[ -n "$TRACKED_ENV" ]]; then
-    echo "❌ ERREUR SÉCURITÉ : Fichier .env suivi par Git détecté :"
+    echo "❌ ERREUR SÉCURITÉ : Fichier .env suivi ou non ignoré par Git détecté :"
     echo "$TRACKED_ENV"
     exit 1
   fi
 
-  MATCHES=$(git grep -nE "$SECRET_REGEX" -- . ':!scripts/check_secrets.sh' || true)
+  MATCHES=$(echo "$CANDIDATE_FILES" | grep -v '^scripts/check_secrets\.sh$' | xargs -r grep -nHE "$SECRET_REGEX" 2>/dev/null || true)
   if [[ -n "$MATCHES" ]]; then
-    echo "❌ ERREUR SÉCURITÉ : Clé API ou secret potentiel détecté dans les fichiers suivis :"
-    echo "$MATCHES"
+    echo "❌ ERREUR SÉCURITÉ : Clé API ou secret potentiel détecté dans l'arbre de travail :"
+    echo "$MATCHES" | sed -E 's/(AIza[0-9A-Za-z_-]{6})[0-9A-Za-z_-]+/\1***REDACTED***/g'
     exit 1
   fi
-  echo "✅ Aucun secret ni fichier .env détecté dans le dépôt Git."
+  echo "✅ Aucun secret ni fichier .env détecté dans le dépôt Git (fichiers suivis + non suivis)."
   exit 0
 fi
 

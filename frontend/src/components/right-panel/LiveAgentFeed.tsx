@@ -72,28 +72,28 @@ export function LiveAgentFeed({
           return (
             <div
               key={ev.event_id}
-              className="rounded-lg border border-orange-500/30 bg-orange-500/8 px-2.5 py-2 text-xs"
+              className="rounded-xl border border-white/15 bg-white/[0.04] px-2.5 py-2 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-orange-400">
-                  <Sparkles className="h-3.5 w-3.5" />
+                <div className="flex items-center gap-1.5 font-semibold text-zinc-100">
+                  <Sparkles className="h-3.5 w-3.5 text-zinc-300" />
                   <span>{ev.agent}</span>
                 </div>
                 <span className="font-mono text-[9px] text-zinc-500">
                   C{ev.cycle} · {ts}
                 </span>
               </div>
-              <div className="mt-0.5 text-[11px] font-medium text-zinc-100">
+              <div className="mt-0.5 text-[11px] font-medium text-zinc-200">
                 {String(ev.payload.step || "")}
               </div>
               <div className="mt-1 flex flex-wrap gap-1.5 font-mono text-[9px]">
                 {Boolean(ev.payload.model) && (
-                  <span className="rounded bg-black px-1.5 py-0.5 text-emerald-400 border border-emerald-500/25">
+                  <span className="rounded bg-black/70 px-1.5 py-0.5 text-zinc-200 border border-white/15">
                     {String(ev.payload.model)}
                   </span>
                 )}
                 {Boolean(ev.payload.thinking_level) && (
-                  <span className="rounded bg-black px-1.5 py-0.5 text-zinc-400 border border-white/8">
+                  <span className="rounded bg-black/70 px-1.5 py-0.5 text-zinc-400 border border-white/10">
                     thinking:{String(ev.payload.thinking_level)}
                   </span>
                 )}
@@ -106,18 +106,18 @@ export function LiveAgentFeed({
           return (
             <div
               key={ev.event_id}
-              className="rounded-lg border border-orange-500/45 bg-orange-500/12 px-2.5 py-2 text-[11px]"
+              className="rounded-xl border border-white/15 bg-white/[0.03] px-2.5 py-2 text-[11px]"
             >
-              <div className="flex items-center justify-between text-orange-400 font-semibold">
+              <div className="flex items-center justify-between text-zinc-200 font-semibold">
                 <span className="flex items-center gap-1.5">
-                  <Zap className="h-3.5 w-3.5" /> Bascule clé / modèle (contexte conservé)
+                  <Zap className="h-3.5 w-3.5 text-zinc-300" /> Bascule clé / modèle (contexte conservé)
                 </span>
-                <span className="font-mono text-[9px]">{ts}</span>
+                <span className="font-mono text-[9px] text-zinc-500">{ts}</span>
               </div>
-              <div className="mt-1 font-mono text-[10px] text-zinc-100">
+              <div className="mt-1 font-mono text-[10px] text-zinc-200">
                 {String(ev.payload.from_model)} → {String(ev.payload.to_model)}
               </div>
-              <div className="mt-0.5 font-mono text-[9px] text-orange-300/80">
+              <div className="mt-0.5 font-mono text-[9px] text-zinc-400">
                 Raison : {String(ev.payload.reason)}
               </div>
             </div>
@@ -127,24 +127,25 @@ export function LiveAgentFeed({
         if (ev.type === "clue_detected") {
           const clue = ev.payload as unknown as VisualClue;
           const active = clue.id === selectedClueId;
+          const zCount = clue.regional_zones?.length ?? 0;
           return (
             <button
               key={ev.event_id}
               type="button"
               onClick={() => onSelectClue(clue.id)}
-              className={`w-full rounded-md border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+              className={`w-full rounded-lg border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                 active
-                  ? "border-emerald-500/65 bg-emerald-500/15"
-                  : "border-white/8 bg-black hover:border-orange-500/45 hover:bg-white/5"
+                  ? "border-white/50 bg-white/12"
+                  : "border-white/8 bg-black/60 hover:border-white/25 hover:bg-white/[0.04]"
               }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-100 truncate">
-                  <Crosshair className={`h-3 w-3 shrink-0 ${active ? "text-emerald-400" : "text-red-400"}`} />
+                  <Crosshair className={`h-3 w-3 shrink-0 ${active ? "text-white" : "text-zinc-400"}`} />
                   <span className="truncate">{clue.label}</span>
                 </span>
-                <span className="font-mono text-[10px] text-orange-400 shrink-0">
-                  {Math.round(clue.confidence * 100)}%
+                <span className="font-mono text-[10px] text-zinc-300 shrink-0">
+                  {Math.round(clue.confidence * 100)}%{zCount > 0 ? ` · ${zCount}z` : ""}
                 </span>
               </div>
               <p className="mt-0.5 text-[10px] text-zinc-400 leading-snug">{clue.geo_implication}</p>

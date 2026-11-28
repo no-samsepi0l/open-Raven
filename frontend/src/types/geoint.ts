@@ -75,15 +75,22 @@ export type ClueCategory =
   | "road_sign"
   | "bollard"
   | "utility_pole"
+  | "street_furniture"
+  | "drainage_curb"
   | "architecture"
+  | "building_fixture"
+  | "reflection_interior"
   | "road_marking"
+  | "vehicle"
   | "vegetation"
+  | "soil_geology"
   | "sun_shadow"
   | "language_script"
   | "business_sign"
   | "transit"
   | "landmark"
   | "topography"
+  | "atmosphere_camera"
   | "other";
 
 export interface BoundingBox {
@@ -114,6 +121,14 @@ export interface ExifMetadata {
   raw_tags: Record<string, string>;
 }
 
+export interface ClueFootprintZone {
+  label: string;
+  center_lat: number;
+  center_lng: number;
+  radius_km: number;
+  specificity_weight: number;
+}
+
 export interface VisualClue {
   id: string;
   category: ClueCategory;
@@ -123,12 +138,13 @@ export interface VisualClue {
   geo_implication: string;
   confidence: number;
   bbox: BoundingBox | null;
+  regional_zones?: ClueFootprintZone[];
 }
 
 export interface WebSearchRecord {
   id: string;
   cycle: number;
-  source: "duckduckgo" | "wikipedia" | "wikidata" | "google_grounding";
+  source: "duckduckgo" | "wikipedia" | "wikidata" | "google_grounding" | "reverse_image" | "dem_horizon";
   query: string;
   result_count: number;
   snippets: Array<{ title?: string; url?: string; snippet?: string }>;
@@ -174,12 +190,21 @@ export interface GeoCandidate {
   prior_confidence: number;
   rationale: string;
   supporting_clues: string[];
-  source: "exif_gps" | "overpass" | "nominatim" | "web_search" | "visual_reasoning";
+  source:
+    | "exif_gps"
+    | "overpass"
+    | "nominatim"
+    | "web_search"
+    | "reverse_image_95"
+    | "zone_intersection"
+    | "road_geometry"
+    | "dem_horizon"
+    | "visual_reasoning";
 }
 
 export interface StreetPhoto {
   id: string;
-  provider: "panoramax" | "mapillary" | "wikimedia" | "google_street_view";
+  provider: "panoramax" | "kartaview" | "mapillary" | "wikimedia" | "esri_aerial" | "google_street_view";
   image_url: string;
   proxy_url: string | null;
   viewer_url: string | null;
@@ -191,6 +216,24 @@ export interface StreetPhoto {
   is_panorama_360: boolean;
   captured_at: string | null;
   attribution: string | null;
+}
+
+export interface ReverseImageSample {
+  id: string;
+  cycle: number;
+  source: string;
+  title: string;
+  page_url: string;
+  image_url: string;
+  proxy_url: string | null;
+  crop_proxy_url: string | null;
+  extracted_location: string | null;
+  lat: number | null;
+  lng: number | null;
+  similarity_score: number;
+  is_exact_match_95: boolean;
+  ai_rationale: string;
+  user_decision: "pending" | "confirmed" | "rejected";
 }
 
 export interface VisualVerificationResult {
@@ -263,6 +306,7 @@ export type SSEEventType =
   | "clue_detected"
   | "bbox_ready"
   | "web_search"
+  | "reverse_samples_ready"
   | "overpass_query"
   | "map_zone_updated"
   | "candidate_verified"

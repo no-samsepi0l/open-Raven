@@ -30,9 +30,11 @@ from backend.schemas.models import (
     ModelsResponse,
     ProvidersStatusResponse,
     ProviderStatusItem,
+    ReverseSampleDecisionRequest,
 )
 from backend.tools.external_links import build_verification_links
 from backend.tools.image_utils import prepare_investigation_image
+from backend.tools.osm_geospatial import geocode_osm
 from backend.tools.tool_registry import build_default_tool_bundle
 
 _START_TIME = time.monotonic()
@@ -524,6 +526,53 @@ def create_api_router(
                 session.state.verdict.verification_links = build_verification_links(chosen.lat, chosen.lng)
 
         return session.state
+
+    @router.post("/investigations/{investigation_id}/reverse-samples/{sample_id}")
+    async def update_reverse_sample_decision(
+        investigation_id: str,
+        sample_id: str,
+        payload: ReverseSampleDecisionRequest,
+    ):
+        """Permet à l'utilisateur de confirmer ('identique / prendre en compte') ou rejeter un échantillon inversé."""
+        session = store.get(investigation_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+
+        sample = next((s for s in session.state.reverse_image_samples if s.id == sample_id), None)
+        if sample is None:
+            raise HTTPException(status_code=404, detail="Échantillon de recherche inversée introuvable.")
+
+        sample.user_decision = payload.decision
+        if payload.decision == "confirmed" and (sample.lat is None or sample.lng is None) and sample.extracted_location:
+            try:
+                places, _, _ = await geocode_osm(
+                    sample.extracted_location,
+                    limit=1,
+                    user_agent=cfg.http_user_agent,
+                )
+                if places:
+                    sample.lat = float(places[0]["lat"])
+                    sample.lng = float(places[0]["lng"])
+            except Exception:
+                pass
+        elif payload.decision == "rejected" and sample.lat is not None and sample.lng is not None:
+            session.state.excluded_locations.append(
+                ExcludedLocation(
+                    label=f"Échantillon inversé rejeté : {sample.extracted_location or sample.title}",
+                    lat=sample.lat,
+                    lng=sample.lng,
+                    exclusion_radius_m=250.0,
+                )
+            )
+
+        if not session.event_bus.is_closed:
+            session.event_bus.emit(
+                "reverse_samples_ready",
+                {"samples": [s.model_dump(mode="json") for s in session.state.reverse_image_samples]},
+                agent="UserAnalyst",
+                cycle=session.state.current_cycle,
+            )
+        return sample
 
     @router.get("/investigations/{investigation_id}/image")
     async def get_investigation_image(investigation_id: str) -> FileResponse:

@@ -1,62 +1,51 @@
-import { Activity, Columns2, Target } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Activity, Columns2 } from "lucide-react";
+import { useState } from "react";
 import type {
-  DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
+  GeoZone,
   InvestigationStatus,
-  ModelConfigOverride,
+  ReverseImageSample,
   SSEEvent,
-  ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
 import { LiveAgentFeed } from "./LiveAgentFeed";
-import { ResultsPanel } from "./ResultsPanel";
 import { VisualComparator } from "./VisualComparator";
 
 interface FeedAndComparePanelProps {
   status: InvestigationStatus;
+  currentCycle: number;
   events: SSEEvent[];
   targetImageUrl: string | null;
+  zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedClueId: string | null;
   selectedCandidateId: string | null;
-  defaultThinking: ThinkingLevel;
-  defaultTimeBudget: number | null;
-  modelOverride: ModelConfigOverride;
   onSelectClue: (clueId: string) => void;
   onSelectCandidate: (candidateId: string) => void;
-  onDrilldown: (payload: DrilldownPayload) => void;
+  onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
 }
 
 export function FeedAndComparePanel({
   status,
+  currentCycle,
   events,
   targetImageUrl,
+  zoneHistory,
   candidates,
   verifications,
+  reverseSamples,
   verdict,
   selectedClueId,
   selectedCandidateId,
-  defaultThinking,
-  defaultTimeBudget,
-  modelOverride,
   onSelectClue,
   onSelectCandidate,
-  onDrilldown,
+  onDecideReverseSample,
 }: FeedAndComparePanelProps) {
-  const [activeTab, setActiveTab] = useState<"results" | "feed" | "compare">("feed");
-
-  // Bascule automatiquement sur l'onglet clair "Résultats" dès que le verdict final est prêt
-  useEffect(() => {
-    if (status === "completed" && verdict) {
-      setActiveTab("results");
-    } else if (status === "running" && events.length <= 2) {
-      setActiveTab("feed");
-    }
-  }, [status, verdict, events.length]);
+  const [activeTab, setActiveTab] = useState<"feed" | "compare">("feed");
 
   const handleOpenComparator = (candidateId: string) => {
     onSelectCandidate(candidateId);
@@ -64,34 +53,21 @@ export function FeedAndComparePanel({
   };
 
   return (
-    <aside className="flex h-full flex-col border-l border-white/[0.07] bg-[#050507]">
-      <div className="grid grid-cols-3 border-b border-white/[0.07] bg-black px-1.5 pt-1.5 gap-1">
-        <button
-          type="button"
-          onClick={() => setActiveTab("results")}
-          className={`flex items-center justify-center gap-1 rounded-t-md border-b-2 px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-            activeTab === "results"
-              ? "border-emerald-500 text-emerald-400 bg-[#0b0b0e]"
-              : "border-transparent text-zinc-500 hover:text-zinc-200"
-          }`}
-        >
-          <Target className="h-3.5 w-3.5" />
-          <span>Résultats</span>
-        </button>
-
+    <aside className="flex h-full flex-col border-l border-white/10 ocean-glass-subtle">
+      <div className="grid grid-cols-2 border-b border-white/10 bg-black/70 px-2 pt-2 gap-1.5">
         <button
           type="button"
           onClick={() => setActiveTab("feed")}
-          className={`flex items-center justify-center gap-1 rounded-t-md border-b-2 px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+          className={`flex items-center justify-center gap-1.5 rounded-t-lg border-b-2 px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
             activeTab === "feed"
-              ? "border-orange-500 text-orange-400 bg-[#0b0b0e]"
-              : "border-transparent text-zinc-500 hover:text-zinc-200"
+              ? "border-white text-white bg-white/[0.06]"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
           }`}
         >
           <Activity className="h-3.5 w-3.5" />
           <span>Live Feed</span>
           {events.length > 0 && (
-            <span className="rounded bg-white/8 px-1 font-mono text-[9px] text-zinc-400">
+            <span className="rounded bg-white/10 px-1.5 py-0.2 font-mono text-[9px] text-zinc-300">
               {events.length}
             </span>
           )}
@@ -100,54 +76,42 @@ export function FeedAndComparePanel({
         <button
           type="button"
           onClick={() => setActiveTab("compare")}
-          className={`flex items-center justify-center gap-1 rounded-t-md border-b-2 px-2 py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+          className={`flex items-center justify-center gap-1.5 rounded-t-lg border-b-2 px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
             activeTab === "compare"
-              ? "border-red-500 text-red-400 bg-[#0b0b0e]"
-              : "border-transparent text-zinc-500 hover:text-zinc-200"
+              ? "border-white text-white bg-white/[0.06]"
+              : "border-transparent text-zinc-400 hover:text-zinc-200"
           }`}
         >
           <Columns2 className="h-3.5 w-3.5" />
           <span>Visuel</span>
-          {verifications.length > 0 && (
-            <span className="rounded bg-emerald-500/20 px-1 font-mono text-[9px] text-emerald-400">
-              {verifications.length}
+          {candidates.length > 0 && (
+            <span className="rounded bg-white/12 px-1.5 py-0.2 font-mono text-[9px] text-zinc-200">
+              C{Math.max(...candidates.map((c) => c.cycle))}
             </span>
           )}
         </button>
       </div>
 
-      {activeTab === "results" && (
-        <ResultsPanel
-          status={status}
-          verdict={verdict}
-          candidates={candidates}
-          verifications={verifications}
-          selectedCandidateId={selectedCandidateId}
-          defaultThinking={defaultThinking}
-          defaultTimeBudget={defaultTimeBudget}
-          modelOverride={modelOverride}
-          onSelectCandidate={onSelectCandidate}
-          onOpenComparator={handleOpenComparator}
-          onDrilldown={onDrilldown}
-        />
-      )}
-
-      {activeTab === "feed" && (
+      {activeTab === "feed" ? (
         <LiveAgentFeed
           events={events}
           selectedClueId={selectedClueId}
           onSelectClue={onSelectClue}
           onSelectCandidate={handleOpenComparator}
         />
-      )}
-
-      {activeTab === "compare" && (
+      ) : (
         <VisualComparator
+          status={status}
+          currentCycle={currentCycle}
           targetImageUrl={targetImageUrl}
+          zoneHistory={zoneHistory}
           candidates={candidates}
           verifications={verifications}
+          reverseSamples={reverseSamples}
+          verdict={verdict}
           selectedCandidateId={selectedCandidateId}
           onSelectCandidate={onSelectCandidate}
+          onDecideReverseSample={onDecideReverseSample}
         />
       )}
     </aside>

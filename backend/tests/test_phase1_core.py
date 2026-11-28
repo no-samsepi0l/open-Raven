@@ -278,19 +278,28 @@ def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
     """Vérifie que chaque schéma Pydantic envoyé en response_schema passe t_schema() du SDK google-genai."""
     from google.genai import _transformers as genai_transformers
 
-    from backend.agents.forensic_extractor import _RawForensicOutput, _RawZoomOcrOutput
+    from backend.agents.forensic_extractor import (
+        _RawForensicOutput,
+        _RawMicroSweepOutput,
+        _RawZoomOcrOutput,
+    )
     from backend.agents.geo_hypothesizer import _RawHypothesesOutput
     from backend.agents.orchestrator import _RawCritiqueOutput, _RawFinalVerdictOutput
     from backend.agents.street_verifier import _RawContactSheetTriage, _RawVisualComparison
+    from backend.tools.aerial_verifier import _RawAerialVerificationOutput
+    from backend.tools.reverse_image import _RawReverseImageAuditOutput
 
     for schema_cls in (
         _RawForensicOutput,
+        _RawMicroSweepOutput,
         _RawZoomOcrOutput,
         _RawHypothesesOutput,
         _RawContactSheetTriage,
         _RawVisualComparison,
         _RawCritiqueOutput,
         _RawFinalVerdictOutput,
+        _RawReverseImageAuditOutput,
+        _RawAerialVerificationOutput,
     ):
         converted = genai_transformers.t_schema(None, schema_cls)
         assert converted is not None

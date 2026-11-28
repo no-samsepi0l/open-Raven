@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveApiUrl } from "../config";
 import {
   cancelInvestigation,
+  decideReverseSample,
   drilldownInvestigation,
   finalizeInvestigation,
   startInvestigation,
@@ -16,6 +17,7 @@ import type {
   InvestigationStatus,
   ModelConfigOverride,
   OverpassQueryRecord,
+  ReverseImageSample,
   SSEEvent,
   SSEEventType,
   VisualClue,
@@ -42,6 +44,7 @@ export interface ActiveInvestigation {
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  reverseSamples: ReverseImageSample[];
   webSearches: WebSearchRecord[];
   overpassQueries: OverpassQueryRecord[];
   critiques: CycleCritique[];
@@ -69,6 +72,7 @@ const INITIAL_STATE: ActiveInvestigation = {
   zoneHistory: [],
   candidates: [],
   verifications: [],
+  reverseSamples: [],
   webSearches: [],
   overpassQueries: [],
   critiques: [],
@@ -84,6 +88,7 @@ const SUBSCRIBED_EVENTS: SSEEventType[] = [
   "clue_detected",
   "bbox_ready",
   "web_search",
+  "reverse_samples_ready",
   "overpass_query",
   "map_zone_updated",
   "candidate_verified",
@@ -200,6 +205,13 @@ export function useInvestigation() {
           case "web_search": {
             const rec = event.payload as unknown as WebSearchRecord;
             next.webSearches = [...prev.webSearches, rec];
+            break;
+          }
+          case "reverse_samples_ready": {
+            const samples = event.payload.samples as ReverseImageSample[] | undefined;
+            if (Array.isArray(samples)) {
+              next.reverseSamples = samples;
+            }
             break;
           }
           case "overpass_query": {
@@ -541,6 +553,29 @@ export function useInvestigation() {
     });
   }, []);
 
+  const setReverseSampleDecision = useCallback(
+    async (sampleId: string, decision: "pending" | "confirmed" | "rejected") => {
+      const invId = state.investigationId;
+      setState((prev) => ({
+        ...prev,
+        reverseSamples: prev.reverseSamples.map((s) =>
+          s.id === sampleId ? { ...s, user_decision: decision } : s
+        ),
+      }));
+      if (!invId) return;
+      try {
+        const updated = await decideReverseSample(invId, sampleId, decision);
+        setState((prev) => ({
+          ...prev,
+          reverseSamples: prev.reverseSamples.map((s) => (s.id === sampleId ? updated : s)),
+        }));
+      } catch {
+        // garde la décision optimiste côté UI
+      }
+    },
+    [state.investigationId]
+  );
+
   return {
     state,
     pendingFile,
@@ -549,6 +584,7 @@ export function useInvestigation() {
     runNextCycle,
     retryCycle,
     dismissWorkflowError,
+    setReverseSampleDecision,
     lockFinalResult,
     cancel,
     selectedClueId,

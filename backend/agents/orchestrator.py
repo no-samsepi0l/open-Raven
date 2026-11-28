@@ -90,7 +90,7 @@ class OrchestratorAgent(BaseAgent):
                     logger.warning("Aucun candidat généré au cycle %d.", cycle)
                     break
 
-                if not ctx.is_time_budget_low(reserve_s=12.0):
+                if not ctx.is_time_budget_low(reserve_s=4.0):
                     cycle_verifications = await self._verifier.run(ctx, cycle_candidates)
                     ctx.check_cancelled()
                 else:
@@ -208,7 +208,7 @@ class OrchestratorAgent(BaseAgent):
             cycle_candidates = await self._hypothesizer.run(ctx)
             ctx.check_cancelled()
 
-            if cycle_candidates and not ctx.is_time_budget_low(reserve_s=10.0):
+            if cycle_candidates and not ctx.is_time_budget_low(reserve_s=3.0):
                 await self._verifier.run(ctx, cycle_candidates)
                 ctx.check_cancelled()
 
