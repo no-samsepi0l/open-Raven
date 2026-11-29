@@ -299,6 +299,36 @@ export interface InvestigationStartResponse {
   resolved_config: ResolvedModelConfig;
 }
 
+export interface ElementEllipseLobe {
+  center_lat: number;
+  center_lng: number;
+  semi_major_km: number;
+  semi_minor_km: number;
+  azimuth_deg: number;
+}
+
+export interface ElementSpatialFootprint {
+  index: number;
+  clue_id: string | null;
+  label: string;
+  category: string;
+  specificity_weight: number;
+  rationale: string;
+  lobes: ElementEllipseLobe[];
+}
+
+export interface IntersectionOverlay {
+  cycle: number;
+  parent_label: string;
+  parent_lat: number;
+  parent_lng: number;
+  parent_radius_m: number;
+  element_count: number;
+  max_overlap_count: number;
+  elements: ElementSpatialFootprint[];
+  geojson: GeoJSON.FeatureCollection;
+}
+
 export type SSEEventType =
   | "agent_started"
   | "model_switched"
@@ -308,6 +338,7 @@ export type SSEEventType =
   | "web_search"
   | "reverse_samples_ready"
   | "overpass_query"
+  | "intersection_ready"
   | "map_zone_updated"
   | "candidate_verified"
   | "cycle_refined"

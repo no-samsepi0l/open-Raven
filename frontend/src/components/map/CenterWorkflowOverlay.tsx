@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Ban,
   Check,
@@ -53,6 +54,7 @@ interface CenterWorkflowOverlayProps {
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
   onRunNextCycle: (payload: DrilldownPayload) => void;
+  onStepBackCycle: () => void;
   onRetryCycle: (override: ModelConfigOverride) => void;
   onDismissError: () => void;
   onLockFinal: (candidateId?: string | null) => void;
@@ -126,6 +128,7 @@ export function CenterWorkflowOverlay({
   onDecideReverseSample,
   onStartCycle1,
   onRunNextCycle,
+  onStepBackCycle,
   onRetryCycle,
   onDismissError,
   onLockFinal,
@@ -422,6 +425,17 @@ export function CenterWorkflowOverlay({
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Relancer le Cycle #{currentCycle}</span>
             </button>
+            {currentCycle > 1 && (
+              <button
+                type="button"
+                onClick={onStepBackCycle}
+                className="flex items-center gap-1 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2.5 text-xs text-zinc-200 hover:bg-white/[0.12] transition-colors cursor-pointer"
+                title={`Revenir au Cycle #${currentCycle - 1}`}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Cycle {currentCycle - 1}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onDismissError}
@@ -582,9 +596,20 @@ export function CenterWorkflowOverlay({
             </div>
           </div>
 
-          {latestCandidates.length > 1 && (
-            <div className="flex items-center gap-1 shrink-0">
-              {latestCandidates.slice(0, 3).map((c) => {
+          <div className="flex items-center gap-1 shrink-0">
+            {currentCycle > 1 && (
+              <button
+                type="button"
+                onClick={onStepBackCycle}
+                className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/[0.05] px-2 py-1 font-mono text-[10px] text-zinc-200 hover:border-white/35 hover:bg-white/12 transition-all cursor-pointer mr-1"
+                title={`Revenir en arrière au Cycle #${currentCycle - 1}`}
+              >
+                <ArrowLeft className="h-3 w-3" />
+                <span>Cycle {currentCycle - 1}</span>
+              </button>
+            )}
+            {latestCandidates.length > 1 &&
+              latestCandidates.slice(0, 3).map((c) => {
                 const isSel = c.id === focusedCandidate?.id;
                 return (
                   <button
@@ -601,8 +626,7 @@ export function CenterWorkflowOverlay({
                   </button>
                 );
               })}
-            </div>
-          )}
+          </div>
         </div>
 
         {/* Sélecteur de durée + réflexion pour le prochain cycle */}

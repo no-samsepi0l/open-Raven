@@ -20,6 +20,7 @@ from backend.providers.aggregator import StreetImageryAggregator
 from backend.providers.factory import build_default_imagery_aggregator
 from backend.schemas.investigation import (
     ExcludedLocation,
+    FinalVerdict,
     InvestigationStartResponse,
     InvestigationState,
 )
@@ -528,6 +529,91 @@ def create_api_router(
                 session.state.verdict.verification_links = build_verification_links(chosen.lat, chosen.lng)
 
         return session.state
+
+    @router.post("/investigations/{investigation_id}/rollback-cycle", response_model=InvestigationState)
+    async def rollback_investigation_cycle(investigation_id: str) -> InvestigationState:
+        """Revient proprement d'un cycle en arrière (ex. Cycle 3 -> Cycle 2 ou Cycle 2 -> Cycle 1)."""
+        session = store.get(investigation_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+        if session.task is not None and not session.task.done():
+            raise HTTPException(
+                status_code=409,
+                detail="Impossible de revenir en arrière pendant qu'un cycle est en cours d'exécution.",
+            )
+        if session.state.current_cycle <= 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Vous êtes déjà au Cycle 1 (aucun cycle précédent disponible).",
+            )
+
+        target_cycle = max(1, session.state.current_cycle - 1)
+        state = session.state
+        state.candidates = [c for c in state.candidates if c.cycle <= target_cycle]
+        state.verifications = [v for v in state.verifications if v.cycle <= target_cycle]
+        state.web_searches = [w for w in state.web_searches if w.cycle <= target_cycle]
+        state.overpass_queries = [q for q in state.overpass_queries if q.cycle <= target_cycle]
+        state.critiques = [cr for cr in state.critiques if cr.cycle <= target_cycle]
+        state.reverse_image_samples = [s for s in state.reverse_image_samples if s.cycle <= target_cycle]
+        if state.intersection_overlay is not None and state.intersection_overlay.cycle > target_cycle:
+            state.intersection_overlay = None
+        state.current_cycle = target_cycle
+        state.is_final_locked = False
+        state.status = "completed"
+        state.error_message = None
+
+        # Restaure un verdict cohérent aligné sur le meilleur candidat du cycle restauré
+        target_cands = sorted(
+            [c for c in state.candidates if c.cycle == target_cycle],
+            key=lambda c: c.rank,
+        )
+        if not target_cands and state.candidates:
+            max_existing = max(c.cycle for c in state.candidates)
+            state.current_cycle = max_existing
+            target_cands = sorted(
+                [c for c in state.candidates if c.cycle == max_existing],
+                key=lambda c: c.rank,
+            )
+
+        if target_cands:
+            top = target_cands[0]
+            verif = next((v for v in state.verifications if v.candidate_id == top.id), None)
+            heading = (
+                state.forensic_report.estimated_camera_heading_deg
+                if state.forensic_report is not None
+                else None
+            )
+            state.verdict = FinalVerdict(
+                lat=top.lat,
+                lng=top.lng,
+                estimated_error_m=max(5.0, top.uncertainty_radius_m),
+                confidence_score=max(
+                    10,
+                    min(
+                        99,
+                        verif.visual_match_score
+                        if (verif and verif.visual_match_score > 0)
+                        else int(round(top.prior_confidence * 100)),
+                    ),
+                ),
+                visual_match_score=verif.visual_match_score if verif else 0,
+                location_label=top.name,
+                country=top.country,
+                region=top.region,
+                city=top.city,
+                address_or_street=top.street_hint,
+                best_candidate_id=top.id,
+                best_evidence_photo=verif.best_photo if verif else None,
+                street_coverage_available=bool(verif and verif.street_coverage_found),
+                summary=top.rationale,
+                key_evidence=list(top.supporting_clues[:5]),
+                caveats=[f"Retour au Cycle #{state.current_cycle} demandé par l'analyste."],
+                verification_links=build_verification_links(top.lat, top.lng, heading_deg=heading),
+            )
+        else:
+            state.verdict = None
+
+        return state
 
     @router.post("/investigations/{investigation_id}/reverse-samples/{sample_id}")
     async def update_reverse_sample_decision(

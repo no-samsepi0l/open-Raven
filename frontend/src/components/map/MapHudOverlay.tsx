@@ -1,5 +1,6 @@
-import { Compass, ExternalLink, Globe2, Layers, Map as MapIcon, RotateCw, Satellite } from "lucide-react";
-import type { FinalVerdict } from "../../types/geoint";
+import { Compass, ExternalLink, Eye, EyeOff, Globe2, Layers, Map as MapIcon, RotateCw, Satellite } from "lucide-react";
+import { useState } from "react";
+import type { FinalVerdict, IntersectionOverlay } from "../../types/geoint";
 import type { MapBaseMode } from "./mapStyles";
 
 interface MapHudOverlayProps {
@@ -8,6 +9,9 @@ interface MapHudOverlayProps {
   isFinalLocked: boolean;
   cameraHud: { lat: number; lng: number; zoom: number; pitch: number };
   verdict: FinalVerdict | null;
+  intersectionOverlay: IntersectionOverlay | null;
+  showVennZones: boolean;
+  onToggleVennZones: () => void;
   onToggleBaseMode: (mode: MapBaseMode) => void;
   onToggleProjection: () => void;
   onReplayCinematicZoom: () => void;
@@ -19,10 +23,15 @@ export function MapHudOverlay({
   isFinalLocked,
   cameraHud,
   verdict,
+  intersectionOverlay,
+  showVennZones,
+  onToggleVennZones,
   onToggleBaseMode,
   onToggleProjection,
   onReplayCinematicZoom,
 }: MapHudOverlayProps) {
+  const [legendExpanded, setLegendExpanded] = useState(false);
+
   return (
     <>
       {/* HUD Haut-Gauche : Coordonnées argentées sobres façon OceanIR */}
@@ -37,6 +46,52 @@ export function MapHudOverlay({
             Z {cameraHud.zoom.toFixed(1)} · P {Math.round(cameraHud.pitch)}°
           </span>
         </div>
+
+        {!isFinalLocked && intersectionOverlay && intersectionOverlay.element_count > 0 && (
+          <div className="pointer-events-auto max-w-xs rounded-xl ocean-glass-subtle px-2.5 py-2 text-[10px]">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setLegendExpanded((e) => !e)}
+                className="flex items-center gap-1.5 font-mono text-zinc-200 hover:text-white cursor-pointer"
+                title="Afficher la liste des zones par élément"
+              >
+                <span className="flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full border border-dashed border-zinc-300" />
+                  <span className="h-2 w-2 rounded-full bg-emerald-500/45" />
+                  <span className="h-2 w-2 rounded-full bg-emerald-400 ring-1 ring-emerald-300/60" />
+                </span>
+                <span>
+                  Intersection {intersectionOverlay.max_overlap_count}/{intersectionOverlay.element_count} élém.
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={onToggleVennZones}
+                className="rounded border border-white/12 bg-white/[0.05] p-1 text-zinc-300 hover:bg-white/12 cursor-pointer"
+                title={showVennZones ? "Masquer les zones sur la carte" : "Afficher les zones sur la carte"}
+              >
+                {showVennZones ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+              </button>
+            </div>
+
+            {legendExpanded && (
+              <div className="mt-2 space-y-1 border-t border-white/10 pt-1.5 max-h-40 overflow-y-auto">
+                <div className="flex items-center gap-3 font-mono text-[9px] text-zinc-400 pb-0.5">
+                  <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full border border-dashed border-zinc-300" />Élément</span>
+                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500/45" />Partiel</span>
+                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />Intersection exacte</span>
+                </div>
+                {intersectionOverlay.elements.map((el) => (
+                  <div key={el.index} className="flex items-center gap-1.5 text-[10px] text-zinc-300">
+                    <span className="font-mono text-emerald-300 shrink-0">#{el.index}</span>
+                    <span className="truncate">{el.label}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {isFinalLocked && verdict && (
           <div className="pointer-events-auto max-w-xs rounded-xl ocean-glass px-3 py-2">

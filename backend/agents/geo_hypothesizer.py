@@ -15,11 +15,14 @@ from backend.core.config import get_settings
 from backend.core.gemini_client import GeminiBudgetExceededError, _strip_json_fences
 from backend.core.model_registry import elevate_thinking_level
 from backend.prompts.hypothesizer_prompt import (
+    build_cycle2_element_zones_prompt,
     build_hypothesizer_system_instruction,
     build_hypothesizer_user_prompt,
 )
 from backend.providers.base import haversine_m
 from backend.schemas.investigation import (
+    ElementEllipseLobe,
+    ElementSpatialFootprint,
     GeoCandidate,
     GeoZone,
     GeoZoneLevel,
@@ -29,6 +32,7 @@ from backend.schemas.investigation import (
 from backend.tools.osm_geospatial import search_brand_across_region_osm
 from backend.tools.overpass_validator import OverpassValidationError, validate_overpass_ql
 from backend.tools.reverse_image import reverse_image_search_and_verify
+from backend.tools.spatial_intersection import compute_cycle2_grid_intersection
 from backend.tools.web_search import search_web_ddgs
 
 
@@ -68,6 +72,27 @@ class _RawCandidate(BaseModel):
 class _RawPlannedOverpass(BaseModel):
     purpose: str
     query_ql: str
+
+
+class _RawElementLobe(BaseModel):
+    center_lat: float = Field(ge=-90.0, le=90.0)
+    center_lng: float = Field(ge=-180.0, le=180.0)
+    semi_major_km: float = Field(ge=0.05, le=250.0)
+    semi_minor_km: float = Field(ge=0.05, le=250.0)
+    azimuth_deg: float = Field(default=0.0, ge=0.0, le=360.0)
+
+
+class _RawElementFootprint(BaseModel):
+    clue_id: str | None = None
+    label: str
+    category: str = "other"
+    specificity_weight: float = Field(default=0.8, ge=0.1, le=1.0)
+    rationale: str = ""
+    lobes: list[_RawElementLobe] = Field(default_factory=list)
+
+
+class _RawCycle2ElementZonesOutput(BaseModel):
+    elements: list[_RawElementFootprint] = Field(default_factory=list)
 
 
 class _RawHypothesesOutput(BaseModel):
@@ -188,6 +213,27 @@ class GeoHypothesizerAgent(BaseAgent):
         research_notes = ""
         tool_traces: list[dict[str, Any]] = []
         inline_hypotheses: _RawHypothesesOutput | None = None
+
+        # ÉTAPE CYCLE 2 (DIAGRAMME DE VENN SPATIAL) :
+        # Trace la zone géographique de CHAQUE élément de la photo à l'intérieur du cercle du Cycle 1,
+        # calcule mathématiquement l'intersection exacte (grille dense 61x61 -> noyau rouge),
+        # diffuse le GeoJSON sur la carte 3D et ancre le raisonnement Cycle 2 sur le noyau rouge !
+        cycle2_intersection_prompt = ""
+        if (
+            stage == "district"
+            and ctx.focus_constraint
+            and ctx.focus_constraint.get("focus_lat") is not None
+            and ctx.focus_constraint.get("focus_lng") is not None
+            and not ctx.is_time_budget_low(reserve_s=18.0)
+        ):
+            cycle2_intersection_prompt = await self._run_cycle2_venn_intersection(
+                ctx=ctx,
+                image_part=image_part,
+                cycle=cycle,
+                thinking=thinking,
+            )
+            if cycle2_intersection_prompt:
+                user_prompt += cycle2_intersection_prompt
 
         # Pré-balayage déterministe Cycle 1 strictement borné en temps (sauté si budget restant < 36s)
         if has_live_tools and cycle == 1 and not ctx.is_time_budget_low(reserve_s=36.0):
@@ -381,6 +427,76 @@ class GeoHypothesizerAgent(BaseAgent):
             )
             cycle_candidates.append(cand)
 
+        # Cycle 2 (méthode Venn) : garantit que le candidat #1 pointe bien À L'INTÉRIEUR du noyau d'intersection exact
+        overlay_c2 = ctx.state.intersection_overlay
+        if (
+            stage == "district"
+            and overlay_c2 is not None
+            and overlay_c2.cycle == cycle
+            and overlay_c2.max_overlap_count >= 2
+            and overlay_c2.peaks
+            and cycle_candidates
+        ):
+            peak1 = overlay_c2.peaks[0]
+            core_tol_m = max(650.0, peak1.effective_radius_km * 1000.0 * 1.05)
+            peak1_excluded = any(
+                haversine_m(peak1.center_lat, peak1.center_lng, ex.lat, ex.lng)
+                <= min(1500.0, max(80.0, ex.exclusion_radius_m))
+                for ex in ctx.state.excluded_locations
+            )
+            c0 = cycle_candidates[0]
+            if (
+                not peak1_excluded
+                and c0.source not in ("exif_gps", "reverse_image_95", "overpass")
+                and haversine_m(c0.lat, c0.lng, peak1.center_lat, peak1.center_lng) > core_tol_m
+            ):
+                inside_idx = next(
+                    (
+                        i
+                        for i, cand in enumerate(cycle_candidates[1:], start=1)
+                        if haversine_m(cand.lat, cand.lng, peak1.center_lat, peak1.center_lng) <= core_tol_m
+                    ),
+                    None,
+                )
+                if inside_idx is not None:
+                    promoted = cycle_candidates.pop(inside_idx)
+                    cycle_candidates.insert(0, promoted)
+                else:
+                    core_radius_m = self._calibrate_stage_radius(
+                        raw_radius_m=peak1.effective_radius_km * 1000.0,
+                        stage=stage,
+                        source="zone_intersection",
+                        has_city=bool(c0.city),
+                        prior_confidence=peak1.convergence_score,
+                        urban_scale=ctx.state.forensic_report.urban_scale,
+                        has_live_tools=has_live_tools,
+                        focus_radius_m=(ctx.focus_constraint or {}).get("focus_radius_m"),
+                    )
+                    core_cand = GeoCandidate(
+                        id=f"c{cycle}_cand_core",
+                        rank=1,
+                        cycle=cycle,
+                        name=peak1.label,
+                        country=c0.country,
+                        region=c0.region or overlay_c2.parent_label,
+                        city=c0.city,
+                        lat=round(peak1.center_lat, 6),
+                        lng=round(peak1.center_lng, 6),
+                        uncertainty_radius_m=core_radius_m,
+                        prior_confidence=round(max(c0.prior_confidence, peak1.convergence_score), 3),
+                        rationale=(
+                            f"Centroïde exact du noyau d'intersection réunissant "
+                            f"{peak1.matched_clues_count}/{peak1.total_zoned_clues} éléments "
+                            f"({', '.join(peak1.matching_clue_labels[:4])})."
+                        ),
+                        supporting_clues=list(peak1.matching_clue_ids[:6]) or list(c0.supporting_clues[:4]),
+                        source="zone_intersection",
+                    )
+                    cycle_candidates.insert(0, core_cand)
+                    cycle_candidates = cycle_candidates[:5]
+                for rank_i, cand in enumerate(cycle_candidates, start=1):
+                    cand.rank = rank_i
+
         # Si EXIF GPS présent et non déjà couvert à <150m, l'ajoute comme candidat prioritaire à vérifier
         exif = ctx.state.exif
         if cycle == 1 and exif.gps_lat is not None and exif.gps_lng is not None:
@@ -488,12 +604,208 @@ class GeoHypothesizerAgent(BaseAgent):
         # Étape 'street' (Cycle 3+) : précision fine sur la route / rue / intersection
         return round(max(15.0, min(600.0, r)), 1)
 
+    async def _run_cycle2_venn_intersection(
+        self,
+        *,
+        ctx: AgentContext,
+        image_part: types.Part,
+        cycle: int,
+        thinking: Literal["low", "medium", "high", "xhigh"],
+    ) -> str:
+        """
+        Cycle 2 (méthode Venn multi-éléments) :
+        1. Demande à Gemini de tracer la zone géographique (ellipses orientées) de chaque élément visible
+           strictement à l'intérieur du cercle du Cycle 1.
+        2. Calcule sur une grille dense 61x61 les recouvrements partiels (vert) et le noyau exact (rouge)
+           où tous les éléments coexistent.
+        3. Émet `intersection_ready` vers la carte 3D et renvoie le bloc d'ancrage pour les candidats du Cycle 2.
+        """
+        assert ctx.focus_constraint is not None and ctx.state.forensic_report is not None
+        fc = ctx.focus_constraint
+        focus_label = str(fc.get("focus_label") or "Zone Cycle 1")
+        focus_lat = float(fc["focus_lat"])
+        focus_lng = float(fc["focus_lng"])
+        focus_radius_m = max(1500.0, float(fc.get("focus_radius_m") or 12000.0))
+        radius_km = focus_radius_m / 1000.0
+
+        ctx.emit(
+            "agent_started",
+            {
+                "agent": self.name,
+                "step": f"Intersection spatiale multi-éléments dans {focus_label}",
+                "model": ctx.state.active_reasoning_model,
+                "thinking_level": "low" if thinking == "low" else "medium",
+                "message": (
+                    "Délimitation des sous-zones géographiques pour chaque indice visible et calcul "
+                    "mathématique de leur intersection exacte (grille 61×61)."
+                ),
+            },
+            agent=self.name,
+        )
+
+        venn_prompt = build_cycle2_element_zones_prompt(
+            forensic=ctx.state.forensic_report,
+            focus_label=focus_label,
+            focus_lat=focus_lat,
+            focus_lng=focus_lng,
+            focus_radius_m=focus_radius_m,
+        )
+        venn_thinking: Literal["low", "medium", "high", "xhigh"] = (
+            "low" if ctx.is_time_budget_low(reserve_s=55.0) or thinking == "low" else "medium"
+        )
+        try:
+            raw_zones, _ = await ctx.gateway.generate_structured(
+                contents=[image_part, venn_prompt],
+                response_schema=_RawCycle2ElementZonesOutput,
+                config=ctx.state.config,
+                role="reasoning",
+                system_instruction=(
+                    "Tu es un géographe OSINT expert en cartographie multi-critères. "
+                    "Délimite la répartition géographique réelle de chaque élément distinct de la photo "
+                    "strictement à l'intérieur de la zone du Cycle 1 sous forme d'ellipses orientées."
+                ),
+                thinking_level=venn_thinking,
+                api_keys=ctx.api_keys,
+                timeout_override_s=26.0,
+                deadline_monotonic=ctx.sub_deadline(34.0, reserve_s=22.0),
+                handoff_context=ctx.build_handoff_context(),
+                on_model_switch=ctx.make_model_switch_callback(self.name),
+            )
+            ctx.check_cancelled()
+        except Exception:
+            return ""
+
+        footprints: list[ElementSpatialFootprint] = []
+        for raw_el in raw_zones.elements[:12]:
+            if not raw_el.label.strip() or not raw_el.lobes:
+                continue
+            clamped_lobes: list[ElementEllipseLobe] = []
+            for lobe in raw_el.lobes[:3]:
+                dist_km = haversine_m(focus_lat, focus_lng, float(lobe.center_lat), float(lobe.center_lng)) / 1000.0
+                # Ramène gentiment un centre légèrement débordant à l'intérieur du cercle du Cycle 1
+                clat = float(lobe.center_lat)
+                clng = float(lobe.center_lng)
+                if dist_km > radius_km * 0.95 and dist_km > 0.1:
+                    ratio = (radius_km * 0.85) / dist_km
+                    clat = focus_lat + (clat - focus_lat) * ratio
+                    clng = focus_lng + (clng - focus_lng) * ratio
+                maj = max(0.35, min(radius_km * 0.95, float(lobe.semi_major_km)))
+                mnr = max(0.25, min(maj, float(lobe.semi_minor_km)))
+                clamped_lobes.append(
+                    ElementEllipseLobe(
+                        center_lat=round(clat, 6),
+                        center_lng=round(clng, 6),
+                        semi_major_km=round(maj, 2),
+                        semi_minor_km=round(mnr, 2),
+                        azimuth_deg=round(float(lobe.azimuth_deg) % 360.0, 1),
+                    )
+                )
+            if clamped_lobes:
+                footprints.append(
+                    ElementSpatialFootprint(
+                        index=len(footprints) + 1,
+                        clue_id=raw_el.clue_id,
+                        label=raw_el.label.strip(),
+                        category=raw_el.category.strip() or "other",
+                        specificity_weight=round(float(raw_el.specificity_weight), 2),
+                        rationale=raw_el.rationale.strip(),
+                        lobes=clamped_lobes,
+                    )
+                )
+
+        # Injecte aussi tout point réel OSM / recherche inversée confirmée tombant dans le cercle du Cycle 1
+        osm_lobes: list[ElementEllipseLobe] = []
+        for ovp in ctx.state.overpass_queries:
+            for pt in ovp.extracted_points[:12]:
+                plat = pt.get("lat")
+                plng = pt.get("lng")
+                if isinstance(plat, (int, float)) and isinstance(plng, (int, float)):
+                    d_km = haversine_m(focus_lat, focus_lng, float(plat), float(plng)) / 1000.0
+                    if d_km <= radius_km:
+                        lobe_r = max(0.45, min(radius_km * 0.22, 1.5))
+                        osm_lobes.append(
+                            ElementEllipseLobe(
+                                center_lat=round(float(plat), 6),
+                                center_lng=round(float(plng), 6),
+                                semi_major_km=round(lobe_r, 2),
+                                semi_minor_km=round(lobe_r, 2),
+                                azimuth_deg=0.0,
+                            )
+                        )
+        if osm_lobes:
+            footprints.append(
+                ElementSpatialFootprint(
+                    index=len(footprints) + 1,
+                    clue_id="osm_anchor",
+                    label="Points OSM / Enseignes réels",
+                    category="business_sign",
+                    specificity_weight=1.0,
+                    rationale="Points OpenStreetMap vérifiés dans la zone du Cycle 1.",
+                    lobes=osm_lobes[:3],
+                )
+            )
+
+        if len(footprints) < 2:
+            return ""
+
+        overlay = compute_cycle2_grid_intersection(
+            cycle=cycle,
+            parent_label=focus_label,
+            parent_lat=focus_lat,
+            parent_lng=focus_lng,
+            parent_radius_m=focus_radius_m,
+            elements=footprints,
+            grid_size=73,
+            top_k=3,
+        )
+        ctx.state.intersection_overlay = overlay
+        ctx.emit("intersection_ready", overlay.model_dump(mode="json"), agent=self.name)
+
+        if not overlay.peaks:
+            return ""
+
+        peaks_json = json.dumps([p.model_dump() for p in overlay.peaks], ensure_ascii=False, indent=2)
+        return (
+            "\n=== INTERSECTION MATHÉMATIQUE EXACTE DES ÉLÉMENTS DANS LA ZONE DU CYCLE 1 (NOYAU EXACT — PRIORITÉ ABSOLUE) ===\n"
+            f"Éléments cartographiés : {overlay.element_count} | Recouvrement maximal simultané : "
+            f"{overlay.max_overlap_count}/{overlay.element_count} éléments.\n"
+            f"Pics d'intersection analytiques (découpage exact des ellipses) :\n{peaks_json}\n"
+            "INSTRUCTION STRICTE CYCLE 2 :\n"
+            "- Ancre OBLIGATOIREMENT ton candidat #1 STRICTEMENT À L'INTÉRIEUR du Pic #1 (centroïde exact du noyau où "
+            "le maximum d'éléments se recoupent), en identifiant le nom exact du quartier / bourg / secteur correspondant "
+            "(via `geocode_place` ou ta connaissance locale). Ne décale PAS le candidat #1 hors du noyau d'intersection.\n"
+            "- Utilise les Pics #2 et #3 pour tes candidats #2 et #3 si présents, avec le rayon mesuré `effective_radius_km`.\n"
+        )
+
     @staticmethod
     def _build_budget_fallback_hypotheses(ctx: AgentContext, stage: str) -> _RawHypothesesOutput:
-        """Construit un candidat propre à partir de la convergence forensique si le temps imparti expire."""
+        """Construit un candidat propre à partir du noyau d'intersection ou de la convergence si le temps expire."""
         forensic = ctx.state.forensic_report
         cands: list[_RawCandidate] = []
         zones: list[_RawFunnelZone] = []
+
+        # Priorité 1 en Cycle 2 : le noyau rouge d'intersection mathématique déjà calculé !
+        if stage == "district" and ctx.state.intersection_overlay and ctx.state.intersection_overlay.peaks:
+            for pk in ctx.state.intersection_overlay.peaks[:3]:
+                r_m = max(800.0, min(12000.0, pk.effective_radius_km * 1000.0))
+                cands.append(
+                    _RawCandidate(
+                        name=pk.label,
+                        country=ctx.state.intersection_overlay.parent_label.split(",")[-1].strip(),
+                        region=ctx.state.intersection_overlay.parent_label,
+                        lat=pk.center_lat,
+                        lng=pk.center_lng,
+                        uncertainty_radius_m=r_m,
+                        prior_confidence=max(0.45, min(0.92, pk.convergence_score)),
+                        rationale=(
+                            f"Noyau d'intersection mathématique réunissant {pk.matched_clues_count}/{pk.total_zoned_clues} "
+                            f"éléments ({', '.join(pk.matching_clue_labels[:4])})."
+                        ),
+                        supporting_clues=list(pk.matching_clue_ids[:5]),
+                        source="zone_intersection",
+                    )
+                )
+            return _RawHypothesesOutput(funnel_zones=zones, candidates=cands, planned_overpass_queries=[])
 
         if ctx.focus_constraint and ctx.focus_constraint.get("focus_lat") is not None:
             fc = ctx.focus_constraint

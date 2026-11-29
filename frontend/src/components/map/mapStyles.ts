@@ -158,8 +158,8 @@ export function buildGeodesicCircleGeoJson(
   };
 }
 
-function buildOverlayLayers(): LayerSpecification[] {
-  return [
+function buildOverlayLayers(labelFont?: string[]): LayerSpecification[] {
+  const layers: LayerSpecification[] = [
     {
       id: "graticule-lines",
       type: "line",
@@ -170,6 +170,124 @@ function buildOverlayLayers(): LayerSpecification[] {
         "line-opacity": 0,
       },
     },
+    {
+      id: "intersection-parent-outline",
+      type: "line",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "parent_boundary"],
+      paint: {
+        "line-color": "#71717a",
+        "line-width": 1.0,
+        "line-dasharray": [3, 4],
+        "line-opacity": 0.36,
+      },
+    },
+    {
+      id: "intersection-element-fill",
+      type: "fill",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "element_zone"],
+      paint: {
+        "fill-color": "#ffffff",
+        "fill-opacity": 0.022,
+      },
+    },
+    {
+      id: "intersection-partial-fill",
+      type: "fill",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "partial_overlap"],
+      paint: {
+        "fill-color": "#10b981",
+        "fill-opacity": 0.065,
+      },
+    },
+    {
+      id: "intersection-partial-outline",
+      type: "line",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "partial_overlap"],
+      paint: {
+        "line-color": "#34d399",
+        "line-width": 0.75,
+        "line-opacity": 0.22,
+      },
+    },
+    {
+      id: "intersection-core-fill",
+      type: "fill",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "core_intersection"],
+      paint: {
+        "fill-color": "#16a34a",
+        "fill-opacity": 0.27,
+      },
+    },
+    {
+      id: "intersection-element-outline",
+      type: "line",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "element_zone"],
+      paint: {
+        "line-color": "#e4e4e7",
+        "line-width": 1.15,
+        "line-dasharray": [1.2, 2.5],
+        "line-opacity": 0.56,
+      },
+    },
+    {
+      id: "intersection-core-outline",
+      type: "line",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "core_intersection"],
+      paint: {
+        "line-color": "#22c55e",
+        "line-width": 1.6,
+        "line-opacity": 0.88,
+      },
+    },
+    {
+      id: "intersection-element-dot",
+      type: "circle",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "element_label"],
+      paint: {
+        "circle-radius": 2.6,
+        "circle-color": "#f4f4f5",
+        "circle-stroke-color": "#090909",
+        "circle-stroke-width": 1.0,
+        "circle-opacity": 0.92,
+      },
+    },
+  ];
+
+  if (labelFont && labelFont.length > 0) {
+    layers.push({
+      id: "intersection-element-label",
+      type: "symbol",
+      source: "intersection-venn",
+      filter: ["==", ["get", "kind"], "element_label"],
+      layout: {
+        "text-field": ["coalesce", ["get", "short_label"], ["get", "label"]],
+        "text-font": labelFont,
+        "text-size": 10,
+        "text-letter-spacing": 0.16,
+        "text-transform": "uppercase",
+        "text-variable-anchor": ["left", "right", "top", "bottom"],
+        "text-radial-offset": 0.85,
+        "text-allow-overlap": false,
+        "text-padding": 4,
+      },
+      paint: {
+        "text-color": "#d4d4d8",
+        "text-halo-color": "#090909",
+        "text-halo-width": 1.35,
+        "text-opacity": 0.9,
+      },
+    });
+  }
+
+  layers.push(
     {
       id: "search-zone-active-fill",
       type: "fill",
@@ -191,8 +309,10 @@ function buildOverlayLayers(): LayerSpecification[] {
         "line-dasharray": [3, 2],
         "line-opacity": 0.78,
       },
-    },
-  ];
+    }
+  );
+
+  return layers;
 }
 
 function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): LayerSpecification[] {
@@ -458,6 +578,10 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
       },
+      "intersection-venn": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
     },
     layers: [
       { id: "obsidian-bg", type: "background", paint: { "background-color": "#1e1e1e" } },
@@ -540,7 +664,7 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
       ...(hasOpenMapTiles ? [buildings3D] : []),
       ...symbolLayers,
       ...(baseStyle.glyphs ? buildMacroLabelLayers(regular, italic) : []),
-      ...buildOverlayLayers(),
+      ...buildOverlayLayers(baseStyle.glyphs ? regular : undefined),
     ];
 
     return {
@@ -566,6 +690,10 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
           data: buildGraticuleGeoJson(),
         },
         "search-zone-active": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "intersection-venn": {
           type: "geojson",
           data: { type: "FeatureCollection", features: [] },
         },

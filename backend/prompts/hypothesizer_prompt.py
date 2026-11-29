@@ -156,3 +156,56 @@ def build_hypothesizer_user_prompt(
         prompt += f"\nCandidats déjà explorés/rejetés à ne pas répéter :\n{rejected_summary}\n"
 
     return prompt
+
+
+def build_cycle2_element_zones_prompt(
+    *,
+    forensic: ForensicReport,
+    focus_label: str,
+    focus_lat: float,
+    focus_lng: float,
+    focus_radius_m: float,
+) -> str:
+    """
+    Construit le prompt Cycle 2 (méthode Venn multi-éléments) :
+    pour CHAQUE élément visible de la photo, Gemini délimite où cet élément précis existe
+    À L'INTÉRIEUR de la zone du Cycle 1, puis notre moteur calcule l'intersection exacte.
+    """
+    radius_km = max(1.0, round(focus_radius_m / 1000.0, 2))
+    clues_list = [
+        {
+            "id": c.id,
+            "category": c.category,
+            "label": c.label,
+            "description": c.description,
+            "ocr": c.ocr_text,
+            "geo_implication": c.geo_implication,
+        }
+        for c in forensic.clues[:18]
+    ]
+    return (
+        "MÉTHODE D'INTERSECTION SPATIALE MULTI-ÉLÉMENTS (CYCLE 2 — DIAGRAMME DE VENN SUR LA CARTE) :\n"
+        f"- Zone du Cycle 1 : {focus_label}\n"
+        f"- Centre : lat={focus_lat:.6f}, lng={focus_lng:.6f} | Rayon englobant : {radius_km} km\n"
+        f"- Milieu observé : {forensic.environment_type} | Échelle urbaine : {forensic.urban_scale}\n"
+        f"- Orientation route : {forensic.road_azimuth_deg}° | Virage : {forensic.road_curve_ahead} | "
+        f"Horizon 3D : {forensic.horizon_max_angle_deg}° ({forensic.horizon_profile_shape})\n\n"
+        f"TOUS LES ÉLÉMENTS EXTRAITS DE LA PHOTO :\n{json.dumps(clues_list, ensure_ascii=False, indent=2)}\n\n"
+        "CONSIGNE IMPÉRATIVE :\n"
+        "1. Sélectionne **5 à 10 éléments visuels INDÉPENDANTS et GÉOGRAPHIQUEMENT DISCRIMINANTS** à l'intérieur "
+        f"de la zone « {focus_label} » (ex. : style architectural / époque des façades, hauteur et densité du bâti, "
+        "morphologie de voirie/ruelle/avenue, végétation/sol local, topographie/pente/colline/vallée/littoral, "
+        "densité commerciale/enseignes, mobilier urbain/rail/tram, matériaux régionaux).\n"
+        "2. Pour **CHAQUE** élément, délimite **1 à 2 ellipses géographiques orientées** "
+        "(`center_lat`, `center_lng`, `semi_major_km`, `semi_minor_km`, `azimuth_deg`) STRICTEMENT À L'INTÉRIEUR "
+        f"du rayon de {radius_km} km autour de ({focus_lat:.5f}, {focus_lng:.5f}), représentant TOUS les secteurs "
+        "de cette région/ville où cet élément tel qu'il apparaît sur la photo existe réellement :\n"
+        "   - Utilise des ellipses allongées (`semi_major_km` > `semi_minor_km`, avec `azimuth_deg` = orientation "
+        "en degrés 0°=Nord, 90°=Est) pour les vallées, axes routiers, littoraux, coteaux, faubourgs ou corridors urbains.\n"
+        "   - **NE TRICHE PAS** en mettant tous les centres au même point ! Chaque élément a sa propre répartition "
+        "réelle dans la région/ville (ex. les vieux quartiers au centre-ouest, les collines au nord-est, les commerces "
+        "le long d'un axe nord-sud, les zones résidentielles en couronne). Notre moteur mathématique de grille 2D va "
+        "ensuite calculer **automatiquement l'intersection exacte (noyau rouge)** où TOUTES ces zones se superposent !\n"
+        "   - Calibre `semi_major_km` entre `15 %` et `80 %` du rayon du Cycle 1 (pas des points minuscules de 50 m, "
+        "ni des disques géants couvrant 100 % de la zone sans discriminer !)."
+    )

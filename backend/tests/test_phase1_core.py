@@ -283,7 +283,7 @@ def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
         _RawMicroSweepOutput,
         _RawZoomOcrOutput,
     )
-    from backend.agents.geo_hypothesizer import _RawHypothesesOutput
+    from backend.agents.geo_hypothesizer import _RawCycle2ElementZonesOutput, _RawHypothesesOutput
     from backend.agents.orchestrator import _RawCritiqueOutput, _RawFinalVerdictOutput
     from backend.agents.street_verifier import _RawContactSheetTriage, _RawVisualComparison
     from backend.tools.aerial_verifier import _RawAerialVerificationOutput
@@ -293,6 +293,7 @@ def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
         _RawForensicOutput,
         _RawMicroSweepOutput,
         _RawZoomOcrOutput,
+        _RawCycle2ElementZonesOutput,
         _RawHypothesesOutput,
         _RawContactSheetTriage,
         _RawVisualComparison,

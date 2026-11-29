@@ -5,6 +5,7 @@ import type {
   FinalVerdict,
   GeoCandidate,
   GeoZone,
+  IntersectionOverlay,
   InvestigationStatus,
   ModelConfigOverride,
   ReverseImageSample,
@@ -31,6 +32,7 @@ interface TacticalGlobeMapProps {
   startedAtMs: number | null;
   errorMessage: string | null;
   zoneHistory: GeoZone[];
+  intersectionOverlay: IntersectionOverlay | null;
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
   reverseSamples: ReverseImageSample[];
@@ -43,6 +45,7 @@ interface TacticalGlobeMapProps {
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
   onRunNextCycle: (payload: DrilldownPayload) => void;
+  onStepBackCycle: () => void;
   onRetryCycle: (override: ModelConfigOverride) => void;
   onDismissError: () => void;
   onLockFinal: (candidateId?: string | null) => void;
@@ -96,6 +99,7 @@ export function TacticalGlobeMap({
   startedAtMs,
   errorMessage,
   zoneHistory,
+  intersectionOverlay,
   candidates,
   verifications,
   reverseSamples,
@@ -108,6 +112,7 @@ export function TacticalGlobeMap({
   onDecideReverseSample,
   onStartCycle1,
   onRunNextCycle,
+  onStepBackCycle,
   onRetryCycle,
   onDismissError,
   onLockFinal,
@@ -124,6 +129,7 @@ export function TacticalGlobeMap({
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
+  const [showVennZones, setShowVennZones] = useState(true);
   const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8, bearing: 0 });
 
   const latestCycleCandidates = useMemo(() => {
@@ -286,6 +292,20 @@ export function TacticalGlobeMap({
     );
   }, [status, isFinalLocked, focusedCandidate, mapReady]);
 
+  // 5b. Couches Venn d'intersection Cycle 2 (ellipses violettes par élément, recouvrements verts, noyau rouge)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const vennSrc = map.getSource("intersection-venn") as maplibregl.GeoJSONSource | undefined;
+    if (!vennSrc) return;
+
+    if (!intersectionOverlay || !showVennZones || isFinalLocked) {
+      vennSrc.setData({ type: "FeatureCollection", features: [] });
+      return;
+    }
+    vennSrc.setData(intersectionOverlay.geojson);
+  }, [intersectionOverlay, showVennZones, isFinalLocked, mapReady]);
+
   // 6. Marqueurs candidats argentés sobres (wrapper neutre MapLibre sans saut au survol)
   useEffect(() => {
     const map = mapRef.current;
@@ -441,6 +461,7 @@ export function TacticalGlobeMap({
         onDecideReverseSample={onDecideReverseSample}
         onStartCycle1={onStartCycle1}
         onRunNextCycle={onRunNextCycle}
+        onStepBackCycle={onStepBackCycle}
         onRetryCycle={onRetryCycle}
         onDismissError={onDismissError}
         onLockFinal={onLockFinal}
@@ -453,6 +474,9 @@ export function TacticalGlobeMap({
         isFinalLocked={isFinalLocked}
         cameraHud={cameraHud}
         verdict={verdict}
+        intersectionOverlay={intersectionOverlay}
+        showVennZones={showVennZones}
+        onToggleVennZones={() => setShowVennZones((v) => !v)}
         onToggleBaseMode={setBaseMode}
         onToggleProjection={() => setIsGlobe((g) => !g)}
         onReplayCinematicZoom={() => verdict && triggerFinalCinematicZoom(verdict, true)}

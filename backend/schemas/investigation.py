@@ -150,6 +150,43 @@ class ClueConvergenceZone(BaseModel):
     contradicting_clue_labels: list[str] = Field(default_factory=list)
 
 
+class ElementEllipseLobe(BaseModel):
+    """Zone géographique élémentaire (ellipse orientée) représentant la présence d'un indice dans la zone du Cycle 1."""
+
+    center_lat: float = Field(ge=-90.0, le=90.0)
+    center_lng: float = Field(ge=-180.0, le=180.0)
+    semi_major_km: float = Field(gt=0.05, le=250.0)
+    semi_minor_km: float = Field(gt=0.05, le=250.0)
+    azimuth_deg: float = Field(default=0.0, ge=0.0, le=360.0)
+
+
+class ElementSpatialFootprint(BaseModel):
+    """Empreinte spatiale d'un élément visuel spécifique à l'intérieur de la zone du Cycle 1."""
+
+    index: int = Field(ge=1)
+    clue_id: str | None = None
+    label: str
+    category: str = "other"
+    specificity_weight: float = Field(default=0.8, ge=0.1, le=1.0)
+    rationale: str = ""
+    lobes: list[ElementEllipseLobe] = Field(default_factory=list)
+
+
+class IntersectionOverlay(BaseModel):
+    """Résultat complet de l'intersection par grille dense 2D (Cycle 2) : zones violettes, recouvrements verts et noyau rouge."""
+
+    cycle: int = 2
+    parent_label: str
+    parent_lat: float = Field(ge=-90.0, le=90.0)
+    parent_lng: float = Field(ge=-180.0, le=180.0)
+    parent_radius_m: float = Field(gt=0.0)
+    element_count: int = Field(ge=0)
+    max_overlap_count: int = Field(ge=0)
+    elements: list[ElementSpatialFootprint] = Field(default_factory=list)
+    peaks: list[ClueConvergenceZone] = Field(default_factory=list)
+    geojson: dict[str, object] = Field(default_factory=dict)
+
+
 class VisualClue(BaseModel):
     """Indice visuel forensique structuré avec certitude, bounding box et empreintes géographiques."""
 
@@ -388,6 +425,7 @@ class InvestigationState(BaseModel):
     current_cycle: int = 1
     exif: ExifMetadata | None = None
     forensic_report: ForensicReport | None = None
+    intersection_overlay: IntersectionOverlay | None = None
     zone_history: list[GeoZone] = Field(default_factory=list)
     web_searches: list[WebSearchRecord] = Field(default_factory=list)
     overpass_queries: list[OverpassQueryRecord] = Field(default_factory=list)

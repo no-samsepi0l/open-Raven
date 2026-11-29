@@ -16,6 +16,7 @@ SSEEventType = Literal[
     "web_search",
     "reverse_samples_ready",
     "overpass_query",
+    "intersection_ready",
     "map_zone_updated",
     "candidate_verified",
     "cycle_refined",

@@ -16,6 +16,7 @@ export function App() {
     stageFileForCycle1,
     launchCycle1,
     runNextCycle,
+    stepBackCycle,
     retryCycle,
     dismissWorkflowError,
     setReverseSampleDecision,
@@ -84,6 +85,7 @@ export function App() {
           startedAtMs={state.startedAtMs}
           errorMessage={state.errorMessage}
           zoneHistory={state.zoneHistory}
+          intersectionOverlay={state.intersectionOverlay}
           candidates={state.candidates}
           verifications={state.verifications}
           reverseSamples={state.reverseSamples}
@@ -96,6 +98,7 @@ export function App() {
           onDecideReverseSample={(id, dec) => void setReverseSampleDecision(id, dec)}
           onStartCycle1={(ov) => void launchCycle1(ov)}
           onRunNextCycle={(payload) => void runNextCycle(payload)}
+          onStepBackCycle={() => void stepBackCycle()}
           onRetryCycle={(ov) => void retryCycle(ov)}
           onDismissError={dismissWorkflowError}
           onLockFinal={(candId) => void lockFinalResult(candId)}

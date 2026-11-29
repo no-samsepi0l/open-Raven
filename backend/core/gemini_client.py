@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from google import genai
@@ -49,6 +49,64 @@ class GeminiCallResult:
     model_used: str
     thinking_level_used: str | None = None
     grounding_urls: list[str] | None = None
+
+
+@dataclass
+class KeyProbeEntry:
+    """Résultat du sondage pour une clé API (indexée 1..N, sans jamais stocker le secret)."""
+
+    key_index: int
+    best_model: str | None
+    best_model_tier: int
+    latency_ms: float
+    exhausted_models: set[str] = field(default_factory=set)
+    timed_out_models: set[str] = field(default_factory=set)
+    invalid_key: bool = False
+
+
+@dataclass
+class KeyRoutingPlan:
+    """Plan de routage ciblé généré au début de chaque nouvelle photo (réutilisé sur les cycles suivants)."""
+
+    pool_signature: tuple[tuple[int, int], ...]
+    model_chain: list[str]
+    entries: list[KeyProbeEntry]
+    probed_at_monotonic: float = field(default_factory=time.monotonic)
+
+    def describe_french(self) -> str:
+        parts: list[str] = []
+        for entry in self.entries:
+            if entry.invalid_key:
+                parts.append(f"Clé #{entry.key_index} (invalide)")
+            elif entry.best_model:
+                parts.append(f"Clé #{entry.key_index} → {entry.best_model} ({int(round(entry.latency_ms))}ms)")
+            else:
+                parts.append(f"Clé #{entry.key_index} (quota épuisé)")
+        return " · ".join(parts)
+
+
+_THINKING_STEP_ORDER: tuple[ThinkingLevel, ...] = ("low", "medium", "high", "xhigh")
+
+
+def _step_down_thinking_level(
+    model_id: str,
+    current: ThinkingLevel | None,
+    *,
+    aggressive: bool = False,
+) -> ThinkingLevel | None:
+    """Descend le niveau de réflexion d'un cran (ou directement vers 'low' sous budget temps serré)."""
+    if current is None:
+        return None
+    spec = get_model_spec(model_id)
+    allowed = [lvl for lvl in _THINKING_STEP_ORDER if lvl in spec.allowed_thinking_levels]
+    if not allowed or current not in allowed:
+        return None
+    idx = allowed.index(current)
+    if idx <= 0:
+        return None
+    if aggressive:
+        return allowed[0]
+    return allowed[idx - 1]
 
 
 def _extract_http_status(exc: Exception) -> int | None:
@@ -152,7 +210,7 @@ def _describe_empty_response(response: Any) -> str:
 
 
 class GeminiGateway:
-    """Point d'entrée unique vers Gemini : rotation multi-clés sur 429, fallback modèle, timeout strict."""
+    """Point d'entrée unique vers Gemini : sondage parallèle multi-clés, descente horizontale par modèle, timeout strict."""
 
     def __init__(
         self,
@@ -163,6 +221,7 @@ class GeminiGateway:
         max_retries_per_model: int = 2,
         base_backoff_seconds: float = 2.0,
         call_timeout_seconds: float = DEFAULT_CALL_TIMEOUT_SECONDS,
+        enable_key_probing: bool | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._injected_clients: list[Any] | None = (
@@ -170,12 +229,17 @@ class GeminiGateway:
         )
         self._clients_by_key: dict[str, Any] = {}
         self._semaphore = asyncio.Semaphore(self._settings.max_concurrent_gemini)
-        min_spacing = 0.0 if self._injected_clients is not None else 2.2
+        self._min_spacing = 0.0 if self._injected_clients is not None else 2.2
         self._rpm_limiter = SlidingWindowRateLimiter(
             rpm=self._settings.rate_limit_rpm,
-            min_interval_seconds=min_spacing,
+            min_interval_seconds=self._min_spacing,
         )
+        self._rpm_limiters_by_key: dict[int, SlidingWindowRateLimiter] = {}
         self._circuit_breaker = ModelCircuitBreaker()
+        self._routing_plans: dict[tuple[tuple[int, int], ...], KeyRoutingPlan] = {}
+        self._enable_key_probing = (
+            (self._injected_clients is None) if enable_key_probing is None else enable_key_probing
+        )
         self._grounding_quota_unavailable = False
         self._max_retries = max_retries_per_model
         self._base_backoff = base_backoff_seconds
@@ -184,6 +248,237 @@ class GeminiGateway:
     @property
     def circuit_breaker(self) -> ModelCircuitBreaker:
         return self._circuit_breaker
+
+    def _get_key_rpm_limiter(self, key_index: int) -> SlidingWindowRateLimiter:
+        limiter = self._rpm_limiters_by_key.get(key_index)
+        if limiter is None:
+            limiter = SlidingWindowRateLimiter(
+                rpm=self._settings.rate_limit_rpm,
+                min_interval_seconds=self._min_spacing,
+            )
+            self._rpm_limiters_by_key[key_index] = limiter
+        return limiter
+
+    @staticmethod
+    def _pool_signature(pool: list[tuple[int, Any]]) -> tuple[tuple[int, int], ...]:
+        """Empreinte opaque en mémoire du pool de clients (aucun secret stocké)."""
+        return tuple((k_idx, id(cli)) for k_idx, cli in pool)
+
+    def get_active_routing_plan(self, api_keys: list[str] | None = None) -> KeyRoutingPlan | None:
+        try:
+            pool = self._resolve_client_pool(api_keys)
+        except Exception:
+            return None
+        return self._routing_plans.get(self._pool_signature(pool))
+
+    async def probe_and_rank_keys(
+        self,
+        *,
+        config: ResolvedModelConfig,
+        api_keys: list[str] | None = None,
+        deadline_monotonic: float | None = None,
+        probe_timeout_s: float = 8.0,
+    ) -> KeyRoutingPlan | None:
+        """
+        Sondage parallèle par paliers au début de chaque nouvelle analyse photo :
+          1. Envoie en simultané une micro-requête avec le modèle le plus fort (`reasoning_model`, ex. Hydrogen)
+             à TOUTES les clés API. Les clés qui répondent sont classées en tête (les plus rapides d'abord)
+             et immédiatement sorties du sondage (pas besoin de tester les sous-modèles sur ces clés !).
+          2. Pour les clés restantes uniquement, passe au sous-modèle suivant (`3.8-flash`, `3.7-flash`, ...)
+             en simultané, en court-circuitant chaque clé dès qu'elle répond.
+          3. Réinitialise les cooldowns obsolètes d'anciennes enquêtes puis enregistre le plan ciblé
+             qui sera réutilisé sans re-sondage durant tous les cycles (1, 2, 3...) de cette photo.
+        """
+        if not self._enable_key_probing:
+            return None
+
+        pool = self._resolve_client_pool(api_keys)
+        chain = self._build_fallback_chain(config, role="reasoning")
+        signature = self._pool_signature(pool)
+
+        # Nouvelle analyse photo : purge les anciens cooldowns des clés sondées pour repartir d'un état frais
+        for k_idx, _ in pool:
+            for model_id in chain:
+                self._circuit_breaker.reset(f"{model_id}@key{k_idx}")
+
+        entries_by_key: dict[int, KeyProbeEntry] = {
+            k_idx: KeyProbeEntry(
+                key_index=k_idx,
+                best_model=None,
+                best_model_tier=999,
+                latency_ms=float("inf"),
+            )
+            for k_idx, _ in pool
+        }
+        remaining: list[tuple[int, Any]] = list(pool)
+
+        async def _probe_single(
+            key_idx: int,
+            cli: Any,
+            model_id: str,
+            timeout_s: float,
+        ) -> tuple[int, str, float, Exception | None]:
+            t0 = time.monotonic()
+            clamped = clamp_thinking_level(model_id, "low")
+            include_thinking = clamped is not None
+
+            for attempt_idx in range(2):
+                cfg_kwargs: dict[str, Any] = {
+                    "max_output_tokens": 256 if include_thinking else 16,
+                }
+                if include_thinking and clamped is not None:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=clamped)
+                probe_cfg = types.GenerateContentConfig(**cfg_kwargs)
+                try:
+                    await asyncio.wait_for(
+                        cli.aio.models.generate_content(
+                            model=model_id,
+                            contents="Réponds uniquement OK.",
+                            config=probe_cfg,
+                        ),
+                        timeout=timeout_s,
+                    )
+                    return key_idx, "ok", (time.monotonic() - t0) * 1000.0, None
+                except asyncio.CancelledError:
+                    raise
+                except asyncio.TimeoutError:
+                    return key_idx, "timeout", (time.monotonic() - t0) * 1000.0, None
+                except Exception as exc:
+                    status = _extract_http_status(exc)
+                    msg_lower = str(exc).lower()
+                    if attempt_idx == 0 and status == 400 and include_thinking and "thinking" in msg_lower:
+                        include_thinking = False
+                        continue
+                    if status in (401, 403) and any(
+                        tok in msg_lower for tok in ("api key", "unauthenticated", "permission", "invalid", "key")
+                    ):
+                        return key_idx, "invalid_key", (time.monotonic() - t0) * 1000.0, exc
+                    if status == 429 or "resource_exhausted" in msg_lower:
+                        return key_idx, "quota", (time.monotonic() - t0) * 1000.0, exc
+                    if status == 404 or "not found" in msg_lower:
+                        return key_idx, "unavailable_model", (time.monotonic() - t0) * 1000.0, exc
+                    return key_idx, "transient", (time.monotonic() - t0) * 1000.0, exc
+
+            return key_idx, "transient", (time.monotonic() - t0) * 1000.0, None
+
+        for tier_idx, model_id in enumerate(chain):
+            if not remaining:
+                break
+            if deadline_monotonic is not None:
+                rem = deadline_monotonic - time.monotonic()
+                if rem < 12.0:
+                    break
+                base_tier_t = probe_timeout_s if tier_idx == 0 else min(probe_timeout_s, 5.5)
+                tier_timeout = min(base_tier_t, max(2.5, (rem - 10.0) * 0.25))
+            else:
+                tier_timeout = probe_timeout_s if tier_idx == 0 else min(probe_timeout_s, 5.5)
+
+            # Envoi STRICTEMENT SIMULTANÉ à toutes les clés encore non classées sur ce palier modèle
+            probe_results = await asyncio.gather(
+                *(_probe_single(k_idx, cli, model_id, tier_timeout) for k_idx, cli in remaining)
+            )
+
+            next_remaining: list[tuple[int, Any]] = []
+            cli_by_key = dict(remaining)
+            for k_idx, outcome, elapsed_ms, exc in probe_results:
+                entry = entries_by_key[k_idx]
+                if outcome == "ok":
+                    entry.best_model = model_id
+                    entry.best_model_tier = tier_idx
+                    entry.latency_ms = elapsed_ms
+                    # Court-circuit : cette clé répond sur ce palier, inutile de tester les modèles inférieurs !
+                elif outcome == "invalid_key":
+                    entry.invalid_key = True
+                elif outcome in ("quota", "unavailable_model"):
+                    entry.exhausted_models.add(model_id)
+                    daily = (outcome == "unavailable_model") or (exc is not None and _is_daily_quota_error(exc))
+                    self._circuit_breaker.trip(
+                        f"{model_id}@key{k_idx}",
+                        cooldown_seconds=900.0 if daily else 55.0,
+                        reason=f"probe_{outcome}",
+                    )
+                    next_remaining.append((k_idx, cli_by_key[k_idx]))
+                else:
+                    # Simple timeout ou erreur transitoire : NE marque PAS le quota comme épuisé !
+                    if outcome == "timeout":
+                        entry.timed_out_models.add(model_id)
+                    next_remaining.append((k_idx, cli_by_key[k_idx]))
+
+            remaining = next_remaining
+
+        ranked_entries = sorted(
+            entries_by_key.values(),
+            key=lambda e: (1 if e.invalid_key else 0, e.best_model_tier, e.latency_ms, e.key_index),
+        )
+        plan = KeyRoutingPlan(
+            pool_signature=signature,
+            model_chain=list(chain),
+            entries=ranked_entries,
+        )
+        self._routing_plans[signature] = plan
+        logger.info("Sondage parallèle multi-clés terminé : %s", plan.describe_french())
+        return plan
+
+    def _build_ordered_slots(
+        self,
+        *,
+        pool: list[tuple[int, Any]],
+        chain: list[str],
+        role: str,
+    ) -> tuple[list[tuple[str, int, Any]], dict[int, KeyProbeEntry]]:
+        """
+        Construit la séquence de slots en DESCENTE HORIZONTALE (par palier de modèle) :
+          1. Épuise d'abord TOUTES les clés disponibles sur le modèle le plus fort (`gemini-4-hydrogen`),
+             classées de la plus rapide à la plus lente d'après le sondage parallèle (en sautant les clés
+             déjà connues à 429 sur ce palier).
+          2. Seulement quand aucune clé ne peut plus répondre sur ce modèle, descend au palier inférieur
+             (`gemini-3.8-flash` -> `3.7-flash` -> ...), en priorisant sur chaque palier les clés déjà
+             vérifiées vivantes dessus, puis les autres clés non épuisées.
+          -> Maintient la puissance maximale (Hydrogen) et laisse les fenêtres RPM/TPM (60s) se recharger !
+        """
+        plan = self._routing_plans.get(self._pool_signature(pool))
+        pool_by_idx = dict(pool)
+        entries_map: dict[int, KeyProbeEntry] = {}
+
+        base_keys: list[tuple[int, Any, KeyProbeEntry | None]] = []
+        if plan is not None:
+            seen_keys: set[int] = set()
+            valid_entries = [e for e in plan.entries if not e.invalid_key] or list(plan.entries)
+            for entry in valid_entries:
+                if entry.key_index in pool_by_idx and entry.key_index not in seen_keys:
+                    base_keys.append((entry.key_index, pool_by_idx[entry.key_index], entry))
+                    entries_map[entry.key_index] = entry
+                    seen_keys.add(entry.key_index)
+            for k_idx, cli in pool:
+                if k_idx not in seen_keys:
+                    base_keys.append((k_idx, cli, None))
+        else:
+            base_keys = [(k_idx, cli, None) for k_idx, cli in pool]
+
+        slots: list[tuple[str, int, Any]] = []
+        for model_id in chain:
+            # Sur chaque palier modèle, priorise les clés vérifiées directement sur ce modèle (plus rapides d'abord),
+            # puis les clés classées sur un palier supérieur (court-circuitées au sondage -> probablement fraîches ici).
+            def _tier_sort_key(item: tuple[int, Any, KeyProbeEntry | None]) -> tuple[int, int, float, int]:
+                k_idx, _cli, entry = item
+                if entry is None:
+                    return (1, 999, float("inf"), k_idx)
+                exact_hit = 0 if entry.best_model == model_id else 1
+                return (exact_hit, entry.best_model_tier, entry.latency_ms, k_idx)
+
+            tier_keys = sorted(base_keys, key=_tier_sort_key) if plan is not None else base_keys
+            for k_idx, cli, entry in tier_keys:
+                if (
+                    entry is not None
+                    and model_id in entry.exhausted_models
+                    and self._circuit_breaker.is_open(f"{model_id}@key{k_idx}")
+                ):
+                    continue
+                slots.append((model_id, k_idx, cli))
+
+        if not slots:
+            slots = [(model_id, k_idx, cli) for model_id in chain for k_idx, cli, _ in base_keys]
+        return slots, entries_map
 
     def _resolve_client_pool(self, override_api_keys: list[str] | None = None) -> list[tuple[int, Any]]:
         """Retourne [(key_index_1based, client), ...] sans jamais exposer les clés dans les logs."""
@@ -319,14 +614,15 @@ class GeminiGateway:
         total_keys = len(pool)
         chain = self._build_fallback_chain(config, role=role)
 
-        # Construit la séquence ordonnée de slots : d'abord toutes les clés sur le meilleur modèle, puis le modèle fallback !
-        slots: list[tuple[str, int, Any]] = [
-            (model_id, key_idx, cli) for model_id in chain for key_idx, cli in pool
-        ]
+        # Séquence en DESCENTE HORIZONTALE (par palier de modèle) guidée par le sondage parallèle :
+        # toutes les clés vivantes sur le modèle le plus fort (ex. Hydrogen), puis le palier inférieur (3.8-flash...),
+        # afin de garder une puissance moyenne maximale et laisser les quotas RPM/TPM (60s) se recharger !
+        slots, entries_by_key = self._build_ordered_slots(pool=pool, chain=chain, role=role)
         last_error: Exception | None = None
         switched_from_first = False
         skipped_by_cb = False
-        effective_timeout = max(8.0, min(self._call_timeout, timeout_override_s or self._call_timeout))
+        timeout_floor = 0.05 if self._injected_clients is not None else 8.0
+        effective_timeout = max(timeout_floor, min(self._call_timeout, timeout_override_s or self._call_timeout))
 
         def _budget_remaining() -> float | None:
             if deadline_monotonic is None:
@@ -341,6 +637,8 @@ class GeminiGateway:
                 )
 
             cb_key = f"{model_id}@key{key_idx}"
+            key_entry = entries_by_key.get(key_idx)
+            key_rpm_limiter = self._get_key_rpm_limiter(key_idx)
             next_slot = slots[slot_pos + 1] if slot_pos + 1 < len(slots) else None
             current_label = self._format_slot_label(model_id, key_idx, total_keys)
             next_label = (
@@ -359,7 +657,7 @@ class GeminiGateway:
                 first_label = self._format_slot_label(slots[0][0], slots[0][1], total_keys)
                 on_model_switch(first_label, current_label, "circuit_breaker_relay", 429, None)
 
-            # En cas de bascule sur une autre clé ou un autre modèle, injecte le résumé de continuité de contexte !
+            # En cas de bascule sur un sous-modèle (même clé) ou une autre clé, injecte le résumé de continuité !
             effective_sys = system_instruction or ""
             if switched_from_first and handoff_context:
                 effective_sys = (
@@ -371,6 +669,7 @@ class GeminiGateway:
             include_thinking = True
             slot_thinking: ThinkingLevel | None = thinking_level
             downgraded_for_empty = False
+            timeout_downgrades = 0
             base_slot_cap = (
                 min(effective_timeout, 20.0 if deadline_monotonic is not None else 35.0)
                 if (slot_pos >= 1 and next_slot is not None)
@@ -381,7 +680,7 @@ class GeminiGateway:
                 if (tools and self._grounding_quota_unavailable)
                 else tools
             )
-            max_slot_attempts = self._max_retries + 2
+            max_slot_attempts = max(4, self._max_retries + 3)
 
             for attempt in range(max_slot_attempts):
                 rem_attempt = _budget_remaining()
@@ -415,11 +714,11 @@ class GeminiGateway:
                 try:
                     if rem_attempt is not None:
                         await asyncio.wait_for(
-                            self._rpm_limiter.acquire(),
+                            key_rpm_limiter.acquire(),
                             timeout=max(1.0, rem_attempt - 2.0),
                         )
                     else:
-                        await self._rpm_limiter.acquire()
+                        await key_rpm_limiter.acquire()
 
                     rem_call = _budget_remaining()
                     if rem_call is not None and rem_call <= 2.0:
@@ -479,7 +778,7 @@ class GeminiGateway:
                                 )
                                 continue
 
-                            # 2) Sinon bascule automatique sur la clé suivante ou le modèle fallback (ex: gemini-3.8-flash)
+                            # 2) Sinon bascule automatique sur le sous-modèle / la clé suivante
                             if next_slot is not None and next_label:
                                 switched_from_first = True
                                 logger.warning(
@@ -505,18 +804,45 @@ class GeminiGateway:
                     raise
                 except asyncio.TimeoutError as exc:
                     last_error = exc
+                    rem_after_timeout = _budget_remaining()
+                    lower_thinking = _step_down_thinking_level(
+                        model_id,
+                        effective_thinking,  # type: ignore[arg-type]
+                        aggressive=(deadline_monotonic is not None),
+                    )
+                    # Un simple timeout N'EST PAS une limite de quota :
+                    # 1) On descend d'abord le niveau de réflexion sur la MÊME clé et le MÊME modèle !
+                    can_step_down = (
+                        lower_thinking is not None
+                        and timeout_downgrades < 2
+                        and attempt + 1 < max_slot_attempts
+                        and (rem_after_timeout is None or rem_after_timeout >= 12.0)
+                    )
+                    if can_step_down:
+                        timeout_downgrades += 1
+                        slot_thinking = lower_thinking
+                        logger.warning(
+                            "Timeout (%.1fs) sur %s (thinking=%s) -> abaissement de la réflexion vers '%s' "
+                            "sur la même clé (quota conservé)",
+                            slot_timeout,
+                            current_label,
+                            effective_thinking,
+                            lower_thinking,
+                        )
+                        continue
+
+                    # 2) Si déjà au niveau minimal ou budget temps trop court : relais ponctuel pour CET appel uniquement,
+                    #    SANS griller le circuit-breaker quota du modèle sur cette clé !
                     logger.warning(
-                        "Timeout (%.0fs) sur %s (tentative %d/%d)",
+                        "Timeout (%.1fs) sur %s (thinking=%s) -> relais ponctuel sans marquer le quota épuisé",
                         slot_timeout,
                         current_label,
-                        attempt + 1,
-                        self._max_retries + 1,
+                        effective_thinking,
                     )
-                    self._circuit_breaker.trip(cb_key, cooldown_seconds=600.0, reason="timeout_exceeded")
                     if next_slot is not None and next_label:
                         switched_from_first = True
                         if on_model_switch:
-                            on_model_switch(current_label, next_label, "timeout_exceeded", 504, None)
+                            on_model_switch(current_label, next_label, "timeout_temporary_fallback", 504, None)
                         break
                     raise GeminiExhaustedError(f"Timeout sur toute la chaîne Gemini ({effective_timeout:.0f}s).") from exc
                 except Exception as exc:
@@ -555,39 +881,42 @@ class GeminiGateway:
                     if is_rate_limit:
                         daily = _is_daily_quota_error(exc)
                         retry_after = _extract_retry_after(exc)
-                        same_model_next_key = bool(next_slot and next_slot[0] == model_id)
+                        cooldown = 900.0 if daily else 55.0
+                        if key_entry is not None:
+                            key_entry.exhausted_models.add(model_id)
 
-                        if daily or same_model_next_key:
-                            reason = "429_key_rotated" if same_model_next_key else "429_daily_quota_exhausted"
-                            cooldown = 900.0 if daily else 55.0
-                            self._circuit_breaker.trip(cb_key, cooldown_seconds=cooldown, reason=reason)
-                            if next_slot is not None and next_label:
-                                switched_from_first = True
-                                logger.warning("Quota 429 sur %s -> bascule immédiate vers %s (%s)", current_label, next_label, reason)
-                                if on_model_switch:
-                                    on_model_switch(current_label, next_label, reason, 429, retry_after)
-                                break
-                            raise GeminiExhaustedError(
-                                "Quota API Gemini épuisé sur tous les modèles/clés configurés. "
-                                "Patientez ~60s ou ajoutez une clé issue d'un autre projet Google AI Studio dans Paramètres IA."
-                            ) from exc
-
-                        # Si un modèle de secours distinct existe (ex: Hydrogen -> 3.8-flash), bascule tout de suite
-                        # au lieu d'insister sur le modèle saturé !
+                        # Descente horizontale sur quota 429 :
+                        # 1) S'il reste une autre clé sur le MÊME modèle (ex. Hydrogen Clé #1 -> Hydrogen Clé #2),
+                        #    bascule immédiatement dessus en gardant le modèle le plus fort + le contexte !
+                        # 2) Seulement quand toutes les clés sont à court de quota sur ce modèle, descend au palier inférieur.
                         if next_slot is not None and next_label:
-                            self._circuit_breaker.trip(cb_key, cooldown_seconds=50.0, reason="429_retries_exceeded")
+                            same_model_next_key = next_slot[0] == model_id and next_slot[1] != key_idx
+                            if same_model_next_key:
+                                reason = "429_key_rotated"
+                            elif daily:
+                                reason = "429_daily_quota_exhausted"
+                            else:
+                                reason = "429_model_tier_downgrade"
+                            self._circuit_breaker.trip(cb_key, cooldown_seconds=cooldown, reason=reason)
                             switched_from_first = True
-                            logger.warning(
-                                "HTTP 429 sur %s -> bascule immédiate vers le modèle de secours %s",
-                                current_label,
-                                next_label,
-                            )
+                            if same_model_next_key:
+                                logger.warning(
+                                    "Quota 429 sur %s -> rotation horizontale vers %s (même modèle, contexte conservé)",
+                                    current_label,
+                                    next_label,
+                                )
+                            else:
+                                logger.warning(
+                                    "Plus aucune clé disponible sur %s -> descente au palier inférieur %s (contexte conservé)",
+                                    model_id,
+                                    next_label,
+                                )
                             if on_model_switch:
-                                on_model_switch(current_label, next_label, "429_retries_exceeded", 429, retry_after)
+                                on_model_switch(current_label, next_label, reason, 429, retry_after)
                             break
 
-                        # Dernier slot de toute la chaîne : attend uniquement si le budget temps le permet !
-                        if attempt < self._max_retries:
+                        # Dernier slot de toute la chaîne (toutes clés & tous modèles épuisés) : attend si budget suffisant !
+                        if not daily and attempt < self._max_retries:
                             min_window_wait = 16.0 * (attempt + 1) if self._injected_clients is None else self._base_backoff
                             backoff = (
                                 max(retry_after, min_window_wait)
@@ -612,21 +941,47 @@ class GeminiGateway:
                             await asyncio.sleep(backoff)
                             continue
 
-                        self._circuit_breaker.trip(cb_key, cooldown_seconds=45.0, reason="429_retries_exceeded")
+                        self._circuit_breaker.trip(cb_key, cooldown_seconds=cooldown, reason="429_retries_exceeded")
                         raise GeminiExhaustedError(
-                            "Quota Gemini Free Tier atteint simultanément sur toute la chaîne (RPM/TPM ou limite journalière AI Studio). "
-                            "Patientez ~60 secondes puis cliquez sur « Relancer le Cycle », ou ajoutez une clé issue d'un autre compte/projet Google AI Studio."
+                            "Quota Gemini Free Tier atteint sur toutes les clés et tous les modèles configurés. "
+                            "Patientez ~60 secondes puis cliquez sur « Relancer le Cycle », ou ajoutez une clé issue d'un autre projet Google AI Studio."
                         ) from exc
 
                     if is_transient:
-                        # En production avec plusieurs relais disponibles, bascule immédiatement sur le modèle suivant
-                        # au lieu de bloquer sur un modèle en pic de charge (503/504) !
+                        is_server_timeout = status == 504 or "deadline_exceeded" in msg_lower
+                        if is_server_timeout:
+                            rem_after_to = _budget_remaining()
+                            lower_t = _step_down_thinking_level(
+                                model_id,
+                                effective_thinking,  # type: ignore[arg-type]
+                                aggressive=(deadline_monotonic is not None),
+                            )
+                            if (
+                                lower_t is not None
+                                and timeout_downgrades < 2
+                                and attempt + 1 < max_slot_attempts
+                                and (rem_after_to is None or rem_after_to >= 12.0)
+                            ):
+                                timeout_downgrades += 1
+                                slot_thinking = lower_t
+                                logger.warning(
+                                    "Timeout serveur %s sur %s (thinking=%s) -> abaissement vers '%s' sur la même clé",
+                                    status or 504,
+                                    current_label,
+                                    effective_thinking,
+                                    lower_t,
+                                )
+                                continue
+
+                        # En production avec plusieurs relais disponibles, bascule sans bloquer sur 503/504
+                        # (et sans griller le quota en cas de simple 504 deadline_exceeded !)
                         if self._injected_clients is None and next_slot is not None and next_label:
-                            reason = f"http_{status or 503}_unavailable"
-                            self._circuit_breaker.trip(cb_key, cooldown_seconds=45.0, reason=reason)
+                            reason = "timeout_temporary_fallback" if is_server_timeout else f"http_{status or 503}_unavailable"
+                            if not is_server_timeout:
+                                self._circuit_breaker.trip(cb_key, cooldown_seconds=35.0, reason=reason)
                             switched_from_first = True
                             logger.warning(
-                                "Indisponibilité %s sur %s -> bascule immédiate vers %s",
+                                "Indisponibilité %s sur %s -> bascule vers %s",
                                 status or 503,
                                 current_label,
                                 next_label,
@@ -647,8 +1002,9 @@ class GeminiGateway:
                             logger.warning("Erreur transitoire %s sur %s — backoff %.2fs", status, current_label, backoff)
                             await asyncio.sleep(backoff)
                             continue
-                        reason = f"http_{status or 503}_unavailable"
-                        self._circuit_breaker.trip(cb_key, cooldown_seconds=90.0, reason=reason)
+                        reason = "timeout_temporary_fallback" if is_server_timeout else f"http_{status or 503}_unavailable"
+                        if not is_server_timeout:
+                            self._circuit_breaker.trip(cb_key, cooldown_seconds=90.0, reason=reason)
                         if next_slot is not None and next_label:
                             switched_from_first = True
                             if on_model_switch:
@@ -658,6 +1014,11 @@ class GeminiGateway:
 
                     if status in (401, 403, 404) and next_slot is not None and next_label:
                         reason = f"http_{status}_key_or_model_error"
+                        if key_entry is not None:
+                            if status in (401, 403):
+                                key_entry.invalid_key = True
+                            else:
+                                key_entry.exhausted_models.add(model_id)
                         self._circuit_breaker.trip(cb_key, cooldown_seconds=600.0, reason=reason)
                         switched_from_first = True
                         if on_model_switch:

@@ -758,4 +758,128 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
     assert resp.text == '{"ok": true}'
 
 
+def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
+    """Vérifie le diagramme de Venn Cycle 2 : 3 ellipses orientées -> zones violettes, recouvrements verts et noyau rouge exactement centré sur leur intersection."""
+    from backend.providers.base import haversine_m
+    from backend.schemas.investigation import ElementEllipseLobe, ElementSpatialFootprint
+    from backend.tools.spatial_intersection import compute_cycle2_grid_intersection
+
+    # Point d'intersection réel visé : (48.55, 7.65) à l'intérieur d'un cercle Cycle 1 de 20 km centré sur (48.58, 7.75)
+    elements = [
+        ElementSpatialFootprint(
+            index=1,
+            clue_id="clue_01",
+            label="Corridor architectural Nord-Sud",
+            category="architecture",
+            specificity_weight=0.9,
+            lobes=[
+                ElementEllipseLobe(
+                    center_lat=48.55,
+                    center_lng=7.65,
+                    semi_major_km=14.0,
+                    semi_minor_km=3.5,
+                    azimuth_deg=5.0,
+                )
+            ],
+        ),
+        ElementSpatialFootprint(
+            index=2,
+            clue_id="clue_02",
+            label="Coteaux viticoles diagonaux NE-SO",
+            category="vegetation",
+            specificity_weight=0.85,
+            lobes=[
+                ElementEllipseLobe(
+                    center_lat=48.58,
+                    center_lng=7.69,
+                    semi_major_km=14.0,
+                    semi_minor_km=3.8,
+                    azimuth_deg=50.0,
+                )
+            ],
+        ),
+        ElementSpatialFootprint(
+            index=3,
+            clue_id="clue_03",
+            label="Axe routier / vallon NO-SE",
+            category="topography",
+            specificity_weight=0.88,
+            lobes=[
+                ElementEllipseLobe(
+                    center_lat=48.53,
+                    center_lng=7.68,
+                    semi_major_km=14.0,
+                    semi_minor_km=3.5,
+                    azimuth_deg=125.0,
+                )
+            ],
+        ),
+    ]
+
+    overlay = compute_cycle2_grid_intersection(
+        cycle=2,
+        parent_label="Alsace / Strasbourg",
+        parent_lat=48.58,
+        parent_lng=7.75,
+        parent_radius_m=22000.0,
+        elements=elements,
+        grid_size=61,
+        top_k=3,
+    )
+    assert overlay.element_count == 3
+    assert overlay.max_overlap_count == 3
+    assert len(overlay.peaks) >= 1
+
+    peak1 = overlay.peaks[0]
+    assert peak1.matched_clues_count == 3
+    # Le centroïde du noyau rouge doit pointer à moins de 3 km du croisement géométrique exact (48.55, 7.65)
+    err_km = haversine_m(peak1.center_lat, peak1.center_lng, 48.55, 7.65) / 1000.0
+    assert err_km < 3.0, f"Le noyau rouge est trop éloigné du croisement exact : {err_km:.2f} km"
+
+    kinds = [f["properties"]["kind"] for f in overlay.geojson["features"]]
+    assert "parent_boundary" in kinds
+    assert kinds.count("element_zone") == 3
+    assert kinds.count("element_label") == 3
+    assert "partial_overlap" in kinds
+    assert "core_intersection" in kinds
+
+    # Preuve géométrique anti-régression (Sutherland-Hodgman) :
+    # CHAQUE sommet du noyau exact doit épouser les courbes elliptiques (norm_dist <= 1.01 sur TOUTES les ellipses, zéro débordement !)
+    import math
+    from backend.tools.spatial_intersection import _ellipse_norm_dist
+
+    km_lat = 111.32
+    km_lng = 111.32 * math.cos(math.radians(48.58))
+
+    core_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "core_intersection"]
+    assert len(core_feats) == 1
+    core_ring = core_feats[0]["geometry"]["coordinates"][0]
+    assert len(core_ring) >= 12, f"Le polygone d'intersection doit être lisse et courbe, pas facetté ({len(core_ring)} sommets)"
+    for lng, lat in core_ring:
+        for el in elements:
+            d = _ellipse_norm_dist(lat, lng, el.lobes[0], km_lat, km_lng)
+            assert d <= 1.01, f"Débordement hors ellipse {el.index} sur le noyau exact : norm_dist={d:.4f}"
+
+    # CHAQUE lentille de recouvrement partiel doit aussi être exactement contenue dans >= 2 ellipses
+    partial_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "partial_overlap"]
+    assert len(partial_feats) >= 1
+    for pfeat in partial_feats:
+        pring = pfeat["geometry"]["coordinates"][0]
+        assert len(pring) >= 12
+        for lng, lat in pring:
+            inside_count = sum(
+                1 for el in elements if _ellipse_norm_dist(lat, lng, el.lobes[0], km_lat, km_lng) <= 1.01
+            )
+            assert inside_count >= 2, f"Un sommet d'une lentille partielle déborde hors des ellipses ({inside_count} ellipses)"
+
+    # CHAQUE étiquette périmétrique façon GeoSpy Raven doit reposer exactement sur le bord de son ellipse
+    label_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "element_label"]
+    for idx, lfeat in enumerate(label_feats):
+        lng, lat = lfeat["geometry"]["coordinates"]
+        d_edge = _ellipse_norm_dist(lat, lng, elements[idx].lobes[0], km_lat, km_lng)
+        assert 0.98 <= d_edge <= 1.02, f"Le point d'étiquette #{idx + 1} n'est pas sur le périmètre de son ellipse (d={d_edge:.4f})"
+        short_lbl = str(lfeat["properties"].get("short_label") or "")
+        assert short_lbl and short_lbl == short_lbl.upper()
+
+
 

@@ -1,12 +1,35 @@
 import { resolveApiUrl } from "../config";
 import type {
+  CycleCritique,
   DrilldownPayload,
+  FinalVerdict,
+  GeoCandidate,
+  IntersectionOverlay,
   InvestigationStartResponse,
   ModelConfigOverride,
   ModelsResponse,
+  OverpassQueryRecord,
   ProvidersStatusResponse,
   ReverseImageSample,
+  VisualVerificationResult,
+  WebSearchRecord,
 } from "../types/geoint";
+
+export interface RollbackCycleResponse {
+  investigation_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  current_cycle: number;
+  is_final_locked: boolean;
+  candidates: GeoCandidate[];
+  verifications: VisualVerificationResult[];
+  web_searches: WebSearchRecord[];
+  overpass_queries: OverpassQueryRecord[];
+  critiques: CycleCritique[];
+  reverse_image_samples: ReverseImageSample[];
+  intersection_overlay: IntersectionOverlay | null;
+  verdict: FinalVerdict | null;
+  error_message: string | null;
+}
 
 async function handleJson<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
@@ -80,6 +103,16 @@ export async function finalizeInvestigation(
   if (!resp.ok) {
     throw new Error(`Échec de validation finale (HTTP ${resp.status})`);
   }
+}
+
+export async function rollbackInvestigationCycle(
+  investigationId: string
+): Promise<RollbackCycleResponse> {
+  const resp = await fetch(
+    resolveApiUrl(`/api/investigations/${investigationId}/rollback-cycle`),
+    { method: "POST" }
+  );
+  return handleJson<RollbackCycleResponse>(resp);
 }
 
 export async function decideReverseSample(

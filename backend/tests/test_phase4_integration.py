@@ -29,44 +29,321 @@ def _make_jpeg(w: int = 320, h: int = 240) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_multi_api_key_rotation_stays_on_hydrogen_and_passes_handoff_context() -> None:
-    """Quand la Clé #1 touche un 429 sur gemini-4-hydrogen, bascule sur la Clé #2 EN GARDANT gemini-4-hydrogen + injecte le handoff."""
-    received_sys_instructions: list[str] = []
+async def test_parallel_key_probing_short_circuits_and_ranks_strongest_fastest_first() -> None:
+    """
+    Vérifie le sondage parallèle par paliers :
+      - Palier 1 (Hydrogen) envoyé en simultané à TOUTES les clés.
+      - Clé #3 (Hydrogen rapide) classée #1, Clé #2 (Hydrogen lent) classée #2 -> NE SONT JAMAIS sondées sur les sous-modèles !
+      - Palier 2 (3.8-flash) envoyé UNIQUEMENT aux clés restantes (#1 et #4) : Clé #1 répond -> classée #3 et court-circuitée.
+      - Palier 3 (3.5-flash-lite) envoyé UNIQUEMENT à Clé #4 -> classée #4.
+    """
+    probed_models_by_key: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
+    in_flight_tier1 = 0
+    max_concurrent_tier1 = 0
 
     class _RateLimit429(Exception):
         code = 429
 
-    class _Key1Models:
-        async def generate_content(self, *, model: str, contents, config):
-            raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
+    def _make_probe_client(key_num: int, working_model: str, delay_s: float):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                nonlocal in_flight_tier1, max_concurrent_tier1
+                probed_models_by_key[key_num].append(model)
+                if model == "gemini-4-hydrogen":
+                    in_flight_tier1 += 1
+                    max_concurrent_tier1 = max(max_concurrent_tier1, in_flight_tier1)
+                try:
+                    await asyncio.sleep(delay_s)
+                    if model == working_model:
+                        return SimpleNamespace(text="OK", parsed=None, candidates=[], function_calls=[])
+                    raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
+                finally:
+                    if model == "gemini-4-hydrogen":
+                        in_flight_tier1 -= 1
 
-    class _Key2Models:
-        async def generate_content(self, *, model: str, contents, config):
-            received_sys_instructions.append(str(getattr(config, "system_instruction", "")))
-            return SimpleNamespace(text='{"status": "ok"}', parsed=None, candidates=[], function_calls=[])
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
 
     pool = [
-        SimpleNamespace(aio=SimpleNamespace(models=_Key1Models())),
-        SimpleNamespace(aio=SimpleNamespace(models=_Key2Models())),
+        _make_probe_client(1, "gemini-3.8-flash", 0.015),
+        _make_probe_client(2, "gemini-4-hydrogen", 0.06),
+        _make_probe_client(3, "gemini-4-hydrogen", 0.015),
+        _make_probe_client(4, "gemini-3.5-flash-lite", 0.01),
     ]
-    settings = Settings(GEMINI_API_KEY="key1", GEMINI_API_KEYS="key2")
-    gw = GeminiGateway(settings=settings, clients_pool=pool, max_retries_per_model=1, base_backoff_seconds=0.01)
+    settings = Settings(GEMINI_API_KEY="k1", GEMINI_API_KEYS="k2,k3,k4")
+    gw = GeminiGateway(
+        settings=settings,
+        clients_pool=pool,
+        enable_key_probing=True,
+        max_retries_per_model=1,
+        base_backoff_seconds=0.01,
+    )
 
-    switches: list[tuple[str, str, str]] = []
-    resp, used_slot, _ = await gw._invoke_raw(  # noqa: SLF001
-        contents="test",
+    plan = await gw.probe_and_rank_keys(config=settings.resolve_model_config())
+    assert plan is not None
+    # Parallélisme confirmé sur le Palier 1 (les 4 clés interrogées en simultané)
+    assert max_concurrent_tier1 == 4
+
+    # Classement : Clé #3 (Hydrogen rapide) -> Clé #2 (Hydrogen) -> Clé #1 (3.8-flash) -> Clé #4 (3.5-flash-lite)
+    assert [(e.key_index, e.best_model) for e in plan.entries] == [
+        (3, "gemini-4-hydrogen"),
+        (2, "gemini-4-hydrogen"),
+        (1, "gemini-3.8-flash"),
+        (4, "gemini-3.5-flash-lite"),
+    ]
+    # Court-circuit strict vérifié : les clés ayant répondu sur Hydrogen ne testent AUCUN sous-modèle !
+    assert probed_models_by_key[3] == ["gemini-4-hydrogen"]
+    assert probed_models_by_key[2] == ["gemini-4-hydrogen"]
+    assert probed_models_by_key[1] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert probed_models_by_key[4] == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+
+@pytest.mark.asyncio
+async def test_horizontal_key_rotation_stays_on_hydrogen_then_drops_tier_with_handoff() -> None:
+    """
+    Vérifie la descente HORIZONTALE guidée par le sondage parallèle :
+      - Sondage : Clé #3 (Hydrogen rapide) -> Clé #2 (Hydrogen) -> Clé #1 (3.8-flash, Hydrogen déjà 429).
+      - Appel 1 : Clé #3 touche 429 sur Hydrogen -> passe HORIZONTALEMENT à Clé #2 EN RESTANT SUR HYDROGEN + handoff !
+      - Appel 2 : Clé #2 touche aussi 429 sur Hydrogen -> aucune clé ne peut plus faire Hydrogen -> descend sur 3.8-flash
+        en ciblant directement Clé #1 (déjà validée sur 3.8-flash lors du sondage) + handoff !
+    """
+    received_calls: list[tuple[int, str, str]] = []
+    phase = "probe"
+
+    class _RateLimit429(Exception):
+        code = 429
+
+    def _make_client(key_num: int, probe_delay_s: float):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                if contents == "Réponds uniquement OK.":
+                    await asyncio.sleep(probe_delay_s)
+                    if key_num == 1 and model == "gemini-4-hydrogen":
+                        raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
+                    return SimpleNamespace(text="OK", parsed=None, candidates=[], function_calls=[])
+
+                sys_txt = str(getattr(config, "system_instruction", ""))
+                received_calls.append((key_num, model, sys_txt))
+
+                if phase == "call1":
+                    # Clé #3 atteint 429 sur Hydrogen -> doit basculer sur Clé #2 Hydrogen !
+                    if key_num == 3 and model == "gemini-4-hydrogen":
+                        raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute")
+                    return SimpleNamespace(text='{"status": "ok_k2_hydro"}', parsed=None, candidates=[], function_calls=[])
+
+                # phase == "call2" : Clé #2 atteint aussi 429 sur Hydrogen -> descend sur 3.8-flash (Clé #1 d'abord !)
+                if model == "gemini-4-hydrogen":
+                    raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
+                return SimpleNamespace(text='{"status": "ok_k1_38"}', parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+
+    pool = [_make_client(1, 0.01), _make_client(2, 0.05), _make_client(3, 0.01)]
+    settings = Settings(GEMINI_API_KEY="key1", GEMINI_API_KEYS="key2,key3")
+    gw = GeminiGateway(
+        settings=settings,
+        clients_pool=pool,
+        enable_key_probing=True,
+        max_retries_per_model=1,
+        base_backoff_seconds=0.01,
+    )
+
+    plan = await gw.probe_and_rank_keys(config=settings.resolve_model_config())
+    assert plan is not None
+    assert [(e.key_index, e.best_model) for e in plan.entries] == [
+        (3, "gemini-4-hydrogen"),
+        (2, "gemini-4-hydrogen"),
+        (1, "gemini-3.8-flash"),
+    ]
+
+    # Appel 1 : Clé #3 (Hydrogen) -> 429 -> rotation HORIZONTALE vers Clé #2 (Hydrogen) avec handoff !
+    phase = "call1"
+    switches_1: list[tuple[str, str, str]] = []
+    resp1, used1, _ = await gw._invoke_raw(  # noqa: SLF001
+        contents="step1",
         config=settings.resolve_model_config(),
         system_instruction="Base system prompt.",
         handoff_context="Textes OCR déjà extraits : GYD sport, IL RITROVO, 45.",
-        on_model_switch=lambda fr, to, reason, st, ra: switches.append((fr, to, reason)),
+        on_model_switch=lambda fr, to, reason, st, ra: switches_1.append((fr, to, reason)),
+    )
+    assert resp1.text == '{"status": "ok_k2_hydro"}'
+    assert used1 == "gemini-4-hydrogen (Clé #2)"
+    assert switches_1 == [("gemini-4-hydrogen (Clé #3)", "gemini-4-hydrogen (Clé #2)", "429_key_rotated")]
+    assert "REPRISE DE CONTEXTE" in received_calls[-1][2]
+    assert "GYD sport, IL RITROVO, 45" in received_calls[-1][2]
+
+    # Appel 2 : Clé #2 (Hydrogen) -> 429 -> toutes les clés Hydrogen épuisées (Clé #1 déjà sautée sur Hydrogen !)
+    # -> descend au palier gemini-3.8-flash en attaquant directement Clé #1 (validée au sondage) + handoff !
+    phase = "call2"
+    switches_2: list[tuple[str, str, str]] = []
+    resp2, used2, _ = await gw._invoke_raw(  # noqa: SLF001
+        contents="step2",
+        config=settings.resolve_model_config(),
+        system_instruction="Base system prompt.",
+        handoff_context="Piste en cours : Via Michele Amari, Rome.",
+        on_model_switch=lambda fr, to, reason, st, ra: switches_2.append((fr, to, reason)),
+    )
+    assert resp2.text == '{"status": "ok_k1_38"}'
+    assert used2 == "gemini-3.8-flash (Clé #1)"
+    # Clé #1 n'a JAMAIS été rappelée inutilement sur Hydrogen !
+    assert not any(k == 1 and m == "gemini-4-hydrogen" for k, m, _ in received_calls)
+    assert any(to == "gemini-3.8-flash (Clé #1)" for _, to, _ in switches_2)
+    assert "REPRISE DE CONTEXTE" in received_calls[-1][2]
+    assert "Via Michele Amari, Rome" in received_calls[-1][2]
+
+
+@pytest.mark.asyncio
+async def test_timeout_steps_down_thinking_level_on_same_key_without_tripping_quota() -> None:
+    """
+    Un simple timeout NE déclenche PAS la bascule quota : on baisse d'abord le niveau de réflexion
+    sur la MÊME clé et le MÊME modèle (`high` -> `medium`), et le circuit-breaker quota reste fermé !
+    """
+    seen_thinking: list[str | None] = []
+
+    class _SlowHighFastMediumModels:
+        async def generate_content(self, *, model: str, contents, config):
+            tcfg = getattr(config, "thinking_config", None)
+            lvl = getattr(tcfg, "thinking_level", None)
+            lvl_str = str(lvl).lower().split(".")[-1] if lvl is not None else None
+            seen_thinking.append(lvl_str)
+            if lvl_str == "high":
+                await asyncio.sleep(5.0)
+            return SimpleNamespace(text='{"status": "ok_after_stepdown"}', parsed=None, candidates=[], function_calls=[])
+
+    settings = Settings(GEMINI_API_KEY="key1")
+    gw = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_SlowHighFastMediumModels())),
+        max_retries_per_model=1,
+        call_timeout_seconds=0.12,
     )
 
-    assert resp.text == '{"status": "ok"}'
-    # Reste sur gemini-4-hydrogen en utilisant Clé #2 !
-    assert used_slot == "gemini-4-hydrogen (Clé #2)"
-    assert switches == [("gemini-4-hydrogen (Clé #1)", "gemini-4-hydrogen (Clé #2)", "429_key_rotated")]
-    assert "REPRISE DE CONTEXTE" in received_sys_instructions[0]
-    assert "GYD sport, IL RITROVO, 45" in received_sys_instructions[0]
+    resp, used_model, used_thinking = await gw._invoke_raw(  # noqa: SLF001
+        contents="test timeout",
+        config=settings.resolve_model_config(),
+        thinking_level="high",
+        timeout_override_s=0.12,
+    )
+    assert resp.text == '{"status": "ok_after_stepdown"}'
+    assert used_model == "gemini-4-hydrogen"
+    assert used_thinking == "medium"
+    assert seen_thinking == ["high", "medium"]
+    # Le quota d'Hydrogen sur Clé #1 n'a PAS été grillé par le simple timeout !
+    assert gw.circuit_breaker.is_open("gemini-4-hydrogen@key1") is False
+
+
+@pytest.mark.asyncio
+async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
+    """Vérifie que le sondage parallèle tourne au début de chaque nouvelle photo (Cycle 1), jamais sur /drilldown (Cycles 2+)."""
+    probe_calls = 0
+
+    class _ProbeAwareFakeModels:
+        async def generate_content(self, *, model: str, contents, config):
+            nonlocal probe_calls
+            if contents == "Réponds uniquement OK.":
+                probe_calls += 1
+                return SimpleNamespace(text="OK", parsed=None, candidates=[], function_calls=[])
+            schema = getattr(config, "response_schema", None)
+            name = schema.__name__ if schema is not None else "text"
+            if name == "_RawForensicOutput":
+                data = {
+                    "summary": "Rue européenne.",
+                    "estimated_hemisphere": "north",
+                    "driving_side": "right",
+                    "detected_languages": ["français"],
+                    "ocr_strings": [],
+                    "initial_region_hints": ["Lyon, France"],
+                    "clues": [],
+                }
+            elif name == "_RawHypothesesOutput":
+                data = {
+                    "funnel_zones": [],
+                    "candidates": [
+                        {
+                            "name": "Lyon, France",
+                            "country": "France",
+                            "city": "Lyon",
+                            "lat": 45.764,
+                            "lng": 4.8357,
+                            "uncertainty_radius_m": 10000.0,
+                            "prior_confidence": 0.78,
+                            "rationale": "Test cycle",
+                            "supporting_clues": [],
+                            "source": "visual_reasoning",
+                        }
+                    ],
+                    "planned_overpass_queries": [],
+                }
+            elif name == "_RawFinalVerdictOutput":
+                data = {
+                    "best_candidate_id": "c1_cand_01",
+                    "lat": 45.764,
+                    "lng": 4.8357,
+                    "estimated_error_m": 10000.0,
+                    "confidence_score": 75,
+                    "location_label": "Lyon, France",
+                    "country": "France",
+                    "city": "Lyon",
+                    "summary": "Lyon.",
+                    "key_evidence": [],
+                    "caveats": [],
+                }
+            else:
+                data = {"elements": []}
+            return SimpleNamespace(text=json.dumps(data), parsed=None, candidates=[], function_calls=[])
+
+    settings = Settings(GEMINI_API_KEY="k1", GEMINI_API_KEYS="k2", MAX_CYCLES=1)
+    gw = GeminiGateway(
+        settings=settings,
+        clients_pool=[
+            SimpleNamespace(aio=SimpleNamespace(models=_ProbeAwareFakeModels())),
+            SimpleNamespace(aio=SimpleNamespace(models=_ProbeAwareFakeModels())),
+        ],
+        enable_key_probing=True,
+    )
+    store = SessionStore(ttl_seconds=600)
+    app = create_app(
+        settings=settings,
+        gateway=gw,
+        session_store=store,
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+        tool_bundle=ToolBundle(),
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Photo #1 -> 1 sondage parallèle sur les 2 clés (2 requêtes Tier 1 qui court-circuitent)
+        r1 = await client.post("/api/investigate", files={"image": ("p1.jpg", _make_jpeg(), "image/jpeg")})
+        assert r1.status_code == 202
+        inv1 = r1.json()["investigation_id"]
+        s1 = store.get(inv1)
+        assert s1 is not None and s1.task is not None
+        await s1.task
+        assert probe_calls == 2
+
+        # Cycle 2 (drilldown) sur la MÊME photo -> AUCUN re-sondage !
+        r_drill = await client.post(
+            f"/api/investigations/{inv1}/drilldown",
+            json={
+                "mode": "continue_zone",
+                "target_stage": "district",
+                "focus_label": "Lyon",
+                "focus_lat": 45.764,
+                "focus_lng": 4.8357,
+                "focus_radius_m": 12000,
+            },
+        )
+        assert r_drill.status_code == 202
+        assert s1.task is not None
+        await s1.task
+        assert probe_calls == 2
+
+        # Photo #2 (nouvelle analyse) -> re-sondage frais sur les 2 clés (+2 requêtes Tier 1 = 4) !
+        r2 = await client.post("/api/investigate", files={"image": ("p2.jpg", _make_jpeg(), "image/jpeg")})
+        assert r2.status_code == 202
+        s2 = store.get(r2.json()["investigation_id"])
+        assert s2 is not None and s2.task is not None
+        await s2.task
+        assert probe_calls == 4
 
 
 @pytest.mark.asyncio
@@ -244,6 +521,24 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
         r_fin = await client.post(f"/api/investigations/{inv_id}/finalize", json={})
         assert r_fin.status_code == 200
         assert r_fin.json()["is_final_locked"] is True
+
+        # 4. Retour en arrière d'un cycle (/rollback-cycle) : déverrouille et revient de Cycle 3 -> 2 -> 1
+        r_back1 = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
+        assert r_back1.status_code == 200
+        b1 = r_back1.json()
+        assert b1["current_cycle"] == 2
+        assert b1["is_final_locked"] is False
+        assert all(c["cycle"] <= 2 for c in b1["candidates"])
+
+        r_back2 = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
+        assert r_back2.status_code == 200
+        b2 = r_back2.json()
+        assert b2["current_cycle"] == 1
+        assert all(c["cycle"] == 1 for c in b2["candidates"])
+
+        # Impossible de remonter avant le Cycle 1
+        r_back3 = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
+        assert r_back3.status_code == 400
 
 
 def test_bellingcat_proximity_ql_zoom_ocr_strip_and_solar_calc() -> None:

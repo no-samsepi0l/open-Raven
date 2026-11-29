@@ -73,6 +73,36 @@ class OrchestratorAgent(BaseAgent):
         if ctx.state.config.time_budget_seconds is not None and ctx.deadline_monotonic is None:
             ctx.deadline_monotonic = time.monotonic() + float(ctx.state.config.time_budget_seconds)
         try:
+            # ÉTAPE 0 (nouvelle photo uniquement, jamais entre les cycles) :
+            # Sondage parallèle par paliers de toutes les clés API pour cibler immédiatement
+            # la clé la plus rapide sur le modèle le plus fort disponible !
+            routing_plan = await ctx.gateway.probe_and_rank_keys(
+                config=ctx.state.config,
+                api_keys=ctx.api_keys,
+                deadline_monotonic=ctx.deadline_monotonic,
+            )
+            ctx.check_cancelled()
+            if routing_plan is not None and routing_plan.entries:
+                total_probed = len(routing_plan.entries)
+                top_entry = next((e for e in routing_plan.entries if e.best_model), None)
+                if top_entry is not None and top_entry.best_model:
+                    top_label = (
+                        f"{top_entry.best_model} (Clé #{top_entry.key_index})"
+                        if total_probed > 1
+                        else top_entry.best_model
+                    )
+                    ctx.state.active_reasoning_model = top_label
+                ctx.emit(
+                    "agent_started",
+                    {
+                        "agent": self.name,
+                        "step": "Sondage parallèle des clés API Gemini",
+                        "model": ctx.state.active_reasoning_model,
+                        "message": f"Routage ciblé établi : {routing_plan.describe_french()}",
+                    },
+                    agent=self.name,
+                )
+
             # ÉTAPE 1 : Extraction forensique & bounding boxes
             await self._forensic.run(ctx, exif)
             ctx.check_cancelled()

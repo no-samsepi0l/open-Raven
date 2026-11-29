@@ -103,6 +103,16 @@ export function LiveAgentFeed({
         }
 
         if (ev.type === "model_switched") {
+          const rawReason = String(ev.payload.reason ?? "");
+          const reasonLabels: Record<string, string> = {
+            "429_key_rotated": "Quota 429 → bascule horizontale sur la clé suivante (même modèle)",
+            "429_model_tier_downgrade": "Plus de clé disponible sur ce modèle → palier inférieur",
+            "429_daily_quota_exhausted": "Quota journalier 429 atteint → palier inférieur",
+            timeout_temporary_fallback: "Timeout → relais ponctuel (quota modèle préservé)",
+            empty_response_fallback: "Réponse vide → bascule sur le relais suivant",
+            circuit_breaker_relay: "Modèle en cooldown quota → relais actif",
+          };
+          const reasonText = reasonLabels[rawReason] ?? rawReason;
           return (
             <div
               key={ev.event_id}
@@ -118,7 +128,7 @@ export function LiveAgentFeed({
                 {String(ev.payload.from_model)} → {String(ev.payload.to_model)}
               </div>
               <div className="mt-0.5 font-mono text-[9px] text-zinc-400">
-                Raison : {String(ev.payload.reason)}
+                Raison : {reasonText}
               </div>
             </div>
           );

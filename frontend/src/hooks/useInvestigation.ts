@@ -5,6 +5,7 @@ import {
   decideReverseSample,
   drilldownInvestigation,
   finalizeInvestigation,
+  rollbackInvestigationCycle,
   startInvestigation,
 } from "../services/api";
 import type {
@@ -14,6 +15,7 @@ import type {
   FinalVerdict,
   GeoCandidate,
   GeoZone,
+  IntersectionOverlay,
   InvestigationStatus,
   ModelConfigOverride,
   OverpassQueryRecord,
@@ -41,6 +43,7 @@ export interface ActiveInvestigation {
   exif: ExifMetadata | null;
   clues: VisualClue[];
   bboxReady: boolean;
+  intersectionOverlay: IntersectionOverlay | null;
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
@@ -69,6 +72,7 @@ const INITIAL_STATE: ActiveInvestigation = {
   exif: null,
   clues: [],
   bboxReady: false,
+  intersectionOverlay: null,
   zoneHistory: [],
   candidates: [],
   verifications: [],
@@ -90,6 +94,7 @@ const SUBSCRIBED_EVENTS: SSEEventType[] = [
   "web_search",
   "reverse_samples_ready",
   "overpass_query",
+  "intersection_ready",
   "map_zone_updated",
   "candidate_verified",
   "cycle_refined",
@@ -217,6 +222,10 @@ export function useInvestigation() {
           case "overpass_query": {
             const ovp = event.payload as unknown as OverpassQueryRecord;
             next.overpassQueries = [...prev.overpassQueries, ovp];
+            break;
+          }
+          case "intersection_ready": {
+            next.intersectionOverlay = event.payload as unknown as IntersectionOverlay;
             break;
           }
           case "map_zone_updated": {
@@ -553,6 +562,41 @@ export function useInvestigation() {
     });
   }, []);
 
+  const stepBackCycle = useCallback(async () => {
+    const invId = state.investigationId;
+    if (!invId || state.currentCycle <= 1) return;
+    closeStream();
+    try {
+      const rolled = await rollbackInvestigationCycle(invId);
+      const restoredCycle = rolled.current_cycle;
+      const topRestored = rolled.candidates
+        .filter((c) => c.cycle === restoredCycle)
+        .sort((a, b) => a.rank - b.rank)[0];
+
+      setState((prev) => ({
+        ...prev,
+        status: "completed",
+        currentCycle: restoredCycle,
+        isFinalLocked: false,
+        activeAgent: null,
+        activeStep: null,
+        errorMessage: null,
+        candidates: rolled.candidates,
+        verifications: rolled.verifications,
+        webSearches: rolled.web_searches,
+        overpassQueries: rolled.overpass_queries,
+        critiques: rolled.critiques,
+        reverseSamples: rolled.reverse_image_samples,
+        intersectionOverlay: rolled.intersection_overlay ?? null,
+        verdict: rolled.verdict,
+      }));
+      setSelectedCandidateId(topRestored?.id ?? null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Impossible de revenir au cycle précédent.";
+      setState((prev) => ({ ...prev, errorMessage: message }));
+    }
+  }, [closeStream, state.currentCycle, state.investigationId]);
+
   const setReverseSampleDecision = useCallback(
     async (sampleId: string, decision: "pending" | "confirmed" | "rejected") => {
       const invId = state.investigationId;
@@ -582,6 +626,7 @@ export function useInvestigation() {
     stageFileForCycle1,
     launchCycle1,
     runNextCycle,
+    stepBackCycle,
     retryCycle,
     dismissWorkflowError,
     setReverseSampleDecision,
