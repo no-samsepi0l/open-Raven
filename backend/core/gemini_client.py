@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -36,6 +37,10 @@ class GeminiConfigError(RuntimeError):
 
 class GeminiExhaustedError(RuntimeError):
     """Levée lorsque tous les couples (modèle, clé API) de la chaîne de fallback sont indisponibles."""
+
+
+class GeminiBudgetExceededError(GeminiExhaustedError):
+    """Levée lorsque le temps imparti choisi par l'utilisateur est atteint afin de conclure sans dépassement."""
 
 
 @dataclass
@@ -305,6 +310,7 @@ class GeminiGateway:
         temperature: float | None = None,
         api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
+        deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
         require_non_empty: bool = True,
         on_model_switch: ModelSwitchCallback | None = None,
@@ -320,9 +326,20 @@ class GeminiGateway:
         last_error: Exception | None = None
         switched_from_first = False
         skipped_by_cb = False
-        effective_timeout = max(20.0, min(self._call_timeout, timeout_override_s or self._call_timeout))
+        effective_timeout = max(8.0, min(self._call_timeout, timeout_override_s or self._call_timeout))
+
+        def _budget_remaining() -> float | None:
+            if deadline_monotonic is None:
+                return None
+            return deadline_monotonic - time.monotonic()
 
         for slot_pos, (model_id, key_idx, client) in enumerate(slots):
+            rem_before_slot = _budget_remaining()
+            if rem_before_slot is not None and rem_before_slot <= 2.5:
+                raise GeminiBudgetExceededError(
+                    "Temps imparti du cycle atteint — arrêt des tentatives Gemini pour conclure dans le délai choisi."
+                )
+
             cb_key = f"{model_id}@key{key_idx}"
             next_slot = slots[slot_pos + 1] if slot_pos + 1 < len(slots) else None
             current_label = self._format_slot_label(model_id, key_idx, total_keys)
@@ -354,7 +371,11 @@ class GeminiGateway:
             include_thinking = True
             slot_thinking: ThinkingLevel | None = thinking_level
             downgraded_for_empty = False
-            slot_timeout = min(effective_timeout, 35.0) if (slot_pos >= 2 and next_slot is not None) else effective_timeout
+            base_slot_cap = (
+                min(effective_timeout, 20.0 if deadline_monotonic is not None else 35.0)
+                if (slot_pos >= 1 and next_slot is not None)
+                else effective_timeout
+            )
             slot_tools: list[types.Tool] | None = (
                 [t for t in tools if getattr(t, "google_search", None) is None] or None
                 if (tools and self._grounding_quota_unavailable)
@@ -363,6 +384,23 @@ class GeminiGateway:
             max_slot_attempts = self._max_retries + 2
 
             for attempt in range(max_slot_attempts):
+                rem_attempt = _budget_remaining()
+                if rem_attempt is not None and rem_attempt <= 2.5:
+                    raise GeminiBudgetExceededError(
+                        "Temps imparti du cycle atteint — arrêt des tentatives Gemini."
+                    )
+                if rem_attempt is not None:
+                    # Lorsqu'un modèle de relais rapide existe derrière (ex. gemini-3.8-flash),
+                    # un slot lent ne peut JAMAIS engloutir plus de 52 % du temps restant :
+                    # ainsi le relais rapide dispose toujours d'assez de temps pour répondre !
+                    if next_slot is not None and rem_attempt > 10.0:
+                        fair_share = max(5.5, rem_attempt * (0.52 if slot_pos == 0 else 0.45))
+                        slot_timeout = min(base_slot_cap, fair_share)
+                    else:
+                        slot_timeout = min(base_slot_cap, max(4.0, rem_attempt - 1.2))
+                else:
+                    slot_timeout = base_slot_cap
+
                 gen_config, effective_thinking = self._build_generate_config(
                     model_id=model_id,
                     system_instruction=effective_sys or None,
@@ -375,7 +413,23 @@ class GeminiGateway:
                 )
 
                 try:
-                    await self._rpm_limiter.acquire()
+                    if rem_attempt is not None:
+                        await asyncio.wait_for(
+                            self._rpm_limiter.acquire(),
+                            timeout=max(1.0, rem_attempt - 2.0),
+                        )
+                    else:
+                        await self._rpm_limiter.acquire()
+
+                    rem_call = _budget_remaining()
+                    if rem_call is not None and rem_call <= 2.0:
+                        raise GeminiBudgetExceededError("Temps imparti du cycle atteint.")
+                    call_timeout = (
+                        min(slot_timeout, max(3.5, rem_call - 1.0))
+                        if rem_call is not None
+                        else slot_timeout
+                    )
+
                     async with self._semaphore:
                         response = await asyncio.wait_for(
                             client.aio.models.generate_content(
@@ -383,7 +437,7 @@ class GeminiGateway:
                                 contents=contents,
                                 config=gen_config,
                             ),
-                            timeout=slot_timeout,
+                            timeout=call_timeout,
                         )
 
                     if require_non_empty:
@@ -532,7 +586,7 @@ class GeminiGateway:
                                 on_model_switch(current_label, next_label, "429_retries_exceeded", 429, retry_after)
                             break
 
-                        # Dernier slot de toute la chaîne : attend la réinitialisation réelle de la fenêtre d'1 minute !
+                        # Dernier slot de toute la chaîne : attend uniquement si le budget temps le permet !
                         if attempt < self._max_retries:
                             min_window_wait = 16.0 * (attempt + 1) if self._injected_clients is None else self._base_backoff
                             backoff = (
@@ -540,6 +594,14 @@ class GeminiGateway:
                                 if retry_after is not None
                                 else min(38.0, min_window_wait + random.uniform(0.3, 1.2))
                             )
+                            rem_sleep = _budget_remaining()
+                            if rem_sleep is not None:
+                                if rem_sleep <= 10.0 or backoff >= rem_sleep - 6.0:
+                                    raise GeminiBudgetExceededError(
+                                        "Quota 429 atteint avec temps imparti insuffisant pour patienter — "
+                                        "conclusion immédiate dans le délai fixé."
+                                    ) from exc
+                                backoff = min(backoff, max(1.0, rem_sleep - 8.0))
                             logger.warning(
                                 "HTTP 429 sur le dernier modèle de secours %s (tentative %d/%d) — attente fenêtre quota %.1fs",
                                 current_label,
@@ -575,6 +637,13 @@ class GeminiGateway:
 
                         if attempt < self._max_retries:
                             backoff = min(14.0, self._base_backoff * (2**attempt) + random.uniform(0.1, 0.4))
+                            rem_sleep = _budget_remaining()
+                            if rem_sleep is not None:
+                                if rem_sleep <= 8.0:
+                                    raise GeminiBudgetExceededError(
+                                        "Service indisponible et budget temps écoulé."
+                                    ) from exc
+                                backoff = min(backoff, max(0.5, rem_sleep - 6.0))
                             logger.warning("Erreur transitoire %s sur %s — backoff %.2fs", status, current_label, backoff)
                             await asyncio.sleep(backoff)
                             continue
@@ -613,6 +682,7 @@ class GeminiGateway:
         max_output_tokens: int | None = None,
         api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
+        deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
         on_model_switch: ModelSwitchCallback | None = None,
     ) -> tuple[TModel, str]:
@@ -627,6 +697,7 @@ class GeminiGateway:
             max_output_tokens=max_output_tokens,
             api_keys=api_keys,
             timeout_override_s=timeout_override_s,
+            deadline_monotonic=deadline_monotonic,
             handoff_context=handoff_context,
             require_non_empty=True,
             on_model_switch=on_model_switch,
@@ -644,6 +715,10 @@ class GeminiGateway:
         try:
             return response_schema.model_validate_json(cleaned), model_used
         except Exception as parse_err:
+            if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 7.0:
+                raise GeminiBudgetExceededError(
+                    f"Budget temps insuffisant pour réparer le JSON {response_schema.__name__}"
+                ) from parse_err
             logger.warning("Réparation JSON requise pour %s (%s)", response_schema.__name__, parse_err)
             repair_prompt = (
                 "Corrige et reformate strictement le JSON suivant afin qu'il respecte le schéma attendu. "
@@ -660,6 +735,7 @@ class GeminiGateway:
                     max_output_tokens=max_output_tokens,
                     api_keys=api_keys,
                     timeout_override_s=timeout_override_s,
+                    deadline_monotonic=deadline_monotonic,
                     require_non_empty=True,
                     on_model_switch=on_model_switch,
                 )
@@ -669,6 +745,10 @@ class GeminiGateway:
                 repaired_clean = _strip_json_fences(_extract_response_text(repaired_resp))
                 return response_schema.model_validate_json(repaired_clean), model_used
             except Exception as repair_err:
+                if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 8.0:
+                    raise GeminiBudgetExceededError(
+                        f"Budget temps atteint pendant la réparation JSON {response_schema.__name__}"
+                    ) from repair_err
                 # Ultime filet de sécurité : regénère directement sur le modèle fallback avec thinking_level="low"
                 logger.warning(
                     "Échec réparation JSON (%s) -> regénération directe sur modèle fallback %s",
@@ -686,6 +766,7 @@ class GeminiGateway:
                     max_output_tokens=max_output_tokens,
                     api_keys=api_keys,
                     timeout_override_s=timeout_override_s,
+                    deadline_monotonic=deadline_monotonic,
                     handoff_context=handoff_context,
                     require_non_empty=True,
                     on_model_switch=on_model_switch,
@@ -709,18 +790,24 @@ class GeminiGateway:
         max_output_tokens: int | None = None,
         api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
+        deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
         on_model_switch: ModelSwitchCallback | None = None,
     ) -> GeminiCallResult:
-        """Boucle asynchrone de Tool Calling avec continuité intégrale de la conversation en cas de rotation clé/modèle."""
+        """Boucle asynchrone de Tool Calling bornée strictement par `deadline_monotonic`."""
         conversation: list[Any] = list(initial_contents)
         model_used = config.reasoning_model
         thinking_used: str | None = None
         grounding_urls: list[str] = []
 
         for _round in range(max_tool_rounds + 1):
+            rem = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else None
+            if rem is not None and rem <= 3.0:
+                break
+
+            force_conclude = rem is not None and rem <= 16.0
             allow_grounding = config.enable_search_grounding and not self._grounding_quota_unavailable
-            if _round < max_tool_rounds:
+            if _round < max_tool_rounds and not force_conclude:
                 active_tools: list[types.Tool] | None = []
                 if function_declarations:
                     active_tools.append(types.Tool(function_declarations=function_declarations))
@@ -728,17 +815,34 @@ class GeminiGateway:
                     active_tools.append(types.Tool(google_search=types.GoogleSearch()))
                 active_tools = active_tools or None
             else:
-                active_tools = [types.Tool(google_search=types.GoogleSearch())] if allow_grounding else None
+                active_tools = [types.Tool(google_search=types.GoogleSearch())] if (allow_grounding and not force_conclude) else None
+                if force_conclude and _round > 0:
+                    conversation.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(
+                                    text=(
+                                        "TEMPS IMPARTI PRESQUE ÉCOULÉ : n'appelle plus aucun outil. "
+                                        "Conclus immédiatement avec l'objet JSON strict final (`funnel_zones`, `candidates`)."
+                                    )
+                                )
+                            ],
+                        )
+                    )
+
+            round_thinking: ThinkingLevel | None = "low" if force_conclude else thinking_level
             response, model_used, thinking_used = await self._invoke_raw(
                 contents=conversation,
                 config=config,
                 role="reasoning",
                 system_instruction=system_instruction,
-                thinking_level=thinking_level,
+                thinking_level=round_thinking,
                 tools=active_tools,
                 max_output_tokens=max_output_tokens,
                 api_keys=api_keys,
                 timeout_override_s=timeout_override_s,
+                deadline_monotonic=deadline_monotonic,
                 handoff_context=handoff_context,
                 on_model_switch=on_model_switch,
             )
@@ -767,13 +871,25 @@ class GeminiGateway:
 
             response_parts: list[types.Part] = []
             for call in function_calls:
+                rem_tool = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else None
+                if rem_tool is not None and rem_tool <= 10.0:
+                    response_parts.append(
+                        types.Part.from_function_response(
+                            name=getattr(call, "name", ""),
+                            response={"result": {"skipped": "budget_temps_atteint_conclure_maintenant"}},
+                        )
+                    )
+                    continue
                 tool_name = getattr(call, "name", "")
                 raw_args = getattr(call, "args", None) or {}
                 tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                tool_timeout = min(14.0, max(3.0, rem_tool - 8.0)) if rem_tool is not None else 20.0
                 try:
-                    result = await tool_executor(tool_name, tool_args)
+                    result = await asyncio.wait_for(tool_executor(tool_name, tool_args), timeout=tool_timeout)
                 except asyncio.CancelledError:
                     raise
+                except asyncio.TimeoutError:
+                    result = {"error": f"Outil {tool_name} interrompu après {tool_timeout:.0f}s pour respecter le temps imparti."}
                 except Exception as tool_exc:
                     result = {"error": str(tool_exc)}
 

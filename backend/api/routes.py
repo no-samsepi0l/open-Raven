@@ -428,7 +428,7 @@ def create_api_router(
                         label=f"{c.name} ({c.street_hint or c.city or c.country})",
                         lat=c.lat,
                         lng=c.lng,
-                        exclusion_radius_m=max(120.0, min(2000.0, c.uncertainty_radius_m * 0.6)),
+                        exclusion_radius_m=max(120.0, min(25000.0, c.uncertainty_radius_m * 0.65)),
                     )
                 )
 
@@ -451,7 +451,7 @@ def create_api_router(
         session.cancel_event.clear()
         session.event_bus.reopen()
 
-        focus_constraint = None
+        focus_constraint: dict[str, object] | None = None
         if payload.mode == "continue_zone" and payload.focus_lat is not None and payload.focus_lng is not None:
             focus_constraint = {
                 "target_stage": payload.target_stage,
@@ -460,6 +460,8 @@ def create_api_router(
                 "focus_lng": payload.focus_lng,
                 "focus_radius_m": payload.focus_radius_m,
             }
+        elif payload.mode == "retry_exclude":
+            focus_constraint = {"target_stage": payload.target_stage}
 
         gemini_bytes = session.gemini_image_path.read_bytes()
         full_bytes = session.original_image_path.read_bytes() if session.original_image_path.is_file() else None

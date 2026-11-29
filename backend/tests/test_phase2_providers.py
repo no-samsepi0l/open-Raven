@@ -647,3 +647,115 @@ async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
     assert "傷科" in report.ocr_strings
 
 
+@pytest.mark.asyncio
+async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() -> None:
+    """Vérifie le calibrage des rayons 3 cycles (Région/Ville -> Quartier -> Rue) et le respect strict du budget temps."""
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
+    from backend.core.gemini_client import GeminiBudgetExceededError
+
+    # 1. Cycle 1 (Région / Ville) : empêche les faux rayons minuscules de 200 m au Cycle 1
+    c1_city = GeoHypothesizerAgent._calibrate_stage_radius(
+        raw_radius_m=200.0,
+        stage="region_city",
+        source="visual_reasoning",
+        has_city=True,
+        prior_confidence=0.82,
+        urban_scale="secondary_regional_city",
+        has_live_tools=True,
+        focus_radius_m=None,
+    )
+    assert 6500.0 <= c1_city <= 35000.0
+
+    c1_rural = GeoHypothesizerAgent._calibrate_stage_radius(
+        raw_radius_m=500.0,
+        stage="region_city",
+        source="zone_intersection",
+        has_city=False,
+        prior_confidence=0.65,
+        urban_scale="rural_road",
+        has_live_tools=True,
+        focus_radius_m=None,
+    )
+    assert 25000.0 <= c1_rural <= 140000.0
+
+    # 2. Cycle 2 (Quartier / Sous-zone) : encadre le quartier (800 m - 4500 m)
+    c2_district = GeoHypothesizerAgent._calibrate_stage_radius(
+        raw_radius_m=150.0,
+        stage="district",
+        source="overpass",
+        has_city=True,
+        prior_confidence=0.85,
+        urban_scale="secondary_regional_city",
+        has_live_tools=True,
+        focus_radius_m=12000.0,
+    )
+    assert 800.0 <= c2_district <= 4500.0
+
+    # 3. Cycle 3 (Route / Rue exacte) : autorise la précision fine (15 m - 600 m)
+    c3_street = GeoHypothesizerAgent._calibrate_stage_radius(
+        raw_radius_m=35.0,
+        stage="street",
+        source="overpass",
+        has_city=True,
+        prior_confidence=0.92,
+        urban_scale="secondary_regional_city",
+        has_live_tools=True,
+        focus_radius_m=1500.0,
+    )
+    assert c3_street == 35.0
+
+    # 4. Respect strict de deadline_monotonic sur GeminiGateway (refus de dormir 30s sur 429 si le budget est écoulé)
+    class _RateLimitedModels:
+        async def generate_content(self, *, model: str, contents, config):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: 45s")
+
+    settings = Settings(GEMINI_API_KEY="test-key")
+    gw = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_RateLimitedModels())),
+        max_retries_per_model=2,
+        base_backoff_seconds=20.0,
+    )
+    t0 = time.monotonic()
+    with pytest.raises(GeminiBudgetExceededError):
+        await gw._invoke_raw(  # noqa: SLF001
+            contents="test",
+            config=settings.resolve_model_config(),
+            deadline_monotonic=time.monotonic() + 4.0,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"Le garde-fou deadline aurait dû couper immédiatement, pas en {elapsed:.2f}s"
+
+    # 5. Vérifie qu'un slot 0 trop lent NE PEUT PAS affamer le slot 1 rapide sous deadline_monotonic !
+    calls_made: list[str] = []
+
+    class _SlowPrimaryFastFallbackModels:
+        async def generate_content(self, *, model: str, contents, config):
+            calls_made.append(model)
+            if len(calls_made) == 1:
+                await asyncio.sleep(30.0)
+            return SimpleNamespace(text='{"ok": true}', parsed=None, candidates=[], function_calls=[])
+
+    gw_relay = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_SlowPrimaryFastFallbackModels())),
+        max_retries_per_model=1,
+    )
+    t1 = time.monotonic()
+    resp, used_model, _ = await gw_relay._invoke_raw(  # noqa: SLF001
+        contents="test",
+        config=settings.resolve_model_config(),
+        timeout_override_s=25.0,
+        deadline_monotonic=time.monotonic() + 11.0,
+    )
+    relay_elapsed = time.monotonic() - t1
+    assert len(calls_made) == 2
+    assert used_model == settings.resolve_model_config().fallback_model
+    assert relay_elapsed < 8.0, f"Le relais rapide aurait dû prendre la main à ~52% du budget, pas {relay_elapsed:.2f}s"
+    assert resp.text == '{"ok": true}'
+
+
+

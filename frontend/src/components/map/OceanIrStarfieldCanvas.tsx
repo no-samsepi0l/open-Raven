@@ -3,6 +3,8 @@ import { useEffect, useRef } from "react";
 interface OceanIrStarfieldCanvasProps {
   lng: number;
   lat: number;
+  bearing: number;
+  pitch: number;
   zoom: number;
   isGlobe: boolean;
 }
@@ -17,11 +19,11 @@ interface Star3D {
 }
 
 const OCEAN_IR_SPACE_BG = "#353535";
-const STAR_COUNT = 2600;
+const STAR_COUNT = 3200;
 
 /**
- * Générateur déterministe (Mulberry32) pour obtenir une voûte étoilée
- * identique et équilibrée à chaque session sans clignotement parasite.
+ * Générateur déterministe (Mulberry32) répartissant uniformément les étoiles
+ * sur toute la sphère céleste 3D (360° complet, sans couture à l'antiméridien ±180°).
  */
 function createSeededStars(count: number): Star3D[] {
   let seed = 0x6f636561; // "ocea"
@@ -35,7 +37,6 @@ function createSeededStars(count: number): Star3D[] {
 
   const stars: Star3D[] = [];
   for (let i = 0; i < count; i++) {
-    // Distribution uniforme sur la sphère céleste 3D
     const u = nextRand() * 2 - 1;
     const theta = nextRand() * Math.PI * 2;
     const rXY = Math.sqrt(Math.max(0, 1 - u * u));
@@ -49,15 +50,12 @@ function createSeededStars(count: number): Star3D[] {
     let softGlow = false;
 
     if (tier < 0.66) {
-      // Étoiles fines discrètes
       radius = 0.52 + nextRand() * 0.34;
       alpha = 0.18 + nextRand() * 0.24;
     } else if (tier < 0.92) {
-      // Étoiles moyennes argentées
       radius = 0.85 + nextRand() * 0.38;
       alpha = 0.44 + nextRand() * 0.28;
     } else {
-      // Étoiles franches brillantes type OceanIR
       radius = 1.22 + nextRand() * 0.55;
       alpha = 0.74 + nextRand() * 0.22;
       softGlow = tier > 0.968;
@@ -71,13 +69,17 @@ function createSeededStars(count: number): Star3D[] {
 const CELESTIAL_STARS = createSeededStars(STAR_COUNT);
 
 /**
- * Ciel spatial gris anthracite (#353535) et champ d'étoiles 3D haute densité fidèle à OceanIR.
- * Placé derrière le canevas WebGL transparent (`alpha: true`) de MapLibre : le disque opaque
- * du globe terrestre masque naturellement les étoiles situées derrière la Terre.
+ * Voûte céleste 3D réelle (skybox à l'infini) projetée dans le repère exact de la caméra
+ * orbitale autour du globe (longitude, latitude, cap `bearing` et inclinaison `pitch`).
+ * - Les étoiles étant à l'infini DERRIÈRE la Terre, faire tourner la face avant de la Terre
+ *   vers la droite fait défiler la voûte céleste derrière elle vers la gauche (optique 3D réelle
+ *   identique à OceanIR / Mapbox Globe), avec un champ angulaire constant indépendant du zoom.
  */
 export function OceanIrStarfieldCanvas({
   lng,
   lat,
+  bearing,
+  pitch,
   zoom,
   isGlobe,
 }: OceanIrStarfieldCanvasProps) {
@@ -87,8 +89,8 @@ export function OceanIrStarfieldCanvas({
     height: 0,
     dpr: 1,
   });
-  const cameraRef = useRef({ lng, lat, zoom, isGlobe });
-  cameraRef.current = { lng, lat, zoom, isGlobe };
+  const cameraRef = useRef({ lng, lat, bearing, pitch, zoom, isGlobe });
+  cameraRef.current = { lng, lat, bearing, pitch, zoom, isGlobe };
 
   const drawStars = () => {
     const canvas = canvasRef.current;
@@ -104,7 +106,6 @@ export function OceanIrStarfieldCanvas({
     ctx.fillRect(0, 0, width, height);
 
     const cam = cameraRef.current;
-    // Atténuation progressive lorsqu'on plonge à l'échelle rue ou en projection 2D
     const zoomVisibility = !cam.isGlobe
       ? 0
       : cam.zoom <= 5.2
@@ -113,34 +114,69 @@ export function OceanIrStarfieldCanvas({
 
     if (zoomVisibility <= 0.01) return;
 
-    // Parallaxe stellaire subtile couplée à la rotation du globe
-    const yaw = (-cam.lng * 0.32 * Math.PI) / 180;
-    const pitch = (cam.lat * 0.24 * Math.PI) / 180;
-    const cosY = Math.cos(yaw);
-    const sinY = Math.sin(yaw);
-    const cosP = Math.cos(pitch);
-    const sinP = Math.sin(pitch);
+    // Base orthonormée exacte de la caméra orbitale placée en (lng, lat) et visant le centre de la Terre (0,0,0)
+    const lam = (cam.lng * Math.PI) / 180;
+    const phi = (cam.lat * Math.PI) / 180;
+    const bear = (cam.bearing * Math.PI) / 180;
+    const pit = (cam.pitch * Math.PI) / 180;
+
+    const cosPhi = Math.cos(phi);
+    const sinPhi = Math.sin(phi);
+    const cosLam = Math.cos(lam);
+    const sinLam = Math.sin(lam);
+
+    // Vecteur visée vers la Terre (-U_cam), Est (droite à cap 0°) et Nord (haut à cap 0°)
+    const fx = -cosPhi * sinLam;
+    const fy = -sinPhi;
+    const fz = -cosPhi * cosLam;
+
+    const ex = cosLam;
+    const ey = 0;
+    const ez = -sinLam;
+
+    const nx = -sinPhi * sinLam;
+    const ny = cosPhi;
+    const nz = -sinPhi * cosLam;
+
+    // Application du cap (bearing)
+    const cosB = Math.cos(bear);
+    const sinB = Math.sin(bear);
+    const rx = ex * cosB - nx * sinB;
+    const ry = ey * cosB - ny * sinB;
+    const rz = ez * cosB - nz * sinB;
+
+    const ux0 = ex * sinB + nx * cosB;
+    const uy0 = ey * sinB + ny * cosB;
+    const uz0 = ez * sinB + nz * cosB;
+
+    // Application de l'inclinaison (pitch) vers l'horizon
+    const cosP = Math.cos(pit);
+    const sinP = Math.sin(pit);
+    const lx = fx * cosP + ux0 * sinP;
+    const ly = fy * cosP + uy0 * sinP;
+    const lz = fz * cosP + uz0 * sinP;
+
+    const ux = -fx * sinP + ux0 * cosP;
+    const uy = -fy * sinP + uy0 * cosP;
+    const uz = -fz * sinP + uz0 * cosP;
 
     const cx = width * 0.5;
     const cy = height * 0.5;
-    // Focale stéréographique large couvrant tout le viewport avec une densité homogène (~1 étoile / 950 px²)
+    // Champ angulaire constant : les étoiles à l'infini ne grossissent pas lorsqu'on zoome sur la Terre
     const focal = Math.hypot(width, height) * 0.62;
 
     for (let i = 0; i < CELESTIAL_STARS.length; i++) {
       const s = CELESTIAL_STARS[i];
 
-      // Rotation Y (longitude) puis X (latitude)
-      const x1 = s.x * cosY + s.z * sinY;
-      const z1 = -s.x * sinY + s.z * cosY;
-      const y2 = s.y * cosP - z1 * sinP;
-      const z2 = s.y * sinP + z1 * cosP;
+      const camZ = s.x * lx + s.y * ly + s.z * lz;
+      if (camZ <= 0.05) continue;
 
-      if (z2 <= 0.08) continue;
+      const camX = s.x * rx + s.y * ry + s.z * rz;
+      const camY = s.x * ux + s.y * uy + s.z * uz;
 
-      // Projection stéréographique douce sans distorsion aux coins
-      const inv = focal / (1 + z2);
-      const sx = cx + x1 * inv;
-      const sy = cy - y2 * inv;
+      const inv = focal / (1 + camZ);
+      const sx = cx + camX * inv;
+      const sy = cy - camY * inv;
 
       if (sx < -4 || sx > width + 4 || sy < -4 || sy > height + 4) continue;
 
@@ -187,7 +223,7 @@ export function OceanIrStarfieldCanvas({
   useEffect(() => {
     drawStars();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lng, lat, zoom, isGlobe]);
+  }, [lng, lat, bearing, pitch, zoom, isGlobe]);
 
   return (
     <canvas

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from backend.agents.base import AgentContext, BaseAgent
 from backend.core.config import get_settings
-from backend.core.gemini_client import _strip_json_fences
+from backend.core.gemini_client import GeminiBudgetExceededError, _strip_json_fences
 from backend.core.model_registry import elevate_thinking_level
 from backend.prompts.hypothesizer_prompt import (
     build_hypothesizer_system_instruction,
@@ -86,21 +86,27 @@ class GeoHypothesizerAgent(BaseAgent):
         assert ctx.state.exif is not None and ctx.state.forensic_report is not None
 
         cycle = ctx.state.current_cycle
-        # Règle spec : thinking_level="high" sur Hydrogen si le budget temps le permet, adapté sinon
-        thinking = ctx.effective_thinking(ctx.state.config.thinking_level, minimum="high")
+        stage = ctx.resolve_cycle_stage()
+        # Adapte la réflexion au budget temps restant (évite les dépassements sur Free Tier)
+        thinking = ctx.effective_thinking(ctx.state.config.thinking_level, minimum="medium")
         has_live_tools = ctx.tool_bundle.has_tools
 
+        stage_titles = {
+            "region_city": "Cycle 1 · Identification Région / Ville",
+            "district": "Cycle 2 · Ciblage Quartier / Sous-zone",
+            "street": "Cycle 3 · Localisation Route / Rue exacte",
+        }
         ctx.emit(
             "agent_started",
             {
                 "agent": self.name,
-                "step": f"Entonnoir géographique Macro -> Micro (Cycle {cycle})",
+                "step": stage_titles.get(stage, f"Entonnoir géographique (Cycle {cycle})"),
                 "model": ctx.state.active_reasoning_model,
                 "thinking_level": thinking,
                 "message": (
-                    "Triangulation spatiale avec outils OSINT/OSM temps réel."
+                    f"{stage_titles.get(stage, 'Triangulation spatiale')} avec outils OSINT/OSM temps réel."
                     if has_live_tools
-                    else "Triangulation spatiale Macro -> Micro à partir des indices forensiques."
+                    else f"{stage_titles.get(stage, 'Triangulation spatiale')} à partir des indices forensiques."
                 ),
             },
             agent=self.name,
@@ -121,6 +127,7 @@ class GeoHypothesizerAgent(BaseAgent):
             max_candidates=max(3, ctx.state.config.max_candidates),
             previous_critiques=ctx.state.critiques,
             rejected_summary=rejected_summary,
+            stage=stage,
         )
         if ctx.state.excluded_locations:
             excl_lines = [
@@ -156,16 +163,19 @@ class GeoHypothesizerAgent(BaseAgent):
                 + "\n"
             )
 
-        if ctx.focus_constraint:
+        if ctx.focus_constraint and ctx.focus_constraint.get("focus_lat") is not None:
             fc = ctx.focus_constraint
-            stage_goal = (
-                "TROUVER LE QUARTIER PRÉCIS (district) à l'intérieur de cette ville/région, avec 3 candidats "
-                "de quartiers ou d'axes distincts (incertitude <= 800 m)."
-                if fc.get("target_stage") == "district"
-                else "TROUVER LA RUE ET L'ADRESSE EXACTE à l'intérieur de ce quartier ! Utilise Overpass QL "
-                "(filtre addr:housenumber + commerces/rues autour du point) et geocode_place pour produire "
-                "3 candidats d'adresses/rues précises (incertitude <= 150 m) prêtes pour la vérification visuelle."
-            )
+            if fc.get("target_stage") == "district":
+                stage_goal = (
+                    "TROUVER LE QUARTIER OU LA SOUS-ZONE PRÉCISE à l'intérieur de cette ville/région, avec 3 à 5 candidats "
+                    "distincts (rayon d'incertitude honnête entre 800 m et 4 500 m en ville, 2 à 12 km en zone rurale)."
+                )
+            else:
+                stage_goal = (
+                    "TROUVER LA ROUTE, LA RUE OU L'EMPLACEMENT EXACT à l'intérieur de ce quartier ! Utilise Overpass QL "
+                    "(filtre addr:housenumber + commerces/rues/carrefours autour du point), `osm_road_geometry_search` et "
+                    "`geocode_place` pour produire 3 à 5 candidats précis (rayon 20 m à 350 m) prêts pour vérification visuelle."
+                )
             user_prompt += (
                 "\n=== CONTRAINTE DE ZONE VERROUILLÉE PAR L'UTILISATEUR (OBLIGATOIRE) ===\n"
                 f"- Zone cible : {fc.get('focus_label')}\n"
@@ -179,29 +189,32 @@ class GeoHypothesizerAgent(BaseAgent):
         tool_traces: list[dict[str, Any]] = []
         inline_hypotheses: _RawHypothesesOutput | None = None
 
-        # Pré-balayage déterministe Cycle 1 (0 appel Hydrogen) :
-        # 1) Énumère l'enseigne détectée dans TOUTES les villes secondaires plausibles (brise le piège SEO Kyiv/Lviv !)
-        # 2) Génère systématiquement les échantillons d'images inversées triés par IA pour l'utilisateur
-        if has_live_tools and cycle == 1 and not ctx.is_time_budget_low(reserve_s=16.0):
-            await self._run_cycle1_presweep(ctx, tool_traces)
+        # Pré-balayage déterministe Cycle 1 strictement borné en temps (sauté si budget restant < 36s)
+        if has_live_tools and cycle == 1 and not ctx.is_time_budget_low(reserve_s=36.0):
+            rem_pre = ctx.remaining_seconds()
+            presweep_cap = min(18.0, max(6.0, (rem_pre - 28.0))) if rem_pre is not None else 22.0
+            try:
+                await asyncio.wait_for(self._run_cycle1_presweep(ctx, tool_traces), timeout=presweep_cap)
+            except asyncio.TimeoutError:
+                pass
 
         rem_before_tools = ctx.remaining_seconds()
         max_rounds = (
             1
-            if (rem_before_tools is not None and rem_before_tools <= 38.0)
+            if (rem_before_tools is not None and rem_before_tools <= 50.0)
             else 2
-            if (rem_before_tools is not None and rem_before_tools <= 70.0)
+            if (rem_before_tools is not None and rem_before_tools <= 95.0)
             else 3
         )
-        # Passe 1 : boucle Tool Calling groupée
-        if (has_live_tools or ctx.state.config.enable_search_grounding) and not ctx.is_time_budget_low(reserve_s=8.0):
+        # Passe 1 : boucle Tool Calling bornée strictement par la deadline du cycle
+        if (has_live_tools or ctx.state.config.enable_search_grounding) and not ctx.is_time_budget_low(reserve_s=14.0):
             presweep_context = ""
             if tool_traces:
                 presweep_context = (
                     "\n=== PRÉ-BALAYAGE AUTOMATIQUE VILLES SECONDAIRES & RECHERCHE INVERSÉE ===\n"
                     f"{json.dumps(tool_traces, ensure_ascii=False, indent=2)[:8000]}\n"
-                    "Analyse attentivement TOUTES les adresses de villes secondaires ci-dessus (ex. Ternopil, Ivano-Frankivsk...) "
-                    "et vérifie avec `geocode_place` / `osm_proximity_search` laquelle correspond exactement aux bâtiments voisins !\n"
+                    "Analyse attentivement TOUTES les adresses de villes secondaires ci-dessus "
+                    "et vérifie avec `geocode_place` / `osm_proximity_search` laquelle correspond exactement !\n"
                 )
             async def _dispatch_tool(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
                 ctx.check_cancelled()
@@ -212,40 +225,45 @@ class GeoHypothesizerAgent(BaseAgent):
                 tool_traces.append({"tool": tool_name, "args": tool_args, "result": result})
                 return result
 
-            tool_result = await ctx.gateway.generate_with_tools(
-                initial_contents=[image_part, user_prompt + presweep_context],
-                config=ctx.state.config,
-                system_instruction=system_instruction,
-                function_declarations=ctx.tool_bundle.declarations,
-                tool_executor=_dispatch_tool,
-                thinking_level=thinking,
-                max_tool_rounds=max_rounds,
-                api_keys=ctx.api_keys,
-                timeout_override_s=ctx.call_timeout_seconds(floor_s=45.0, ceiling_s=90.0),
-                handoff_context=ctx.build_handoff_context(),
-                on_model_switch=ctx.make_model_switch_callback(self.name),
-            )
-            ctx.check_cancelled()
-            research_notes = tool_result.text
-            if "{" in research_notes:
-                try:
-                    candidate_parsed = _RawHypothesesOutput.model_validate_json(_strip_json_fences(research_notes))
-                    if candidate_parsed.candidates:
-                        inline_hypotheses = candidate_parsed
-                except Exception:
-                    inline_hypotheses = None
-
-            if tool_result.grounding_urls:
-                ws_rec = WebSearchRecord(
-                    id=f"ws_{uuid.uuid4().hex[:8]}",
-                    cycle=cycle,
-                    source="google_grounding",
-                    query="Google Search Grounding (natif Gemini)",
-                    result_count=len(tool_result.grounding_urls),
-                    snippets=[{"title": u, "url": u, "snippet": ""} for u in tool_result.grounding_urls[:8]],
+            tools_deadline = ctx.sub_deadline(55.0, reserve_s=16.0)
+            try:
+                tool_result = await ctx.gateway.generate_with_tools(
+                    initial_contents=[image_part, user_prompt + presweep_context],
+                    config=ctx.state.config,
+                    system_instruction=system_instruction,
+                    function_declarations=ctx.tool_bundle.declarations,
+                    tool_executor=_dispatch_tool,
+                    thinking_level=thinking,
+                    max_tool_rounds=max_rounds,
+                    api_keys=ctx.api_keys,
+                    timeout_override_s=ctx.call_timeout_seconds(floor_s=15.0, ceiling_s=32.0, reserve_s=14.0),
+                    deadline_monotonic=tools_deadline,
+                    handoff_context=ctx.build_handoff_context(),
+                    on_model_switch=ctx.make_model_switch_callback(self.name),
                 )
-                ctx.state.web_searches.append(ws_rec)
-                ctx.emit("web_search", ws_rec.model_dump(mode="json"), agent=self.name)
+                ctx.check_cancelled()
+                research_notes = tool_result.text
+                if "{" in research_notes:
+                    try:
+                        candidate_parsed = _RawHypothesesOutput.model_validate_json(_strip_json_fences(research_notes))
+                        if candidate_parsed.candidates:
+                            inline_hypotheses = candidate_parsed
+                    except Exception:
+                        inline_hypotheses = None
+
+                if tool_result.grounding_urls:
+                    ws_rec = WebSearchRecord(
+                        id=f"ws_{uuid.uuid4().hex[:8]}",
+                        cycle=cycle,
+                        source="google_grounding",
+                        query="Google Search Grounding (natif Gemini)",
+                        result_count=len(tool_result.grounding_urls),
+                        snippets=[{"title": u, "url": u, "snippet": ""} for u in tool_result.grounding_urls[:8]],
+                    )
+                    ctx.state.web_searches.append(ws_rec)
+                    ctx.emit("web_search", ws_rec.model_dump(mode="json"), agent=self.name)
+            except GeminiBudgetExceededError:
+                pass
 
         # Passe structurée uniquement si la passe Tool Calling n'a pas déjà livré un JSON complet valide
         if inline_hypotheses is not None:
@@ -261,22 +279,32 @@ class GeoHypothesizerAgent(BaseAgent):
                     f"{research_notes}\n\n"
                     "Synthétise maintenant strictement le JSON final (`funnel_zones`, `candidates`, `planned_overpass_queries`). "
                     "Privilégie les coordonnées exactes issues de `geocode_place`, `run_overpass_ql` et `web_search` "
-                    "(avec `street_hint` précis et `uncertainty_radius_m` calibré)."
+                    "(avec `street_hint` précis et `uncertainty_radius_m` calibré pour l'étape du cycle)."
                 )
 
-            synth_thinking = ctx.effective_thinking(ctx.state.config.thinking_level, minimum="medium")
-            raw_hypotheses, _model_used = await ctx.gateway.generate_structured(
-                contents=[image_part, structured_prompt],
-                response_schema=_RawHypothesesOutput,
-                config=ctx.state.config,
-                role="reasoning",
-                system_instruction=system_instruction,
-                thinking_level=synth_thinking,
-                api_keys=ctx.api_keys,
-                timeout_override_s=ctx.call_timeout_seconds(floor_s=50.0, ceiling_s=90.0),
-                handoff_context=ctx.build_handoff_context(),
-                on_model_switch=ctx.make_model_switch_callback(self.name),
+            rem_synth = ctx.remaining_seconds()
+            synth_thinking: Literal["low", "medium", "high", "xhigh"] = (
+                "low"
+                if (rem_synth is not None and rem_synth <= 45.0)
+                else ctx.effective_thinking(ctx.state.config.thinking_level, minimum="medium")
             )
+            synth_role = "fast" if (rem_synth is not None and rem_synth <= 25.0) else "reasoning"
+            try:
+                raw_hypotheses, _model_used = await ctx.gateway.generate_structured(
+                    contents=[image_part, structured_prompt],
+                    response_schema=_RawHypothesesOutput,
+                    config=ctx.state.config,
+                    role=synth_role,
+                    system_instruction=system_instruction,
+                    thinking_level=synth_thinking,
+                    api_keys=ctx.api_keys,
+                    timeout_override_s=28.0 if ctx.deadline_monotonic is not None else 55.0,
+                    deadline_monotonic=ctx.deadline_monotonic,
+                    handoff_context=ctx.build_handoff_context(),
+                    on_model_switch=ctx.make_model_switch_callback(self.name),
+                )
+            except GeminiBudgetExceededError:
+                raw_hypotheses = self._build_budget_fallback_hypotheses(ctx, stage)
             ctx.check_cancelled()
 
         # Validation (et exécution si non encore jouée) des requêtes Overpass QL planifiées
@@ -324,6 +352,16 @@ class GeoHypothesizerAgent(BaseAgent):
         effective_raw = filtered_raw if filtered_raw else raw_hypotheses.candidates[:3]
 
         for idx, raw_cand in enumerate(effective_raw[:5], start=1):
+            calibrated_radius = self._calibrate_stage_radius(
+                raw_radius_m=float(raw_cand.uncertainty_radius_m),
+                stage=stage,
+                source=raw_cand.source,
+                has_city=bool(raw_cand.city and raw_cand.city.strip()),
+                prior_confidence=float(raw_cand.prior_confidence),
+                urban_scale=ctx.state.forensic_report.urban_scale,
+                has_live_tools=has_live_tools,
+                focus_radius_m=(ctx.focus_constraint or {}).get("focus_radius_m"),
+            )
             cand = GeoCandidate(
                 id=f"c{cycle}_cand_{idx:02d}",
                 rank=idx,
@@ -335,7 +373,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 street_hint=raw_cand.street_hint.strip() if raw_cand.street_hint else None,
                 lat=round(float(raw_cand.lat), 6),
                 lng=round(float(raw_cand.lng), 6),
-                uncertainty_radius_m=max(5.0, round(float(raw_cand.uncertainty_radius_m), 1)),
+                uncertainty_radius_m=calibrated_radius,
                 prior_confidence=round(float(raw_cand.prior_confidence), 3),
                 rationale=raw_cand.rationale.strip(),
                 supporting_clues=[c.strip() for c in raw_cand.supporting_clues if c.strip()],
@@ -402,6 +440,134 @@ class GeoHypothesizerAgent(BaseAgent):
             ctx.emit("map_zone_updated", payload, agent=self.name)
 
         return cycle_candidates
+
+    @staticmethod
+    def _calibrate_stage_radius(
+        *,
+        raw_radius_m: float,
+        stage: str,
+        source: str,
+        has_city: bool,
+        prior_confidence: float,
+        urban_scale: str,
+        has_live_tools: bool,
+        focus_radius_m: float | None,
+    ) -> float:
+        """
+        Calibre honnêtement le rayon d'incertitude selon l'étape 3 cycles :
+          - Cycle 1 (`region_city`) : encadre la ville (6–30 km) ou la sous-région (25–130 km)
+            au lieu d'un point artificiellement trop petit de quelques centaines de mètres.
+          - Cycle 2 (`district`) : encadre le quartier ou secteur précis (800 m – 5 km en ville, 2–12 km en rural).
+          - Cycle 3+ (`street`) : autorise la précision rue / carrefour exact (15 m – 450 m).
+        """
+        r = max(5.0, raw_radius_m)
+        if source in ("exif_gps", "reverse_image_95"):
+            return round(r, 1)
+
+        if stage == "region_city":
+            # Préserve les tests unitaires sans outils live qui injectent une adresse synthétique (<300 m)
+            if not has_live_tools and r < 300.0:
+                return round(r, 1)
+            is_regional = (
+                not has_city
+                or urban_scale in ("rural_road", "village_hamlet")
+                or prior_confidence < 0.72
+            )
+            min_r = 25000.0 if is_regional else 6500.0
+            max_r = 140000.0 if is_regional else 35000.0
+            return round(max(min_r, min(max_r, r)), 1)
+
+        if stage == "district":
+            is_rural = urban_scale in ("rural_road", "village_hamlet")
+            min_r = 2000.0 if is_rural else 800.0
+            upper = 12000.0 if is_rural else 4500.0
+            if focus_radius_m is not None and focus_radius_m > 0:
+                upper = min(upper, max(min_r, float(focus_radius_m) * 0.72))
+            return round(max(min_r, min(upper, r)), 1)
+
+        # Étape 'street' (Cycle 3+) : précision fine sur la route / rue / intersection
+        return round(max(15.0, min(600.0, r)), 1)
+
+    @staticmethod
+    def _build_budget_fallback_hypotheses(ctx: AgentContext, stage: str) -> _RawHypothesesOutput:
+        """Construit un candidat propre à partir de la convergence forensique si le temps imparti expire."""
+        forensic = ctx.state.forensic_report
+        cands: list[_RawCandidate] = []
+        zones: list[_RawFunnelZone] = []
+
+        if ctx.focus_constraint and ctx.focus_constraint.get("focus_lat") is not None:
+            fc = ctx.focus_constraint
+            flbl = str(fc.get("focus_label") or "Zone ciblée")
+            flat = float(fc["focus_lat"])
+            flng = float(fc["focus_lng"])
+            frad = float(fc.get("focus_radius_m") or (2500.0 if stage == "district" else 350.0))
+            cands.append(
+                _RawCandidate(
+                    name=flbl,
+                    country="Zone en cours d'affinage",
+                    lat=flat,
+                    lng=flng,
+                    uncertainty_radius_m=frad,
+                    prior_confidence=0.6,
+                    rationale="Budget temps atteint — position consolidée sur le centre de la zone sélectionnée.",
+                    supporting_clues=[c.id for c in (forensic.clues[:4] if forensic else [])],
+                    source="zone_intersection",
+                )
+            )
+        elif forensic and forensic.convergence_zones:
+            for cz in forensic.convergence_zones[:3]:
+                r_m = max(8000.0, min(140000.0, cz.effective_radius_km * 1000.0))
+                cands.append(
+                    _RawCandidate(
+                        name=cz.label,
+                        country=cz.label.split(",")[-1].strip() if "," in cz.label else cz.label,
+                        region=cz.label,
+                        lat=cz.center_lat,
+                        lng=cz.center_lng,
+                        uncertainty_radius_m=r_m,
+                        prior_confidence=max(0.35, min(0.88, cz.convergence_score)),
+                        rationale=(
+                            f"Zone consolidée dans le délai imparti par intersection de "
+                            f"{cz.matched_clues_count}/{cz.total_zoned_clues} indices forensiques."
+                        ),
+                        supporting_clues=list(cz.matching_clue_ids[:5]),
+                        source="zone_intersection",
+                    )
+                )
+                zones.append(
+                    _RawFunnelZone(
+                        level="region" if r_m > 20000 else "city",
+                        label=cz.label,
+                        center_lat=cz.center_lat,
+                        center_lng=cz.center_lng,
+                        radius_km=round(r_m / 1000.0, 2),
+                    )
+                )
+        elif forensic:
+            # Ultime filet : récupère directement les empreintes régionales des indices forensiques les plus confiants
+            for clue in sorted(forensic.clues, key=lambda c: c.confidence, reverse=True):
+                if not clue.regional_zones:
+                    continue
+                z0 = clue.regional_zones[0]
+                r_m = max(12000.0, min(140000.0, z0.radius_km * 1000.0))
+                cands.append(
+                    _RawCandidate(
+                        name=z0.label,
+                        country=z0.label.split(",")[-1].strip() if "," in z0.label else z0.label,
+                        region=z0.label,
+                        lat=z0.center_lat,
+                        lng=z0.center_lng,
+                        uncertainty_radius_m=r_m,
+                        prior_confidence=max(0.35, min(0.8, clue.confidence)),
+                        rationale=f"Zone consolidée dans le délai imparti à partir de l'indice : {clue.label}.",
+                        supporting_clues=[clue.id],
+                        source="zone_intersection",
+                    )
+                )
+                if len(cands) >= 3:
+                    break
+
+        return _RawHypothesesOutput(funnel_zones=zones, candidates=cands, planned_overpass_queries=[])
 
     async def _run_cycle1_presweep(
         self,

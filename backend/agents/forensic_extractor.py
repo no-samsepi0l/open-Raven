@@ -176,16 +176,27 @@ class ForensicExtractorAgent(BaseAgent):
         image_part = types.Part.from_bytes(data=ctx.gemini_image_bytes, mime_type="image/jpeg")
         user_prompt = build_forensic_user_prompt(exif)
 
+        # L'extraction visuelle (Passe 1) privilégie un niveau de réflexion rapide (low/medium) afin de
+        # produire 20-30 indices en ~10-20s au lieu de consommer 60s de réflexion avant même l'enquête OSINT.
+        budget_s = ctx.state.config.time_budget_seconds
+        pass1_thinking: Literal["low", "medium", "high", "xhigh"] = (
+            "low"
+            if (budget_s is not None and budget_s <= 120) or thinking == "low"
+            else "medium"
+        )
+        pass1_slot_cap = 32.0 if (budget_s is not None and budget_s <= 120) else 55.0
+
         raw_output, model_used = await ctx.gateway.generate_structured(
             contents=[image_part, user_prompt],
             response_schema=_RawForensicOutput,
             config=ctx.state.config,
             role="reasoning",
             system_instruction=build_forensic_system_instruction(),
-            thinking_level=thinking,
+            thinking_level=pass1_thinking,
             max_output_tokens=24576,
             api_keys=ctx.api_keys,
-            timeout_override_s=ctx.call_timeout_seconds(floor_s=55.0, ceiling_s=95.0),
+            timeout_override_s=pass1_slot_cap,
+            deadline_monotonic=ctx.deadline_monotonic,
             handoff_context=ctx.build_handoff_context(),
             on_model_switch=ctx.make_model_switch_callback(self.name),
         )
@@ -219,13 +230,12 @@ class ForensicExtractorAgent(BaseAgent):
 
         summary_text = raw_output.summary.strip()
 
-        # Passe 2 systématique sur toute vraie photo (>= 640px) lorsque le budget temps le permet :
-        # planche HD 6 zones (4 quadrants + fond de carrefour zoomé + enseignes/reflets) sur le modèle rapide (`role="fast"`)
-        # afin de capturer tous les micro-indices oubliés en Passe 1 et d'affiner l'OCR lointain/reflété !
+        # Passe 2 systématique sur toute vraie photo (>= 640px) uniquement si suffisamment de budget temps reste (>= 42s)
+        # pour ne jamais priver GeoHypothesizerAgent de son temps d'enquête dans les budgets serrés (30s-60s) !
         can_run_micro_sweep = (
             bool(ctx.full_res_image_bytes)
             and max(exif.width, exif.height) >= 640
-            and not ctx.is_time_budget_low(reserve_s=24.0)
+            and not ctx.is_time_budget_low(reserve_s=42.0)
         )
         if can_run_micro_sweep and ctx.full_res_image_bytes:
             priority_boxes = [
@@ -249,6 +259,7 @@ class ForensicExtractorAgent(BaseAgent):
                     for c in clues
                 ]
                 try:
+                    micro_deadline = ctx.sub_deadline(20.0, reserve_s=32.0)
                     micro_out, _ = await ctx.gateway.generate_structured(
                         contents=[
                             image_part,
@@ -266,7 +277,8 @@ class ForensicExtractorAgent(BaseAgent):
                         thinking_level="low",
                         max_output_tokens=16384,
                         api_keys=ctx.api_keys,
-                        timeout_override_s=ctx.call_timeout_seconds(floor_s=25.0, ceiling_s=45.0),
+                        timeout_override_s=18.0,
+                        deadline_monotonic=micro_deadline,
                         on_model_switch=None,
                     )
                     ctx.check_cancelled()

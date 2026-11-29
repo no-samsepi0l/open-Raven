@@ -260,6 +260,12 @@ function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecificat
     return null;
   }
 
+  // Supprime toute couche d'extrusion 3D semi-transparente native du style de base :
+  // notre couche `build3DBuildingsLayer()` 100 % opaque la remplace proprement.
+  if (layer.type === "fill-extrusion") {
+    return null;
+  }
+
   if (layer.type === "background") {
     return { ...layer, paint: { ...layer.paint, "background-color": "#1e1e1e" } };
   }
@@ -271,8 +277,16 @@ function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecificat
     if (id.startsWith("landcover_") || id.startsWith("landuse_") || id.startsWith("park")) {
       return { ...layer, paint: { ...layer.paint, "fill-color": "#212121", "fill-opacity": 0.25 } };
     }
-    if (id === "building") {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#262626", "fill-opacity": 0.85 } };
+    if (id === "building" || id.startsWith("building")) {
+      return {
+        ...layer,
+        paint: {
+          ...layer.paint,
+          "fill-color": "#161616",
+          "fill-outline-color": "#242424",
+          "fill-opacity": 1,
+        },
+      };
     }
     if (id.startsWith("aeroway") || id.startsWith("road_area")) {
       return { ...layer, paint: { ...layer.paint, "fill-color": "#232323" } };
@@ -393,11 +407,11 @@ function build3DBuildingsLayer(): LayerSpecification {
         ["linear"],
         ["coalesce", ["get", "render_height"], ["get", "height"], 12],
         0,
-        "#121318",
-        30,
-        "#1b1d24",
-        100,
-        "#282b36",
+        "#121212",
+        25,
+        "#222222",
+        90,
+        "#363636",
       ],
       "fill-extrusion-height": [
         "interpolate",
@@ -409,7 +423,8 @@ function build3DBuildingsLayer(): LayerSpecification {
         ["coalesce", ["get", "render_height"], ["get", "height"], 12],
       ],
       "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
-      "fill-extrusion-opacity": 0.92,
+      "fill-extrusion-vertical-gradient": true,
+      "fill-extrusion-opacity": 1,
     },
   };
 }
@@ -503,7 +518,11 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
       .map(restyleLayerToOceanIrSilver)
       .filter((l): l is LayerSpecification => l !== null);
 
-    const firstSymbolIdx = tunedLayers.findIndex((l) => l.type === "symbol");
+    // Sépare strictement la géométrie au sol (fond, eau, routes, ponts, emprises 2D, frontières)
+    // des labels (`symbol`) : ainsi `3d-buildings` et `esri-satellite-layer` sont TOUJOURS au-dessus
+    // de toutes les routes et emprises 2D (aucune route ni polygone 2D ne traverse jamais les murs 3D !).
+    const groundLayers = tunedLayers.filter((l) => l.type !== "symbol");
+    const symbolLayers = tunedLayers.filter((l) => l.type === "symbol");
 
     const buildings3D = build3DBuildingsLayer();
     const satelliteLayer: LayerSpecification = {
@@ -514,20 +533,15 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
       paint: { "raster-brightness-max": 0.9, "raster-contrast": 0.08, "raster-fade-duration": 250 },
     };
 
-    const mergedLayers = [...tunedLayers];
     const hasOpenMapTiles = Boolean(baseStyle.sources && "openmaptiles" in baseStyle.sources);
-    const insertLayers = hasOpenMapTiles ? [buildings3D, satelliteLayer] : [satelliteLayer];
-
-    if (firstSymbolIdx >= 0) {
-      mergedLayers.splice(firstSymbolIdx, 0, ...insertLayers);
-    } else {
-      mergedLayers.push(...insertLayers);
-    }
-
-    if (baseStyle.glyphs) {
-      mergedLayers.push(...buildMacroLabelLayers(regular, italic));
-    }
-    mergedLayers.push(...buildOverlayLayers());
+    const mergedLayers: LayerSpecification[] = [
+      ...groundLayers,
+      satelliteLayer,
+      ...(hasOpenMapTiles ? [buildings3D] : []),
+      ...symbolLayers,
+      ...(baseStyle.glyphs ? buildMacroLabelLayers(regular, italic) : []),
+      ...buildOverlayLayers(),
+    ];
 
     return {
       ...baseStyle,

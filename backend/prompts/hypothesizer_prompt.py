@@ -50,13 +50,21 @@ def build_hypothesizer_system_instruction(has_live_tools: bool) -> str:
     )
 
     return (
-        "Tu es GeoHypothesizerAgent, analyste GEOINT d'élite spécialisé en localisation par intersection spatiale multi-indices.\n"
+        "Tu es GeoHypothesizerAgent, analyste GEOINT d'élite spécialisé en localisation progressive en 3 cycles :\n"
+        "- CYCLE 1 (RÉGION / VILLE) : Identifier la bonne région ou ville avec un rayon d'incertitude HONNÊTE qui englobe "
+        "toute la ville (`5 000` à `25 000 m`) ou toute la sous-région (`25 000` à `120 000 m`). NE JAMAIS afficher un faux "
+        "rayon minuscule (`±100 m` / `±300 m`) au Cycle 1 sauf preuve EXIF GPS ou recherche inversée >= 95 %.\n"
+        "- CYCLE 2 (QUARTIER / SOUS-ZONE) : À l'intérieur de la région/ville du Cycle 1, isoler le quartier ou la sous-zone "
+        "précise (rayon `600` à `4 500 m` en ville, `2 000` à `12 000 m` en zone rurale).\n"
+        "- CYCLE 3+ (ROUTE / RUE / EMPLACEMENT EXACT) : À l'intérieur du quartier du Cycle 2, pointer la route, la rue, "
+        "le carrefour ou l'adresse exacte (`15` à `350 m`).\n\n"
         f"{tools_guidance}\n"
         "EXIGENCES DE SORTIE :\n"
-        "- Fournis `funnel_zones` montrant la contraction jusqu'à la zone de convergence exacte.\n"
+        "- Fournis `funnel_zones` montrant la contraction jusqu'à la zone correspondant à l'étape du cycle actif.\n"
         "- Fournis 3 à 5 `candidates` classés par probabilité réelle, tous ancrés dans la zone où le maximum d'indices convergent, "
-        "avec `(lat, lng)` précis, `city` (ou nom exact du village/commune !), `street_hint`, `uncertainty_radius_m` honnête "
-        "et `source` exacte (`reverse_image_95`, `zone_intersection`, `overpass`, `nominatim`, `web_search`, `exif_gps`, `visual_reasoning`).\n"
+        "avec `(lat, lng)` précis, `city` (ou nom exact du village/commune !), `street_hint`, `uncertainty_radius_m` calibré "
+        "pour l'étape du cycle en cours et `source` exacte (`reverse_image_95`, `zone_intersection`, `overpass`, `nominatim`, "
+        "`web_search`, `exif_gps`, `visual_reasoning`).\n"
         "- Réponds en français."
     )
 
@@ -69,6 +77,7 @@ def build_hypothesizer_user_prompt(
     max_candidates: int,
     previous_critiques: list[CycleCritique],
     rejected_summary: str | None = None,
+    stage: str = "region_city",
 ) -> str:
     clues_compact = [
         {
@@ -97,8 +106,30 @@ def build_hypothesizer_user_prompt(
             "(sauf preuve formelle OCR ou reverse_image_search >= 95 % prouvant un autre point exact).\n"
         )
 
+    stage_directive = {
+        "region_city": (
+            "OBJECTIF CYCLE 1 — IDENTIFIER LA RÉGION OU LA VILLE :\n"
+            "- Propose 3 à 5 régions ou villes distinctes (incluant des villes moyennes/secondaires plausibles).\n"
+            "- Calibre `uncertainty_radius_m` pour englober honnêtement la zone : `6000` à `25000` m pour une ville, "
+            "`25000` à `120000` m pour une sous-région rurale (le Cycle 2 affinera le quartier, puis le Cycle 3 la rue exacte)."
+        ),
+        "district": (
+            "OBJECTIF CYCLE 2 — IDENTIFIER LE QUARTIER OU LA SOUS-ZONE PRÉCISE :\n"
+            "- Reste strictement dans la ville/région retenue au Cycle 1.\n"
+            "- Propose 3 à 5 quartiers, arrondissements, secteurs ou bourgs précis avec `uncertainty_radius_m` entre `800` et `4500` m "
+            "(ou `2000` à `12000` m en zone rurale)."
+        ),
+        "street": (
+            "OBJECTIF CYCLE 3 — LOCALISER LA ROUTE, LA RUE OU L'EMPLACEMENT EXACT :\n"
+            "- Reste strictement dans le quartier/secteur retenu au Cycle 2.\n"
+            "- Utilise Overpass QL, `osm_proximity_search`, `osm_road_geometry_search` et `geocode_place` pour proposer "
+            "3 à 5 routes, rues, carrefours ou adresses précises (`uncertainty_radius_m` entre `20` et `350` m)."
+        ),
+    }.get(stage, "")
+
     prompt = (
-        f"Cycle d'investigation #{cycle}. Produis jusqu'à {max_candidates} candidats classés.\n\n"
+        f"Cycle d'investigation #{cycle} (Étape : {stage}). Produis jusqu'à {max_candidates} candidats classés.\n"
+        f"{stage_directive}\n\n"
         f"Type de milieu : {forensic.environment_type} | Échelle urbaine estimée (urban_scale) : {forensic.urban_scale}\n"
         f"Villes secondaires régionales à tester impérativement : {json.dumps(forensic.plausible_secondary_cities, ensure_ascii=False)}\n"
         f"Enseignes / franchises multi-villes détectées : {json.dumps(forensic.franchise_or_chain_brands, ensure_ascii=False)}\n"

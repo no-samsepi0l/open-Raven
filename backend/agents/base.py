@@ -67,12 +67,48 @@ class AgentContext:
         rem = self.remaining_seconds()
         return rem is not None and rem <= reserve_s
 
-    def call_timeout_seconds(self, *, floor_s: float = 45.0, ceiling_s: float = 90.0) -> float:
-        """Garantit un timeout HTTP réaliste par appel sans jamais étrangler la fin d'un cycle."""
+    def call_timeout_seconds(
+        self,
+        *,
+        floor_s: float = 10.0,
+        ceiling_s: float = 65.0,
+        reserve_s: float = 0.0,
+        share: float = 1.0,
+    ) -> float:
+        """Borne strictement chaque appel HTTP/Gemini à l'intérieur du budget temps restant de l'utilisateur."""
         rem = self.remaining_seconds()
         if rem is None:
             return ceiling_s
-        return max(floor_s, min(ceiling_s, rem + 25.0))
+        usable = max(6.0, (rem - reserve_s) * share)
+        return min(ceiling_s, max(min(floor_s, usable), usable))
+
+    def sub_deadline(self, max_s: float, *, reserve_s: float = 0.0) -> float | None:
+        """
+        Retourne une échéance pour une sous-étape OPTIONNELLE (ex. Passe 2 HD ou boucle d'outils).
+        En mode Libre (`deadline_monotonic is None`), retourne toujours `None` (aucune coupure artificielle).
+        """
+        if self.deadline_monotonic is None:
+            return None
+        now = time.monotonic()
+        rem = self.deadline_monotonic - now
+        if rem <= reserve_s + 12.0:
+            return self.deadline_monotonic
+        return min(now + max_s, self.deadline_monotonic - reserve_s)
+
+    def resolve_cycle_stage(self) -> str:
+        """Détermine l'étape exacte de l'entonnoir 3 cycles : 'region_city' -> 'district' -> 'street'."""
+        fc_stage = (self.focus_constraint or {}).get("target_stage")
+        if fc_stage == "city":
+            return "region_city"
+        if fc_stage == "district":
+            return "district"
+        if fc_stage == "street":
+            return "street"
+        if self.state.current_cycle <= 1:
+            return "region_city"
+        if self.state.current_cycle == 2:
+            return "district"
+        return "street"
 
     def effective_thinking(
         self,
@@ -85,9 +121,9 @@ class AgentContext:
         budget = self.state.config.time_budget_seconds
         rem = self.remaining_seconds()
 
-        if (rem is not None and rem <= 35.0) or (budget is not None and budget <= 45):
+        if (rem is not None and rem <= 42.0) or (budget is not None and budget <= 60):
             return "low"
-        if (rem is not None and rem <= 75.0) or (budget is not None and budget <= 75):
+        if (rem is not None and rem <= 95.0) or (budget is not None and budget <= 120):
             return "low" if target == "low" else "medium"
         return target
 

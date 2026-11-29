@@ -90,8 +90,15 @@ class OrchestratorAgent(BaseAgent):
                     logger.warning("Aucun candidat généré au cycle %d.", cycle)
                     break
 
-                if not ctx.is_time_budget_low(reserve_s=4.0):
-                    cycle_verifications = await self._verifier.run(ctx, cycle_candidates)
+                has_verifiable_cand = any(c.uncertainty_radius_m <= 3500.0 for c in cycle_candidates)
+                if has_verifiable_cand and not ctx.is_time_budget_low(reserve_s=14.0):
+                    try:
+                        cycle_verifications = await self._verifier.run(ctx, cycle_candidates)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as verif_exc:
+                        logger.warning("Vérification visuelle abrégée (%s) pour respecter le budget temps.", verif_exc)
+                        cycle_verifications = []
                     ctx.check_cancelled()
                 else:
                     cycle_verifications = []
@@ -208,8 +215,14 @@ class OrchestratorAgent(BaseAgent):
             cycle_candidates = await self._hypothesizer.run(ctx)
             ctx.check_cancelled()
 
-            if cycle_candidates and not ctx.is_time_budget_low(reserve_s=3.0):
-                await self._verifier.run(ctx, cycle_candidates)
+            has_verifiable_cand = any(c.uncertainty_radius_m <= 3500.0 for c in cycle_candidates)
+            if cycle_candidates and has_verifiable_cand and not ctx.is_time_budget_low(reserve_s=12.0):
+                try:
+                    await self._verifier.run(ctx, cycle_candidates)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as verif_exc:
+                    logger.warning("Vérification visuelle drilldown abrégée (%s) pour respecter le budget temps.", verif_exc)
                 ctx.check_cancelled()
 
             verdict = await self._produce_final_verdict(ctx)
@@ -331,40 +344,15 @@ class OrchestratorAgent(BaseAgent):
         if heading is None and ctx.state.exif is not None:
             heading = ctx.state.exif.gps_img_direction_deg
 
-        try:
-            raw_verdict, _ = await ctx.gateway.generate_structured(
-                contents=build_verdict_user_prompt(
-                    forensic=ctx.state.forensic_report,
-                    candidates=ctx.state.candidates,
-                    verifications=ctx.state.verifications,
-                ),
-                response_schema=_RawFinalVerdictOutput,
-                config=ctx.state.config,
-                role="fast",
-                system_instruction=build_verdict_system_instruction(),
-                thinking_level="low",
-                api_keys=ctx.api_keys,
-                timeout_override_s=ctx.call_timeout_seconds(floor_s=35.0, ceiling_s=75.0),
-                handoff_context=ctx.build_handoff_context(),
-                on_model_switch=None,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as verdict_exc:
-            if best_cand is None:
-                raise
-            logger.warning(
-                "Synthèse LLM du verdict indisponible (%s) -> repli déterministe sur le meilleur candidat %s",
-                verdict_exc,
-                best_cand.id,
-            )
+        def _deterministic_verdict() -> _RawFinalVerdictOutput:
+            assert best_cand is not None
             fb_verif = verif_by_cand.get(best_cand.id)
             fb_score = (
                 fb_verif.visual_match_score
                 if fb_verif and fb_verif.visual_match_score > 0
                 else int(round(best_cand.prior_confidence * 100))
             )
-            raw_verdict = _RawFinalVerdictOutput(
+            return _RawFinalVerdictOutput(
                 best_candidate_id=best_cand.id,
                 lat=best_cand.lat,
                 lng=best_cand.lng,
@@ -377,8 +365,42 @@ class OrchestratorAgent(BaseAgent):
                 address_or_street=best_cand.street_hint,
                 summary=best_cand.rationale,
                 key_evidence=list(best_cand.supporting_clues[:5]),
-                caveats=["Synthèse consolidée automatiquement à partir du meilleur candidat du cycle."],
+                caveats=["Synthèse consolidée directement dans le budget temps fixé par l'utilisateur."],
             )
+
+        # Si le budget temps est presque atteint (<= 14s), conclut instantanément en 0 ms sans nouvel appel LLM !
+        if best_cand is not None and ctx.is_time_budget_low(reserve_s=14.0):
+            raw_verdict = _deterministic_verdict()
+        else:
+            try:
+                raw_verdict, _ = await ctx.gateway.generate_structured(
+                    contents=build_verdict_user_prompt(
+                        forensic=ctx.state.forensic_report,
+                        candidates=ctx.state.candidates,
+                        verifications=ctx.state.verifications,
+                    ),
+                    response_schema=_RawFinalVerdictOutput,
+                    config=ctx.state.config,
+                    role="fast",
+                    system_instruction=build_verdict_system_instruction(),
+                    thinking_level="low",
+                    api_keys=ctx.api_keys,
+                    timeout_override_s=ctx.call_timeout_seconds(floor_s=8.0, ceiling_s=22.0, reserve_s=1.0),
+                    deadline_monotonic=ctx.sub_deadline(22.0, reserve_s=0.5),
+                    handoff_context=ctx.build_handoff_context(),
+                    on_model_switch=None,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as verdict_exc:
+                if best_cand is None:
+                    raise
+                logger.warning(
+                    "Synthèse LLM du verdict indisponible (%s) -> repli déterministe sur le meilleur candidat %s",
+                    verdict_exc,
+                    best_cand.id,
+                )
+                raw_verdict = _deterministic_verdict()
 
         chosen_cand_id = raw_verdict.best_candidate_id or (best_cand.id if best_cand else None)
         chosen_verif = verif_by_cand.get(chosen_cand_id) if chosen_cand_id else best_verif

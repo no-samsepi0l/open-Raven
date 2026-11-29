@@ -288,7 +288,8 @@ class StreetImageryVerifierAgent(BaseAgent):
                 system_instruction="Tu es un trieur visuel GEOINT strict. Élimine sans complaisance les rues différentes.",
                 thinking_level="low",
                 api_keys=ctx.api_keys,
-                timeout_override_s=ctx.call_timeout_seconds(floor_s=35.0, ceiling_s=70.0),
+                timeout_override_s=ctx.call_timeout_seconds(floor_s=12.0, ceiling_s=35.0, reserve_s=10.0),
+                deadline_monotonic=ctx.sub_deadline(35.0, reserve_s=10.0),
                 on_model_switch=ctx.make_model_switch_callback(self.name),
             )
             ctx.check_cancelled()
@@ -336,7 +337,8 @@ class StreetImageryVerifierAgent(BaseAgent):
             system_instruction=build_verifier_system_instruction(),
             thinking_level=ctx.effective_thinking(ctx.state.config.thinking_level),
             api_keys=ctx.api_keys,
-            timeout_override_s=ctx.call_timeout_seconds(floor_s=40.0, ceiling_s=80.0),
+            timeout_override_s=ctx.call_timeout_seconds(floor_s=12.0, ceiling_s=40.0, reserve_s=5.0),
+            deadline_monotonic=ctx.sub_deadline(40.0, reserve_s=5.0),
             handoff_context=ctx.build_handoff_context(),
             on_model_switch=ctx.make_model_switch_callback(self.name),
         )

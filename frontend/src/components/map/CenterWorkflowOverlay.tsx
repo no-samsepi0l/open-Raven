@@ -87,6 +87,20 @@ function formatTimer(sec: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
+function formatRadius(meters: number): string {
+  if (meters >= 1000) {
+    const km = meters / 1000;
+    return `±${km >= 10 ? Math.round(km) : km.toFixed(1)} km`;
+  }
+  return `±${Math.round(meters)} m`;
+}
+
+const FUNNEL_STAGES = [
+  { cycle: 1, short: "1. Région / Ville" },
+  { cycle: 2, short: "2. Quartier / Zone" },
+  { cycle: 3, short: "3. Route / Rue exacte" },
+] as const;
+
 export function CenterWorkflowOverlay({
   hasPendingFile,
   filename,
@@ -230,7 +244,7 @@ export function CenterWorkflowOverlay({
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors shadow-lg cursor-pointer"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
-            <span>Lancer le Cycle 1</span>
+            <span>Lancer le Cycle 1 · Région / Ville</span>
           </button>
         </div>
       </div>
@@ -263,7 +277,11 @@ export function CenterWorkflowOverlay({
 
           <div className="flex items-center gap-2">
             <span className="rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
-              {remainingS !== null ? `${formatTimer(remainingS)} rest.` : formatTimer(elapsedS)}
+              {remainingS !== null
+                ? remainingS <= 1
+                  ? "Finalisation..."
+                  : `${formatTimer(remainingS)} rest.`
+                : formatTimer(elapsedS)}
             </span>
           </div>
         </div>
@@ -446,10 +464,25 @@ export function CenterWorkflowOverlay({
         </div>
       );
     }
-    const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 1500;
-    const nextStage: "district" | "street" = radiusM > 1200 ? "district" : "street";
+    const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 12000;
+    // Entonnoir explicite en 3 cycles :
+    // Cycle 1 (Région/Ville) -> propose Cycle 2 (Quartier / Sous-zone)
+    // Cycle 2 (Quartier/Sous-zone) -> propose Cycle 3 (Route / Rue / Emplacement exact)
+    // Cycle 3+ -> affinage métrique ou verrouillage final
+    const currentStageKey: "city" | "district" | "street" =
+      currentCycle <= 1 ? "city" : currentCycle === 2 ? "district" : "street";
+    const nextStage: "district" | "street" = currentCycle <= 1 ? "district" : "street";
+    const nextCycleNum = currentCycle + 1;
     const nextStageLabel =
-      nextStage === "district" ? "Quartier précis" : "Rue & Adresse exacte";
+      nextStage === "district"
+        ? `Cycle ${nextCycleNum} · Quartier / Zone`
+        : `Cycle ${nextCycleNum} · Route / Rue exacte`;
+    const currentStageBadge =
+      currentCycle <= 1
+        ? "Étape 1/3 · Région / Ville"
+        : currentCycle === 2
+          ? "Étape 2/3 · Quartier / Sous-zone"
+          : "Étape 3/3 · Route / Emplacement exact";
 
     const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
 
@@ -472,7 +505,7 @@ export function CenterWorkflowOverlay({
       const lat = focusedCandidate?.lat ?? verdict?.lat ?? 0;
       const lng = focusedCandidate?.lng ?? verdict?.lng ?? 0;
       const label = focusedCandidate
-        ? [focusedCandidate.street_hint, focusedCandidate.name, focusedCandidate.city, focusedCandidate.country]
+        ? [focusedCandidate.street_hint, focusedCandidate.name, focusedCandidate.city, focusedCandidate.region, focusedCandidate.country]
             .filter(Boolean)
             .join(", ")
         : verdict?.location_label || "Zone cible";
@@ -484,7 +517,9 @@ export function CenterWorkflowOverlay({
         focus_lat: lat,
         focus_lng: lng,
         focus_radius_m:
-          nextStage === "district" ? Math.max(1500, Math.min(10000, radiusM)) : Math.max(350, Math.min(1800, radiusM)),
+          nextStage === "district"
+            ? Math.max(4000, Math.min(120000, radiusM))
+            : Math.max(500, Math.min(6000, radiusM)),
         thinking_level: chosenThinking,
         time_budget_seconds: chosenBudget,
         model_config_override: baseOverride,
@@ -494,7 +529,7 @@ export function CenterWorkflowOverlay({
     const triggerRetryExclude = () => {
       onRunNextCycle({
         mode: "retry_exclude",
-        target_stage: nextStage,
+        target_stage: currentStageKey,
         exclude_current_candidates: true,
         thinking_level: chosenThinking,
         time_budget_seconds: chosenBudget,
@@ -503,19 +538,42 @@ export function CenterWorkflowOverlay({
     };
 
     return (
-      <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[560px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass p-4 text-zinc-100">
+      <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass p-4 text-zinc-100">
+        {/* Barre de progression 3 cycles : 1. Région/Ville -> 2. Quartier -> 3. Route/Rue exacte */}
+        <div className="mb-2.5 grid grid-cols-3 gap-1.5">
+          {FUNNEL_STAGES.map((st) => {
+            const completed = st.cycle <= currentCycle;
+            const isNext = st.cycle === currentCycle + 1;
+            return (
+              <div
+                key={st.cycle}
+                className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10px] transition-all ${
+                  completed
+                    ? "border-white/30 bg-white/12 text-white"
+                    : isNext
+                      ? "border-white/15 bg-white/[0.04] text-zinc-300"
+                      : "border-white/[0.06] bg-black/30 text-zinc-500"
+                }`}
+              >
+                {completed && <CheckCircle2 className="h-3 w-3 text-emerald-400 shrink-0" />}
+                <span className="truncate">{st.short}</span>
+              </div>
+            );
+          })}
+        </div>
+
         {/* En-tête résultat du cycle + sélecteur candidats #1/#2/#3 */}
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-2.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
-              <span>Cycle #{currentCycle} terminé</span>
+              <span>{currentStageBadge}</span>
               {excludedCount > 0 && <span>· {excludedCount} faux lieux exclus</span>}
             </div>
             <div className="mt-0.5 text-sm font-semibold text-white truncate">
               {focusedCandidate ? focusedCandidate.name : verdict?.location_label}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
-              Rayon d&apos;incertitude : ±{Math.round(radiusM)} m
+              Rayon d&apos;incertitude : {formatRadius(radiusM)}
               {focusedVerif && focusedVerif.street_coverage_found
                 ? ` · Match visuel ${focusedVerif.visual_match_score}%`
                 : focusedCandidate
@@ -694,7 +752,7 @@ export function CenterWorkflowOverlay({
             <span className="truncate">
               {confirmedSample
                 ? `Cibler l'échantillon confirmé`
-                : `Continuer → ${nextStageLabel}`}
+                : nextStageLabel}
             </span>
             <ArrowRight className="h-3.5 w-3.5 shrink-0" />
           </button>
@@ -703,7 +761,7 @@ export function CenterWorkflowOverlay({
             type="button"
             onClick={triggerRetryExclude}
             className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.12] transition-colors cursor-pointer"
-            title="Exclut les candidats actuels et relance le cycle vers un nouveau résultat"
+            title="Exclut les candidats actuels et relance ce cycle vers un nouveau résultat"
           >
             <Ban className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
             <span className="truncate">Exclure &amp; Refaire</span>

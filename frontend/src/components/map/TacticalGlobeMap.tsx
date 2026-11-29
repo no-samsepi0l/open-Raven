@@ -54,13 +54,15 @@ function easeInOutCubic(t: number): number {
 }
 
 function zoomFromErrorMeters(errorM: number): number {
-  if (errorM <= 45) return 17.5;
-  if (errorM <= 150) return 16.3;
-  if (errorM <= 500) return 14.9;
-  if (errorM <= 1500) return 13.5;
-  if (errorM <= 5000) return 11.8;
-  if (errorM <= 20000) return 10.2;
-  return 8.2;
+  if (errorM <= 50) return 17.4;
+  if (errorM <= 180) return 16.2;
+  if (errorM <= 600) return 14.6;
+  if (errorM <= 1800) return 13.2;
+  if (errorM <= 5000) return 11.6;
+  if (errorM <= 15000) return 10.1;
+  if (errorM <= 40000) return 8.6;
+  if (errorM <= 90000) return 7.3;
+  return 6.2;
 }
 
 function createFinalLockReticle(verdict: FinalVerdict): HTMLDivElement {
@@ -122,7 +124,7 @@ export function TacticalGlobeMap({
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
-  const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8 });
+  const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8, bearing: 0 });
 
   const latestCycleCandidates = useMemo(() => {
     if (candidates.length === 0) return [];
@@ -188,6 +190,7 @@ export function TacticalGlobeMap({
           lng: center.lng,
           zoom: map.getZoom(),
           pitch: map.getPitch(),
+          bearing: map.getBearing(),
         });
       });
 
@@ -406,6 +409,8 @@ export function TacticalGlobeMap({
       <OceanIrStarfieldCanvas
         lng={cameraHud.lng}
         lat={cameraHud.lat}
+        bearing={cameraHud.bearing}
+        pitch={cameraHud.pitch}
         zoom={cameraHud.zoom}
         isGlobe={isGlobe}
       />
