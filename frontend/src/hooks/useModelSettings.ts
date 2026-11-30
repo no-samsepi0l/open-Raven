@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { LOCAL_STORAGE_KEYS } from "../config";
-import { fetchModels, fetchProvidersStatus } from "../services/api";
+import { fetchModels, fetchOpenRouterModels, fetchProvidersStatus } from "../services/api";
 import type {
   ModelConfigOverride,
   ModelInfo,
@@ -11,6 +11,7 @@ import type {
 
 export interface StoredAiSettings extends ResolvedModelConfig {
   api_keys: string[];
+  openrouter_api_keys: string[];
 }
 
 const FALLBACK_CONFIG: StoredAiSettings = {
@@ -23,6 +24,7 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   enable_search_grounding: false,
   time_budget_seconds: null,
   api_keys: [],
+  openrouter_api_keys: [],
 };
 
 function readStoredConfig(): Partial<StoredAiSettings> {
@@ -45,28 +47,51 @@ function saveStoredConfig(cfg: StoredAiSettings): void {
 
 export function useModelSettings() {
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [providers, setProviders] = useState<ProviderStatusItem[]>([]);
+  const [rawProviders, setRawProviders] = useState<ProviderStatusItem[]>([]);
   const [backendOnline, setBackendOnline] = useState<boolean>(true);
-  const [config, setConfig] = useState<StoredAiSettings>(() => ({
-    ...FALLBACK_CONFIG,
-    ...readStoredConfig(),
-  }));
+  const [refreshingOpenRouter, setRefreshingOpenRouter] = useState<boolean>(false);
+  const [config, setConfig] = useState<StoredAiSettings>(() => {
+    const stored = readStoredConfig();
+    return {
+      ...FALLBACK_CONFIG,
+      ...stored,
+      api_keys: Array.isArray(stored.api_keys) ? stored.api_keys : [],
+      openrouter_api_keys: Array.isArray(stored.openrouter_api_keys) ? stored.openrouter_api_keys : [],
+    };
+  });
 
   const refreshMetadata = useCallback(async () => {
     try {
       const [modelsRes, providersRes] = await Promise.all([fetchModels(), fetchProvidersStatus()]);
       setModels(modelsRes.models);
-      setProviders(providersRes.providers);
+      setRawProviders(providersRes.providers);
       setBackendOnline(true);
 
       const stored = readStoredConfig();
       if (Object.keys(stored).length === 0) {
-        const merged: StoredAiSettings = { ...modelsRes.defaults, api_keys: [] };
+        const merged: StoredAiSettings = {
+          ...modelsRes.defaults,
+          api_keys: [],
+          openrouter_api_keys: [],
+        };
         setConfig(merged);
         saveStoredConfig(merged);
       }
     } catch {
       setBackendOnline(false);
+    }
+  }, []);
+
+  const refreshOpenRouterCatalog = useCallback(async () => {
+    setRefreshingOpenRouter(true);
+    try {
+      const res = await fetchOpenRouterModels(true);
+      setModels(res.models);
+      setBackendOnline(true);
+    } catch {
+      // keep existing catalog on transient failure
+    } finally {
+      setRefreshingOpenRouter(false);
     }
   }, []);
 
@@ -78,6 +103,30 @@ export function useModelSettings() {
     return () => window.clearInterval(timer);
   }, [refreshMetadata]);
 
+  const providers = useMemo<ProviderStatusItem[]>(() => {
+    const uiGeminiCount = config.api_keys.map((k) => k.trim()).filter(Boolean).length;
+    const uiOrCount = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean).length;
+    return rawProviders.map((item) => {
+      if (item.id === "openrouter" && uiOrCount > 0 && !item.configured) {
+        return {
+          ...item,
+          status: "ready",
+          configured: true,
+          detail: `Actif (${uiOrCount} clé${uiOrCount > 1 ? "s" : ""} UI · Vision :free & frontier, relais anti-503)`,
+        };
+      }
+      if (item.id === "gemini" && uiGeminiCount > 0 && !item.configured) {
+        return {
+          ...item,
+          status: "ready",
+          configured: true,
+          detail: `Actif (${uiGeminiCount} clé${uiGeminiCount > 1 ? "s" : ""} UI)`,
+        };
+      }
+      return item;
+    });
+  }, [rawProviders, config.api_keys, config.openrouter_api_keys]);
+
   const updateConfig = useCallback((patch: Partial<StoredAiSettings>) => {
     setConfig((prev) => {
       const next: StoredAiSettings = {
@@ -86,6 +135,10 @@ export function useModelSettings() {
         max_cycles: Math.min(3, Math.max(1, patch.max_cycles ?? prev.max_cycles)),
         thinking_level: (patch.thinking_level ?? prev.thinking_level) as ThinkingLevel,
         api_keys: patch.api_keys !== undefined ? patch.api_keys : prev.api_keys,
+        openrouter_api_keys:
+          patch.openrouter_api_keys !== undefined
+            ? patch.openrouter_api_keys
+            : prev.openrouter_api_keys,
       };
       saveStoredConfig(next);
       return next;
@@ -94,6 +147,7 @@ export function useModelSettings() {
 
   const toOverridePayload = useCallback((): ModelConfigOverride => {
     const cleanKeys = config.api_keys.map((k) => k.trim()).filter(Boolean);
+    const cleanOrKeys = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean);
     return {
       reasoning_model: config.reasoning_model.trim() || FALLBACK_CONFIG.reasoning_model,
       fast_model: config.fast_model.trim() || FALLBACK_CONFIG.fast_model,
@@ -103,6 +157,7 @@ export function useModelSettings() {
       enable_search_grounding: config.enable_search_grounding,
       time_budget_seconds: config.time_budget_seconds,
       api_keys: cleanKeys.length > 0 ? cleanKeys : undefined,
+      openrouter_api_keys: cleanOrKeys.length > 0 ? cleanOrKeys : undefined,
     };
   }, [config]);
 
@@ -110,9 +165,11 @@ export function useModelSettings() {
     models,
     providers,
     backendOnline,
+    refreshingOpenRouter,
     config,
     updateConfig,
     toOverridePayload,
     refreshMetadata,
+    refreshOpenRouterCatalog,
   };
 }

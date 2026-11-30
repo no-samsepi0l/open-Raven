@@ -1,4 +1,4 @@
-import { Globe, KeyRound, Plus, RotateCcw, SlidersHorizontal, Timer, Trash2, X } from "lucide-react";
+import { Globe, KeyRound, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Timer, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { StoredAiSettings } from "../../hooks/useModelSettings";
 import type { ModelInfo, ThinkingLevel } from "../../types/geoint";
@@ -6,6 +6,8 @@ import type { ModelInfo, ThinkingLevel } from "../../types/geoint";
 interface AiSettingsPanelProps {
   models: ModelInfo[];
   config: StoredAiSettings;
+  refreshingOpenRouter?: boolean;
+  onRefreshOpenRouter?: () => void;
   onUpdate: (patch: Partial<StoredAiSettings>) => void;
 }
 
@@ -29,10 +31,17 @@ function maskKey(k: string): string {
   return `${k.slice(0, 6)}••••${k.slice(-4)}`;
 }
 
-export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelProps) {
+export function AiSettingsPanel({
+  models,
+  config,
+  refreshingOpenRouter = false,
+  onRefreshOpenRouter,
+  onUpdate,
+}: AiSettingsPanelProps) {
   const [open, setOpen] = useState(false);
   const [customId, setCustomId] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
+  const [newOpenRouterKey, setNewOpenRouterKey] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -59,6 +68,22 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
     setNewApiKey("");
   };
 
+  const addOpenRouterKey = () => {
+    const trimmed = newOpenRouterKey.trim();
+    if (!trimmed || config.openrouter_api_keys.includes(trimmed)) return;
+    onUpdate({ openrouter_api_keys: [...config.openrouter_api_keys, trimmed] });
+    setNewOpenRouterKey("");
+  };
+
+  const totalExtraKeys = config.api_keys.length + config.openrouter_api_keys.length;
+  const openRouterFreeModels = models.filter(
+    (m) => (m.provider === "openrouter" || m.id.includes("/")) && m.tier === "free"
+  );
+  const geminiFreeModels = models.filter(
+    (m) => m.provider !== "openrouter" && !m.id.includes("/") && m.tier === "free"
+  );
+  const paidFrontierModels = models.filter((m) => m.tier === "paid");
+
   return (
     <div ref={containerRef} className="relative">
       <button
@@ -72,15 +97,15 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
       >
         <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-300" />
         <span className="hidden sm:inline">Paramètres IA</span>
-        {config.api_keys.length > 0 && (
+        {totalExtraKeys > 0 && (
           <span className="rounded bg-white/12 px-1.5 py-0.2 font-mono text-[9px] text-zinc-200">
-            +{config.api_keys.length}
+            +{totalExtraKeys}
           </span>
         )}
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full z-50 mt-2 w-[390px] max-h-[82vh] overflow-y-auto rounded-2xl ocean-glass p-4">
+        <div className="absolute right-0 top-full z-50 mt-2 w-[410px] max-h-[82vh] overflow-y-auto rounded-2xl ocean-glass p-4">
           <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-100">
@@ -99,19 +124,52 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
 
           <div className="mt-3 space-y-3.5 text-xs">
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-zinc-300">
-                Modèle principal
-              </label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="block text-[11px] font-medium text-zinc-300">Modèle principal</label>
+                {onRefreshOpenRouter && (
+                  <button
+                    type="button"
+                    onClick={onRefreshOpenRouter}
+                    disabled={refreshingOpenRouter}
+                    className="flex items-center gap-1 text-[10px] font-mono text-emerald-300 hover:text-emerald-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-2.5 w-2.5 ${refreshingOpenRouter ? "animate-spin" : ""}`} />
+                    <span>Rafraîchir OpenRouter</span>
+                  </button>
+                )}
+              </div>
               <select
                 value={models.some((m) => m.id === config.reasoning_model) ? config.reasoning_model : "__custom__"}
                 onChange={(e) => e.target.value !== "__custom__" && onUpdate({ reasoning_model: e.target.value })}
                 className="w-full rounded-lg border border-white/12 bg-black/70 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-white/35 focus:outline-none"
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name} [{m.badge_label}]
-                  </option>
-                ))}
+                {openRouterFreeModels.length > 0 && (
+                  <optgroup label="OpenRouter Vision (Gratuit — 0 €)">
+                    {openRouterFreeModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name} [Gratuit · OR]
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {geminiFreeModels.length > 0 && (
+                  <optgroup label="Gemini Direct (Gratuit — 0 €)">
+                    {geminiFreeModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name} [{m.badge_label}]
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {paidFrontierModels.length > 0 && (
+                  <optgroup label="Modèles Frontier (Payant)">
+                    {paidFrontierModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.display_name} [{m.badge_label}]
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
                 {!models.some((m) => m.id === config.reasoning_model) && (
                   <option value="__custom__">Personnalisé : {config.reasoning_model}</option>
                 )}
@@ -123,7 +181,7 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
                   value={customId}
                   onChange={(e) => setCustomId(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && applyCustomModel()}
-                  placeholder="ID personnalisé (ex. gemini-4-...)"
+                  placeholder="ID perso (ex. nvidia/nemotron-3.5-super-vl:free)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/60 px-2.5 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:border-white/35 focus:outline-none"
                 />
                 <button
@@ -158,7 +216,69 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
               </div>
             </div>
 
-            {/* Pool Multi-Clés API */}
+            {/* Pool Multi-Clés API OpenRouter */}
+            <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/[0.04] p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-200">
+                  <KeyRound className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Clés API OpenRouter (Vision :free &amp; frontier)</span>
+                </span>
+                <span className="font-mono text-[9px] text-emerald-300/80">Anti-503</span>
+              </div>
+              <p className="text-[10px] text-zinc-400 leading-snug">
+                Clé gratuite sur <span className="font-mono text-zinc-200">openrouter.ai/keys</span>. Sert soit en
+                modèle principal, soit en relais automatique dès que Gemini 4 Hydrogen / 3.8-Flash saturent en 503
+                (avant <span className="font-mono">flash-lite</span>).
+              </p>
+
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  value={newOpenRouterKey}
+                  onChange={(e) => setNewOpenRouterKey(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addOpenRouterKey()}
+                  placeholder="sk-or-v1-... (clé OpenRouter)"
+                  className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-400/45 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={addOpenRouterKey}
+                  disabled={!newOpenRouterKey.trim()}
+                  className="flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40 cursor-pointer"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Ajouter</span>
+                </button>
+              </div>
+
+              {config.openrouter_api_keys.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  {config.openrouter_api_keys.map((k, idx) => (
+                    <div
+                      key={`or-${idx}-${k.slice(-4)}`}
+                      className="flex items-center justify-between rounded-lg border border-emerald-400/15 bg-black/45 px-2 py-1 font-mono text-[10px]"
+                    >
+                      <span className="text-emerald-200">
+                        OpenRouter #{idx + 1} · {maskKey(k)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdate({
+                            openrouter_api_keys: config.openrouter_api_keys.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Pool Multi-Clés API Gemini */}
             <div className="rounded-xl border border-white/10 bg-black/50 p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-200">
@@ -168,7 +288,8 @@ export function AiSettingsPanel({ models, config, onUpdate }: AiSettingsPanelPro
                 <span className="font-mono text-[9px] text-zinc-400">Handoff auto</span>
               </div>
               <p className="text-[10px] text-zinc-400 leading-snug">
-                Si Hydrogen atteint son quota sur la clé #1, bascule sur la clé suivante en gardant tout le contexte.
+                En mode hybride, Gemini Flash-Lite garde l&apos;extraction forensique ultra-rapide pendant que le
+                raisonnement bascule sur OpenRouter ou Hydrogen.
               </p>
 
               <div className="flex gap-1.5">

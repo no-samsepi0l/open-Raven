@@ -115,7 +115,7 @@ class KartaViewProvider(StreetImageryProvider):
             "lat": round(lat, 6),
             "lng": round(lng, 6),
             "radius": max(30, min(500, int(radius_m))),
-            "itemsPerPage": max(4, min(20, limit * 2)),
+            "itemsPerPage": max(4, min(50, limit * 2)),
             "page": 1,
         }
         try:

@@ -13,7 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.core.sse import InvestigationEventBus
-from backend.schemas.investigation import InvestigationState
+from backend.schemas.investigation import (
+    AdditionalPhotoItem,
+    ExifMetadata,
+    InvestigationState,
+    PhotoProximityRelation,
+)
 from backend.schemas.models import ResolvedModelConfig
 
 _VALID_PHOTO_ID = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -31,9 +36,11 @@ class InvestigationSession:
     gemini_image_path: Path
     original_media_type: str = "image/jpeg"
     photo_registry: dict[str, tuple[Path, str]] = field(default_factory=dict)
+    extra_gemini_images: dict[str, Path] = field(default_factory=dict)
     task: asyncio.Task[None] | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     api_keys: list[str] = field(default_factory=list)
+    openrouter_api_keys: list[str] = field(default_factory=list)
     executed_web_queries: set[str] = field(default_factory=set)
     created_monotonic: float = field(default_factory=time.monotonic)
     last_accessed: float = field(default_factory=time.monotonic)
@@ -158,6 +165,86 @@ class SessionStore:
         if not path.is_file():
             return None
         return path, media_type
+
+    def add_additional_photo(
+        self,
+        investigation_id: str,
+        *,
+        filename: str,
+        proximity: PhotoProximityRelation,
+        original_bytes: bytes,
+        original_media_type: str,
+        gemini_jpeg_bytes: bytes,
+        exif: ExifMetadata | None = None,
+    ) -> AdditionalPhotoItem:
+        """Enregistre une photo supplémentaire normalisée (proxy sécurisé + copie Gemini <=2048px)."""
+        session = self._sessions.get(investigation_id)
+        if session is None:
+            raise KeyError(f"Enquête introuvable : {investigation_id}")
+
+        photo_id = f"extra_{uuid.uuid4().hex[:8]}"
+        proxy_url = self.register_photo(
+            investigation_id,
+            photo_id,
+            original_bytes,
+            media_type=original_media_type,
+        )
+        gemini_path = session.temp_dir / "photos" / f"{photo_id}_gemini.jpg"
+        gemini_path.write_bytes(gemini_jpeg_bytes)
+        session.extra_gemini_images[photo_id] = gemini_path
+
+        item = AdditionalPhotoItem(
+            id=photo_id,
+            filename=filename or f"{photo_id}.jpg",
+            image_url=proxy_url,
+            proximity=proximity,
+            exif=exif,
+        )
+        session.state.additional_photos.append(item)
+        session.touch()
+        return item
+
+    def update_additional_photo_proximity(
+        self,
+        investigation_id: str,
+        photo_id: str,
+        proximity: PhotoProximityRelation,
+    ) -> AdditionalPhotoItem | None:
+        session = self.get(investigation_id)
+        if session is None:
+            return None
+        for item in session.state.additional_photos:
+            if item.id == photo_id:
+                item.proximity = proximity
+                session.touch()
+                return item
+        return None
+
+    def remove_additional_photo(self, investigation_id: str, photo_id: str) -> bool:
+        session = self.get(investigation_id)
+        if session is None:
+            return False
+        before = len(session.state.additional_photos)
+        session.state.additional_photos = [
+            p for p in session.state.additional_photos if p.id != photo_id
+        ]
+        if len(session.state.additional_photos) == before:
+            return False
+        session.extra_gemini_images.pop(photo_id, None)
+        session.photo_registry.pop(photo_id, None)
+        session.touch()
+        return True
+
+    def load_additional_gemini_images(self, investigation_id: str) -> list[tuple[AdditionalPhotoItem, bytes]]:
+        session = self.get(investigation_id)
+        if session is None:
+            return []
+        loaded: list[tuple[AdditionalPhotoItem, bytes]] = []
+        for item in session.state.additional_photos:
+            gpath = session.extra_gemini_images.get(item.id)
+            if gpath is not None and gpath.is_file():
+                loaded.append((item, gpath.read_bytes()))
+        return loaded
 
     async def cancel(self, investigation_id: str, reason: str = "Annulée par l'utilisateur") -> bool:
         """Annule immédiatement la tâche asyncio d'une enquête en cours pour préserver le quota."""

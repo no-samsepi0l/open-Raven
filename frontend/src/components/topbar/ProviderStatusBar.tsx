@@ -7,11 +7,13 @@ interface ProviderStatusBarProps {
 
 const SHORT_LABELS: Record<ProviderStatusItem["id"], string> = {
   gemini: "Gemini",
+  openrouter: "OpenRouter",
   duckduckgo: "DDG",
   osm_overpass: "OSM",
   panoramax: "Panoramax",
   mapillary: "Mapillary",
   wikimedia: "Wiki",
+  local_pytorch_vpr: "PyTorch",
 };
 
 function dotColor(status: ProviderStatusItem["status"]): string {

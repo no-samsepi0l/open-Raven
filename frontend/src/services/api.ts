@@ -1,5 +1,6 @@
 import { resolveApiUrl } from "../config";
 import type {
+  AdditionalPhotoItem,
   CycleCritique,
   DrilldownPayload,
   FinalVerdict,
@@ -9,8 +10,12 @@ import type {
   ModelConfigOverride,
   ModelsResponse,
   OverpassQueryRecord,
+  PhotoProximityRelation,
+  PredefinedSearchArea,
   ProvidersStatusResponse,
   ReverseImageSample,
+  SearchAreaScope,
+  SearchAreaType,
   VisualVerificationResult,
   WebSearchRecord,
 } from "../types/geoint";
@@ -50,24 +55,116 @@ export async function fetchModels(): Promise<ModelsResponse> {
   return handleJson<ModelsResponse>(resp);
 }
 
+export async function fetchOpenRouterModels(refresh = false): Promise<ModelsResponse> {
+  const resp = await fetch(resolveApiUrl(`/api/openrouter/models?refresh=${refresh ? "true" : "false"}`));
+  return handleJson<ModelsResponse>(resp);
+}
+
 export async function fetchProvidersStatus(): Promise<ProvidersStatusResponse> {
   const resp = await fetch(resolveApiUrl("/api/providers/status"));
   return handleJson<ProvidersStatusResponse>(resp);
 }
 
+export async function searchGeoAreas(
+  query: string,
+  scope: SearchAreaScope = "all",
+  signal?: AbortSignal
+): Promise<PredefinedSearchArea[]> {
+  const params = new URLSearchParams({ q: query, scope, limit: "6" });
+  const resp = await fetch(resolveApiUrl(`/api/geo/search-areas?${params.toString()}`), { signal });
+  const data = await handleJson<{ areas: PredefinedSearchArea[] }>(resp);
+  return data.areas ?? [];
+}
+
+export async function resolveGeoAreaAt(
+  lat: number,
+  lng: number,
+  scope: SearchAreaType = "region",
+  zoom = 5,
+  signal?: AbortSignal
+): Promise<PredefinedSearchArea | null> {
+  const params = new URLSearchParams({
+    lat: lat.toFixed(5),
+    lng: lng.toFixed(5),
+    scope,
+    zoom: zoom.toFixed(2),
+  });
+  const resp = await fetch(resolveApiUrl(`/api/geo/area-at?${params.toString()}`), { signal });
+  const data = await handleJson<{ area: PredefinedSearchArea | null }>(resp);
+  return data.area ?? null;
+}
+
 export async function startInvestigation(
   file: File,
-  modelConfig: ModelConfigOverride
+  modelConfig: ModelConfigOverride,
+  extraPhotos: Array<{ file: File; proximity: PhotoProximityRelation }> = [],
+  predefinedArea?: PredefinedSearchArea | null
 ): Promise<InvestigationStartResponse> {
   const form = new FormData();
   form.append("image", file);
   form.append("model_config", JSON.stringify(modelConfig));
+  if (extraPhotos.length > 0) {
+    for (const extra of extraPhotos.slice(0, 4)) {
+      form.append("extra_images", extra.file);
+    }
+    form.append(
+      "extra_proximities",
+      JSON.stringify(extraPhotos.slice(0, 4).map((e) => e.proximity))
+    );
+  }
+  if (predefinedArea) {
+    form.append("predefined_area", JSON.stringify(predefinedArea));
+  }
 
   const resp = await fetch(resolveApiUrl("/api/investigate"), {
     method: "POST",
     body: form,
   });
   return handleJson<InvestigationStartResponse>(resp);
+}
+
+export async function addExtraPhoto(
+  investigationId: string,
+  file: File,
+  proximity: PhotoProximityRelation
+): Promise<AdditionalPhotoItem> {
+  const form = new FormData();
+  form.append("image", file);
+  form.append("proximity", proximity);
+  const resp = await fetch(resolveApiUrl(`/api/investigations/${investigationId}/extra-photos`), {
+    method: "POST",
+    body: form,
+  });
+  return handleJson<AdditionalPhotoItem>(resp);
+}
+
+export async function updateExtraPhotoProximity(
+  investigationId: string,
+  photoId: string,
+  proximity: PhotoProximityRelation
+): Promise<AdditionalPhotoItem> {
+  const resp = await fetch(
+    resolveApiUrl(`/api/investigations/${investigationId}/extra-photos/${photoId}`),
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proximity }),
+    }
+  );
+  return handleJson<AdditionalPhotoItem>(resp);
+}
+
+export async function removeExtraPhoto(
+  investigationId: string,
+  photoId: string
+): Promise<void> {
+  const resp = await fetch(
+    resolveApiUrl(`/api/investigations/${investigationId}/extra-photos/${photoId}`),
+    { method: "DELETE" }
+  );
+  if (!resp.ok && resp.status !== 404) {
+    throw new Error(`Échec de suppression photo supplémentaire (HTTP ${resp.status})`);
+  }
 }
 
 export async function cancelInvestigation(investigationId: string): Promise<void> {

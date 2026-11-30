@@ -1,12 +1,14 @@
 export type ThinkingLevel = "low" | "medium" | "high" | "xhigh";
 export type ModelTier = "free" | "paid" | "custom";
 export type ModelRole = "reasoning" | "fast" | "fallback";
+export type ModelProvider = "gemini" | "openrouter";
 
 export interface ModelInfo {
   id: string;
   display_name: string;
   tier: ModelTier;
   badge_label: "Gratuit" | "Payant" | "Personnalisé";
+  provider?: ModelProvider;
   supports_thinking_level: boolean;
   allowed_thinking_levels: ThinkingLevel[];
   disallow_sampling_params: boolean;
@@ -26,6 +28,7 @@ export interface ModelConfigOverride {
   enable_search_grounding?: boolean;
   time_budget_seconds?: number | null;
   api_keys?: string[];
+  openrouter_api_keys?: string[];
 }
 
 export interface ResolvedModelConfig {
@@ -58,7 +61,15 @@ export interface ModelsResponse {
 }
 
 export interface ProviderStatusItem {
-  id: "gemini" | "duckduckgo" | "osm_overpass" | "panoramax" | "mapillary" | "wikimedia";
+  id:
+    | "gemini"
+    | "openrouter"
+    | "duckduckgo"
+    | "osm_overpass"
+    | "panoramax"
+    | "mapillary"
+    | "wikimedia"
+    | "local_pytorch_vpr";
   name: string;
   status: "ready" | "degraded" | "disabled" | "error";
   requires_key: boolean;
@@ -119,6 +130,34 @@ export interface ExifMetadata {
   gps_img_direction_deg: number | null;
   focal_length_mm: number | null;
   raw_tags: Record<string, string>;
+}
+
+export type PhotoProximityRelation = "exact_spot" | "within_500m";
+export type SearchAreaType = "region" | "city";
+export type SearchAreaScope = "all" | "region" | "city";
+
+export interface PredefinedSearchArea {
+  id: string;
+  label: string;
+  short_name: string;
+  area_type: SearchAreaType;
+  country?: string | null;
+  region?: string | null;
+  city?: string | null;
+  lat: number;
+  lng: number;
+  radius_m: number;
+  bbox: [number, number, number, number];
+  geojson: GeoJSON.Polygon | GeoJSON.MultiPolygon;
+  source?: string;
+}
+
+export interface AdditionalPhotoItem {
+  id: string;
+  filename: string;
+  image_url: string;
+  proximity: PhotoProximityRelation;
+  exif?: ExifMetadata | null;
 }
 
 export interface ClueFootprintZone {
@@ -199,6 +238,8 @@ export interface GeoCandidate {
     | "zone_intersection"
     | "road_geometry"
     | "dem_horizon"
+    | "local_vpr_lightglue"
+    | "local_crossview"
     | "visual_reasoning";
 }
 

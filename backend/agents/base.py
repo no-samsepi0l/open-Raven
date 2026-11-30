@@ -16,10 +16,18 @@ from backend.core.session_store import SessionStore
 from backend.core.sse import InvestigationEventBus
 from backend.providers.aggregator import StreetImageryAggregator
 from backend.schemas.events import SSEEventType
-from backend.schemas.investigation import InvestigationState
+from backend.schemas.investigation import AdditionalPhotoItem, InvestigationState
 from backend.schemas.models import ThinkingLevel
 
 AsyncToolFn = Callable[[dict[str, Any], "AgentContext"], Awaitable[dict[str, Any]]]
+
+
+@dataclass
+class ExtraQueryImage:
+    """Photo supplémentaire chargée en mémoire pour les agents Gemini et le moteur PyTorch local."""
+
+    item: AdditionalPhotoItem
+    gemini_bytes: bytes
 
 
 @dataclass
@@ -43,14 +51,17 @@ class AgentContext:
     gateway: GeminiGateway
     gemini_image_bytes: bytes
     full_res_image_bytes: bytes | None = None
+    additional_images: list[ExtraQueryImage] = field(default_factory=list)
     imagery_aggregator: StreetImageryAggregator = field(default_factory=StreetImageryAggregator)
     session_store: SessionStore | None = None
     tool_bundle: ToolBundle = field(default_factory=ToolBundle)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     http_user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)"
     api_keys: list[str] = field(default_factory=list)
+    openrouter_api_keys: list[str] = field(default_factory=list)
     deadline_monotonic: float | None = None
     focus_constraint: dict[str, Any] | None = None
+    cycle3_local_hunt: Any | None = None
     executed_web_queries: set[str] = field(default_factory=set)
     cycle_web_search_counts: dict[int, int] = field(default_factory=dict)
 
@@ -82,11 +93,20 @@ class AgentContext:
         usable = max(6.0, (rem - reserve_s) * share)
         return min(ceiling_s, max(min(floor_s, usable), usable))
 
-    def sub_deadline(self, max_s: float, *, reserve_s: float = 0.0) -> float | None:
+    def sub_deadline(
+        self,
+        max_s: float,
+        *,
+        reserve_s: float = 0.0,
+        libre_max_s: float | None = None,
+    ) -> float | None:
         """
         Retourne une échéance pour une sous-étape OPTIONNELLE (ex. Passe 2 HD ou boucle d'outils).
-        En mode Libre (`deadline_monotonic is None`), retourne toujours `None` (aucune coupure artificielle).
+        En mode Libre (`deadline_monotonic is None`), retourne TOUJOURS `None` afin de ne jamais
+        déclencher de faux `GeminiBudgetExceededError` ni activer les plafonds serrés (32s/18s)
+        sur les modèles à réflexion (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`).
         """
+        _ = libre_max_s
         if self.deadline_monotonic is None:
             return None
         now = time.monotonic()
@@ -135,6 +155,12 @@ class AgentContext:
             parts.append(f"Résumé forensique déjà établi : {fr.summary[:280]}")
             if fr.ocr_strings:
                 parts.append(f"Textes OCR déjà extraits : {', '.join(fr.ocr_strings[:10])}")
+        if self.state.predefined_area is not None:
+            pa = self.state.predefined_area
+            parts.append(
+                f"ZONE PRÉDÉFINIE (RECHERCHE SPÉCIFIQUE) : {pa.label} "
+                f"({'Ville' if pa.area_type == 'city' else 'Région'}, centre {pa.lat:.5f}, {pa.lng:.5f}, rayon ±{pa.radius_m / 1000.0:.1f} km)."
+            )
         if self.focus_constraint:
             fc = self.focus_constraint
             parts.append(
@@ -156,7 +182,106 @@ class AgentContext:
         rem = self.remaining_seconds()
         if rem is not None:
             parts.append(f"Temps imparti restant : {int(rem)}s.")
+        if self.additional_images:
+            extra_desc = [
+                f"Photo #{idx + 2} ({img.item.filename} : {'MÊME ENDROIT PILE <= 30 m' if img.item.proximity == 'exact_spot' else 'ZONE < 500 m'})"
+                for idx, img in enumerate(self.additional_images)
+            ]
+            parts.append(f"Photos supplémentaires jointes : {', '.join(extra_desc)}")
         return "\n".join(parts)
+
+    def build_predefined_area_prompt_block(self, *, for_forensic: bool = False) -> str:
+        """Construit une directive stricte lorsque l'utilisateur lance une Recherche Spécifique sur une région ou ville."""
+        pa = self.state.predefined_area
+        if pa is None:
+            return ""
+        kind_fr = "VILLE / COMMUNE PRÉDÉFINIE" if pa.area_type == "city" else "RÉGION / ZONE PRÉDÉFINIE"
+        bbox_txt = (
+            f" | Emprise BBox [lng_min, lat_min, lng_max, lat_max] = "
+            f"[{pa.bbox[0]:.4f}, {pa.bbox[1]:.4f}, {pa.bbox[2]:.4f}, {pa.bbox[3]:.4f}]"
+            if pa.bbox and len(pa.bbox) == 4
+            else ""
+        )
+        lines = [
+            "",
+            f"=== RECHERCHE SPÉCIFIQUE · {kind_fr} (CONTRAINTE ABSOLUE DE L'ANALYSTE) ===",
+            f"- Zone imposée : {pa.label}",
+            f"- Centre : ({pa.lat:.5f}, {pa.lng:.5f}) | Rayon couvrant : ±{pa.radius_m / 1000.0:.1f} km{bbox_txt}",
+        ]
+        if for_forensic:
+            lines.append(
+                "- DIRECTIVE FORENSIQUE : la photo (ou pile de photos) a été prise STRICTEMENT dans cette zone. "
+                "Privilégie l'extraction d'indices discriminants À L'ÉCHELLE LOCALE (enseignes locales, noms de rues/quartiers, "
+                "mobilier urbain/transports typiques, styles d'immeubles ou matériaux propres à ce secteur, topographie locale). "
+                "Ancre `initial_region_hints` et tes empreintes géographiques exclusivement sur cette zone."
+            )
+        else:
+            if pa.area_type == "city":
+                lines.append(
+                    "- DIRECTIVE TRIANGULATION VILLE : NE PERDS PAS de temps à identifier le pays ou la ville — la cible "
+                    f"EST STRICTEMENT dans **{pa.label}**. Concentre 100 % des recherches (DDG, Nominatim, Overpass) sur "
+                    "l'identification du QUARTIER, du carrefour ou de la RUE exacte à l'intérieur de cette ville. "
+                    "TOUT candidat hors de cette ville est STRICTEMENT INTERDIT."
+                )
+            else:
+                lines.append(
+                    f"- DIRECTIVE TRIANGULATION RÉGION : la cible se trouve STRICTEMENT à l'intérieur de **{pa.label}**. "
+                    "Concentre 100 % des recherches (DDG, Nominatim, Overpass) sur les villes, communes, routes et "
+                    "secteurs appartenant à cette région. TOUT candidat situé en dehors de cette région est STRICTEMENT INTERDIT."
+                )
+        return "\n".join(lines) + "\n"
+
+    def gemini_all_image_parts(self) -> list[types.Part]:
+        """Retourne [PHOTO #1 (principale), PHOTO #2, ...] prêts pour Gemini multimodal."""
+        parts = [types.Part.from_bytes(data=self.gemini_image_bytes, mime_type="image/jpeg")]
+        for extra in self.additional_images:
+            parts.append(types.Part.from_bytes(data=extra.gemini_bytes, mime_type="image/jpeg"))
+        return parts
+
+    def build_additional_images_prompt_block(self, *, for_forensic: bool = False) -> str:
+        """Construit les directives géographiques strictes pour l'exploitation des photos supplémentaires."""
+        if not self.additional_images:
+            return ""
+        lines = [
+            "\n=== PHOTOS SUPPLÉMENTAIRES FOURNIES PAR L'ANALYSTE (TRIANGULATION MULTI-VUES) ===",
+            "IMAGE #1 = Photo principale cible à géolocaliser.",
+        ]
+        for idx, extra in enumerate(self.additional_images, start=2):
+            if extra.item.proximity == "exact_spot":
+                rel_desc = (
+                    "PRISE EXACTEMENT AU MÊME ENDROIT PILE (<= 30 m — autre angle, zoom ou façade voisine du MÊME point GPS exact)"
+                )
+            else:
+                rel_desc = (
+                    "PRISE DANS UNE ZONE DE MOINS DE 500 M (< 500 m autour de la photo principale — même quartier / rues voisines)"
+                )
+            gps_note = ""
+            if extra.item.exif and extra.item.exif.gps_lat is not None and extra.item.exif.gps_lng is not None:
+                gps_note = (
+                    f" | GPS EXIF présent : ({extra.item.exif.gps_lat:.6f}, {extra.item.exif.gps_lng:.6f})"
+                )
+            lines.append(f"IMAGE #{idx} [{extra.item.filename}] : {rel_desc}.{gps_note}")
+
+        if for_forensic:
+            lines.append(
+                "CONSIGNE FORENSIQUE MULTI-PHOTOS :\n"
+                "- Extrais TOUS les indices visibles sur IMAGE #1 ET sur les IMAGES SUPPLÉMENTAIRES (#2+).\n"
+                "- Les `bbox_2d` [ymin, xmin, ymax, xmax] doivent rester strictement référencées sur IMAGE #1 ; "
+                "pour un indice provenant d'une image supplémentaire, préfixe son label par `[Photo #2]` (ou `#3`...) "
+                "et laisse `bbox_2d: null`.\n"
+                "- Fusionne leurs textes OCR, enseignes, panneaux, flore, relief et empreintes régionales pour "
+                "resserrer immédiatement l'intersection !"
+            )
+        else:
+            lines.append(
+                "CONSIGNE GÉOLOCALISATION MULTI-PHOTOS :\n"
+                "- Pour toute photo marquée `MÊME ENDROIT PILE (<= 30 m)` : tous les bâtiments/enseignes/routes des deux "
+                "images coexistent au MÊME point GPS exact (requêtes Overpass `around:40`).\n"
+                "- Pour toute photo marquée `MOINS DE 500 M` : utilise ses enseignes, repères, routes ou bâtiments pour "
+                "trianguler par proximité (`around:500` en Overpass QL) et éliminer toute rue qui n'a pas les éléments "
+                "de l'autre photo dans un rayon de 500 m ! La coordonnée finale reste centrée sur IMAGE #1."
+            )
+        return "\n".join(lines) + "\n"
 
     def emit(
         self,

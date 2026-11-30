@@ -1,5 +1,6 @@
 import maplibregl from "maplibre-gl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveGeoAreaAt } from "../../services/api";
 import type {
   DrilldownPayload,
   FinalVerdict,
@@ -8,19 +9,31 @@ import type {
   IntersectionOverlay,
   InvestigationStatus,
   ModelConfigOverride,
+  PredefinedSearchArea,
   ReverseImageSample,
+  SearchAreaType,
   ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
 import { CenterWorkflowOverlay } from "./CenterWorkflowOverlay";
 import { MapHudOverlay } from "./MapHudOverlay";
 import { OceanIrStarfieldCanvas } from "./OceanIrStarfieldCanvas";
-import { buildGeodesicCircleGeoJson, loadRavenMapStyle, type MapBaseMode } from "./mapStyles";
+import { SpecificSearchOverlay } from "./SpecificSearchOverlay";
+import {
+  buildAreaFeatureCollection,
+  buildGeodesicCircleGeoJson,
+  loadRavenMapStyle,
+  pointInGeoJsonGeometry,
+  type MapBaseMode,
+} from "./mapStyles";
 import { createOceanIrAtmosphereLayer, type OceanIrAtmosphereLayer } from "./oceanIrAtmosphereLayer";
 
 interface TacticalGlobeMapProps {
   hasPendingFile: boolean;
   filename: string | null;
+  photoCount: number;
+  specificSearchMode: boolean;
+  predefinedArea: PredefinedSearchArea | null;
   status: InvestigationStatus;
   isFinalLocked: boolean;
   excludedCount: number;
@@ -41,6 +54,8 @@ interface TacticalGlobeMapProps {
   defaultThinking: ThinkingLevel;
   defaultTimeBudget: number | null;
   baseOverride: ModelConfigOverride;
+  onToggleSpecificSearchMode: (enabled: boolean) => void;
+  onSelectPredefinedArea: (area: PredefinedSearchArea | null) => void;
   onSelectCandidate: (candidateId: string) => void;
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
@@ -88,6 +103,9 @@ function createFinalLockReticle(verdict: FinalVerdict): HTMLDivElement {
 export function TacticalGlobeMap({
   hasPendingFile,
   filename,
+  photoCount,
+  specificSearchMode,
+  predefinedArea,
   status,
   isFinalLocked,
   excludedCount,
@@ -108,6 +126,8 @@ export function TacticalGlobeMap({
   defaultThinking,
   defaultTimeBudget,
   baseOverride,
+  onToggleSpecificSearchMode,
+  onSelectPredefinedArea,
   onSelectCandidate,
   onDecideReverseSample,
   onStartCycle1,
@@ -125,12 +145,92 @@ export function TacticalGlobeMap({
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
   const userInteractedRef = useRef<boolean>(false);
   const lastZoomedCycleRef = useRef<string | null>(null);
+  const areaSpatialCacheRef = useRef<Map<string, PredefinedSearchArea[]>>(new Map());
+  const hoveredAreaRef = useRef<PredefinedSearchArea | null>(null);
 
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
   const [showVennZones, setShowVennZones] = useState(true);
+  const [hoverScope, setHoverScope] = useState<SearchAreaType>("region");
+  const [hoveredArea, setHoveredArea] = useState<PredefinedSearchArea | null>(null);
+  const [searchPreviewArea, setSearchPreviewArea] = useState<PredefinedSearchArea | null>(null);
+  const [hoverPendingLabel, setHoverPendingLabel] = useState<string | null>(null);
+  const [hoverQuickCircle, setHoverQuickCircle] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [isResolvingHover, setIsResolvingHover] = useState(false);
+  const [cursorScreenPos, setCursorScreenPos] = useState<{ x: number; y: number } | null>(null);
   const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8, bearing: 0 });
+
+  useEffect(() => {
+    hoveredAreaRef.current = hoveredArea;
+  }, [hoveredArea]);
+
+  const cacheAreaPolygon = useCallback((bucket: string, area: PredefinedSearchArea) => {
+    const mapCache = areaSpatialCacheRef.current;
+    const list = mapCache.get(bucket) ?? [];
+    const filtered = list.filter((a) => a.id !== area.id);
+    filtered.unshift(area);
+    mapCache.set(bucket, filtered.slice(0, 60));
+  }, []);
+
+  const flyToPredefinedArea = useCallback((area: PredefinedSearchArea) => {
+    const map = mapRef.current;
+    if (!map) return;
+    userInteractedRef.current = true;
+    const [minLng, minLat, maxLng, maxLat] = area.bbox;
+    const spanLng = Math.abs(maxLng - minLng);
+    const spanLat = Math.abs(maxLat - minLat);
+    if (
+      Number.isFinite(minLng) &&
+      Number.isFinite(maxLng) &&
+      spanLng > 0.002 &&
+      spanLng < 160 &&
+      spanLat > 0.002 &&
+      spanLat < 120
+    ) {
+      map.fitBounds(
+        [
+          [minLng, minLat],
+          [maxLng, maxLat],
+        ],
+        {
+          padding: { top: 165, bottom: 195, left: 60, right: 60 },
+          maxZoom: area.area_type === "city" ? 11.6 : 7.4,
+          duration: 1350,
+          essential: true,
+        }
+      );
+      return;
+    }
+    map.flyTo({
+      center: [area.lng, area.lat],
+      zoom: area.area_type === "city" ? 10.6 : 6.2,
+      pitch: 18,
+      duration: 1350,
+      essential: true,
+    });
+  }, []);
+
+  const handleSelectAreaAndFly = useCallback(
+    (area: PredefinedSearchArea | null) => {
+      onSelectPredefinedArea(area);
+      if (area) {
+        cacheAreaPolygon(area.area_type, area);
+        flyToPredefinedArea(area);
+      }
+    },
+    [cacheAreaPolygon, flyToPredefinedArea, onSelectPredefinedArea]
+  );
+
+  const handlePreviewAreaFromSearch = useCallback(
+    (area: PredefinedSearchArea | null) => {
+      setSearchPreviewArea(area);
+      if (area) {
+        cacheAreaPolygon(area.area_type, area);
+      }
+    },
+    [cacheAreaPolygon]
+  );
 
   const latestCycleCandidates = useMemo(() => {
     if (candidates.length === 0) return [];
@@ -231,9 +331,18 @@ export function TacticalGlobeMap({
     };
   }, []);
 
-  // 2. Rotation lente du globe en veille
+  // 2. Rotation lente du globe en veille (désactivée en mode Recherche Spécifique pour un survol précis)
   useEffect(() => {
-    if (!mapReady || status !== "idle" || hasPendingFile || verdict || zoneHistory.length > 0) return;
+    if (
+      !mapReady ||
+      status !== "idle" ||
+      hasPendingFile ||
+      specificSearchMode ||
+      verdict ||
+      zoneHistory.length > 0
+    ) {
+      return;
+    }
     userInteractedRef.current = false;
 
     let rafId = 0;
@@ -246,7 +355,293 @@ export function TacticalGlobeMap({
     };
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [mapReady, status, hasPendingFile, verdict, zoneHistory.length, isGlobe]);
+  }, [mapReady, status, hasPendingFile, specificSearchMode, verdict, zoneHistory.length, isGlobe]);
+
+  // 2b. Mode Recherche Spécifique : surbrillance de la région ou de la ville au passage de la souris + clic de sélection
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    if (!specificSearchMode || status !== "idle") {
+      setHoveredArea(null);
+      setSearchPreviewArea(null);
+      setHoverPendingLabel(null);
+      setHoverQuickCircle(null);
+      setIsResolvingHover(false);
+      setCursorScreenPos(null);
+      map.getCanvas().style.cursor = "";
+      return;
+    }
+
+    const canvas = map.getCanvas();
+    canvas.style.cursor = "crosshair";
+
+    // Met légèrement en relief les frontières régionales pendant la sélection interactive
+    const stateBorderLayers = (map.getStyle()?.layers ?? [])
+      .filter((l) => l.id.startsWith("boundary_state"))
+      .map((l) => l.id);
+    for (const lid of stateBorderLayers) {
+      try {
+        map.setPaintProperty(lid, "line-color", "#52525b");
+        map.setPaintProperty(lid, "line-opacity", 0.72);
+      } catch {
+        // ignore style transitions
+      }
+    }
+
+    let isDragging = false;
+    let debounceTimer: number | null = null;
+    let activeAbort: AbortController | null = null;
+
+    const onDragStart = () => {
+      isDragging = true;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      activeAbort?.abort();
+    };
+    const onDragEnd = () => {
+      isDragging = false;
+    };
+
+    const queryInstantVectorHint = (
+      point: maplibregl.Point,
+      zoom: number
+    ): { name: string; lng: number; lat: number; radiusKm: number } | null => {
+      const candidateLayers =
+        hoverScope === "city"
+          ? ["place_capital", "place_city_large", "place_city", "place_town"]
+          : zoom < 3.4
+            ? ["place_country_major", "place_country_1", "place_country", "place_country_minor", "place_country_2"]
+            : [];
+      const existing = candidateLayers.filter((id) => Boolean(map.getLayer(id)));
+      if (existing.length === 0) return null;
+      try {
+        const pad = 22;
+        const feats = map.queryRenderedFeatures(
+          [
+            [point.x - pad, point.y - pad],
+            [point.x + pad, point.y + pad],
+          ],
+          { layers: existing }
+        );
+        const f = feats[0];
+        if (!f || !f.properties) return null;
+        const name = String(f.properties["name:fr"] || f.properties.name || f.properties["name:en"] || "").trim();
+        if (!name || f.geometry.type !== "Point") return null;
+        const [fLng, fLat] = f.geometry.coordinates as [number, number];
+        return {
+          name,
+          lng: fLng,
+          lat: fLat,
+          radiusKm: hoverScope === "city" ? 9 : 220,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const onMouseMove = (e: maplibregl.MapMouseEvent) => {
+      setCursorScreenPos({ x: e.point.x, y: e.point.y });
+      if (isDragging) return;
+
+      const zoom = map.getZoom();
+      const lat = e.lngLat.lat;
+      const lng = ((e.lngLat.lng + 180) % 360 + 360) % 360 - 180;
+      const bucket = hoverScope === "region" && zoom < 3.2 ? "country" : hoverScope;
+
+      // 1. Vérifie d'abord le cache spatial client en 0 ms (polygone déjà connu)
+      const cachedList = areaSpatialCacheRef.current.get(bucket) ?? [];
+      for (const cached of cachedList) {
+        const [minLng, minLat, maxLng, maxLat] = cached.bbox;
+        if (lng >= minLng && lng <= maxLng && lat >= minLat && lat <= maxLat) {
+          if (pointInGeoJsonGeometry(lng, lat, cached.geojson)) {
+            if (debounceTimer !== null) {
+              window.clearTimeout(debounceTimer);
+              debounceTimer = null;
+            }
+            activeAbort?.abort();
+            setHoverPendingLabel(null);
+            setHoverQuickCircle(null);
+            setIsResolvingHover(false);
+            if (hoveredAreaRef.current?.id !== cached.id) {
+              setHoveredArea(cached);
+            }
+            return;
+          }
+        }
+      }
+
+      // 2. Indice instantané depuis les tuiles vectorielles OpenMapTiles (0 ms)
+      const hint = queryInstantVectorHint(e.point, zoom);
+      if (hint) {
+        setHoverPendingLabel(hint.name);
+        setHoverQuickCircle(buildGeodesicCircleGeoJson(hint.lng, hint.lat, hint.radiusKm, 48));
+      } else {
+        setHoverPendingLabel(null);
+        setHoverQuickCircle(null);
+      }
+
+      // 3. Résolution administrative exacte (polygone GeoJSON) debounced à 220 ms
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      activeAbort?.abort();
+      const targetLat = hint ? hint.lat : lat;
+      const targetLng = hint ? hint.lng : lng;
+
+      debounceTimer = window.setTimeout(() => {
+        const ctrl = new AbortController();
+        activeAbort = ctrl;
+        setIsResolvingHover(true);
+        void resolveGeoAreaAt(targetLat, targetLng, hoverScope, zoom, ctrl.signal)
+          .then((area) => {
+            if (ctrl.signal.aborted) return;
+            setHoverPendingLabel(null);
+            setHoverQuickCircle(null);
+            if (area) {
+              cacheAreaPolygon(bucket, area);
+              setHoveredArea(area);
+            } else {
+              setHoveredArea(null);
+            }
+          })
+          .catch(() => {
+            // ignore abort / transient hiccup
+          })
+          .finally(() => {
+            if (!ctrl.signal.aborted) {
+              setIsResolvingHover(false);
+            }
+          });
+      }, 220);
+    };
+
+    const onMouseLeave = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      activeAbort?.abort();
+      setCursorScreenPos(null);
+      setHoveredArea(null);
+      setHoverPendingLabel(null);
+      setHoverQuickCircle(null);
+      setIsResolvingHover(false);
+    };
+
+    const onMapClick = (e: maplibregl.MapMouseEvent) => {
+      if (isDragging) return;
+      const zoom = map.getZoom();
+      const lat = e.lngLat.lat;
+      const lng = ((e.lngLat.lng + 180) % 360 + 360) % 360 - 180;
+      const bucket = hoverScope === "region" && zoom < 3.2 ? "country" : hoverScope;
+
+      const currentHover = hoveredAreaRef.current;
+      if (
+        currentHover &&
+        currentHover.area_type === hoverScope &&
+        pointInGeoJsonGeometry(lng, lat, currentHover.geojson)
+      ) {
+        handleSelectAreaAndFly(currentHover);
+        return;
+      }
+
+      // Si l'utilisateur clique rapidement avant la fin du debounce, résout et sélectionne immédiatement
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      activeAbort?.abort();
+      const ctrl = new AbortController();
+      activeAbort = ctrl;
+      setIsResolvingHover(true);
+      void resolveGeoAreaAt(lat, lng, hoverScope, zoom, ctrl.signal)
+        .then((area) => {
+          if (ctrl.signal.aborted || !area) return;
+          cacheAreaPolygon(bucket, area);
+          setHoveredArea(area);
+          handleSelectAreaAndFly(area);
+        })
+        .catch(() => {
+          // ignore
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) {
+            setIsResolvingHover(false);
+          }
+        });
+    };
+
+    map.on("dragstart", onDragStart);
+    map.on("dragend", onDragEnd);
+    map.on("mousemove", onMouseMove);
+    map.on("click", onMapClick);
+    canvas.addEventListener("mouseleave", onMouseLeave);
+
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      activeAbort?.abort();
+      map.off("dragstart", onDragStart);
+      map.off("dragend", onDragEnd);
+      map.off("mousemove", onMouseMove);
+      map.off("click", onMapClick);
+      canvas.removeEventListener("mouseleave", onMouseLeave);
+      canvas.style.cursor = "";
+      for (const lid of stateBorderLayers) {
+        try {
+          map.setPaintProperty(lid, "line-color", "#303030");
+          map.setPaintProperty(lid, "line-opacity", 0.45);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [mapReady, specificSearchMode, status, hoverScope, cacheAreaPolygon, handleSelectAreaAndFly]);
+
+  // 2c. Rendu des polygones de surbrillance (survol + zone sélectionnée) sur la carte 3D
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const hoverSrc = map.getSource("predefined-area-hover") as maplibregl.GeoJSONSource | undefined;
+    const selectedSrc = map.getSource("predefined-area-selected") as maplibregl.GeoJSONSource | undefined;
+
+    if (hoverSrc) {
+      if (!specificSearchMode || status !== "idle") {
+        hoverSrc.setData({ type: "FeatureCollection", features: [] });
+      } else {
+        const preview = searchPreviewArea ?? hoveredArea;
+        if (preview) {
+          hoverSrc.setData(
+            buildAreaFeatureCollection(preview.geojson, { label: preview.short_name })
+          );
+        } else if (hoverQuickCircle) {
+          hoverSrc.setData(hoverQuickCircle);
+        } else {
+          hoverSrc.setData({ type: "FeatureCollection", features: [] });
+        }
+      }
+    }
+
+    if (selectedSrc) {
+      if (predefinedArea && !isFinalLocked && (specificSearchMode || status !== "idle")) {
+        selectedSrc.setData(
+          buildAreaFeatureCollection(predefinedArea.geojson, { label: predefinedArea.short_name })
+        );
+      } else {
+        selectedSrc.setData({ type: "FeatureCollection", features: [] });
+      }
+    }
+  }, [
+    mapReady,
+    specificSearchMode,
+    status,
+    isFinalLocked,
+    searchPreviewArea,
+    hoveredArea,
+    hoverQuickCircle,
+    predefinedArea,
+  ]);
 
   // 3. Bascule OceanIR <-> Satellite Esri
   useEffect(() => {
@@ -436,9 +831,57 @@ export function TacticalGlobeMap({
       />
       <div ref={mapContainerRef} className="relative z-10 h-full w-full" />
 
+      {/* Info-bulle flottante qui suit la souris lors du survol en mode Recherche Spécifique */}
+      {specificSearchMode &&
+        status === "idle" &&
+        cursorScreenPos &&
+        (hoveredArea || hoverPendingLabel) && (
+          <div
+            className="pointer-events-none absolute z-30 flex items-center gap-2 rounded-xl ocean-glass border border-sky-400/45 px-2.5 py-1.5 text-[11px] text-zinc-100 shadow-2xl"
+            style={{
+              left: Math.max(12, cursorScreenPos.x + 16),
+              top: Math.max(12, cursorScreenPos.y - 16),
+            }}
+          >
+            <span className="h-2 w-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.95)] shrink-0" />
+            <div className="leading-tight">
+              <div className="font-semibold text-white whitespace-nowrap">
+                {hoveredArea ? hoveredArea.short_name : hoverPendingLabel}
+              </div>
+              <div className="font-mono text-[9px] text-sky-200/90 whitespace-nowrap">
+                {hoveredArea
+                  ? `${hoveredArea.area_type === "city" ? "Ville" : "Région"}${hoveredArea.country && hoveredArea.country !== hoveredArea.short_name ? ` · ${hoveredArea.country}` : ""} · Cliquer`
+                  : "Chargement du contour..."}
+              </div>
+            </div>
+          </div>
+        )}
+
+      <SpecificSearchOverlay
+        status={status}
+        specificSearchMode={specificSearchMode}
+        hoverScope={hoverScope}
+        selectedArea={predefinedArea}
+        hoveredArea={hoveredArea}
+        hoverPendingLabel={hoverPendingLabel}
+        isResolvingHover={isResolvingHover}
+        onToggleSpecificMode={onToggleSpecificSearchMode}
+        onChangeHoverScope={(nextScope) => {
+          setHoverScope(nextScope);
+          setHoveredArea(null);
+          setHoverPendingLabel(null);
+          setHoverQuickCircle(null);
+        }}
+        onSelectArea={handleSelectAreaAndFly}
+        onPreviewArea={handlePreviewAreaFromSearch}
+      />
+
       <CenterWorkflowOverlay
         hasPendingFile={hasPendingFile}
         filename={filename}
+        photoCount={photoCount}
+        specificSearchMode={specificSearchMode}
+        predefinedArea={predefinedArea}
         status={status}
         isFinalLocked={isFinalLocked}
         excludedCount={excludedCount}
@@ -457,6 +900,7 @@ export function TacticalGlobeMap({
         defaultThinking={defaultThinking}
         defaultTimeBudget={defaultTimeBudget}
         baseOverride={baseOverride}
+        onToggleSpecificSearchMode={onToggleSpecificSearchMode}
         onSelectCandidate={onSelectCandidate}
         onDecideReverseSample={onDecideReverseSample}
         onStartCycle1={onStartCycle1}

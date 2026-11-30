@@ -239,7 +239,9 @@ async def verify_candidate_with_aerial_orthophoto(
         role="fast",
         thinking_level="low",
         api_keys=ctx.api_keys,
-        timeout_override_s=ctx.call_timeout_seconds(floor_s=25.0, ceiling_s=45.0),
+        openrouter_api_keys=ctx.openrouter_api_keys,
+        timeout_override_s=ctx.call_timeout_seconds(floor_s=15.0, ceiling_s=32.0),
+        deadline_monotonic=ctx.sub_deadline(32.0, reserve_s=4.0, libre_max_s=40.0),
         on_model_switch=None,
     )
     score = max(0, min(85, int(parsed.aerial_match_score)))

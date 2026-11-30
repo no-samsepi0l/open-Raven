@@ -1,13 +1,14 @@
-"""Registre des modèles Gemini (Gratuit / Payant / Personnalisé) et de leurs contraintes SDK."""
+"""Registre des modèles IA Gemini & OpenRouter (Gratuit / Payant / Personnalisé) et de leurs contraintes SDK."""
 
 from __future__ import annotations
 
 from backend.core.config import Settings
+from backend.core.openrouter_client import CURATED_OPENROUTER_VISION_MODELS, is_openrouter_model
 from backend.schemas.models import ModelInfo, ModelsResponse, ThinkingLevel
 
 _THINKING_ORDER: list[ThinkingLevel] = ["low", "medium", "high", "xhigh"]
 
-PREDEFINED_MODELS: list[ModelInfo] = [
+GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
     ModelInfo(
         id="gemini-4-hydrogen",
         display_name="Gemini 4 Hydrogen",
@@ -31,17 +32,6 @@ PREDEFINED_MODELS: list[ModelInfo] = [
         description="Modèle rapide et polyvalent (1er relais automatique si quota Hydrogen atteint).",
     ),
     ModelInfo(
-        id="gemini-3.7-flash",
-        display_name="Gemini 3.7 Flash",
-        tier="free",
-        badge_label="Gratuit",
-        supports_thinking_level=True,
-        allowed_thinking_levels=["low", "medium", "high"],
-        disallow_sampling_params=False,
-        recommended_roles=["fallback", "reasoning"],
-        description="Relais multimodal haute capacité avec quota journalier indépendant (Free Tier).",
-    ),
-    ModelInfo(
         id="gemini-3.6-flash",
         display_name="Gemini 3.6 Flash",
         tier="free",
@@ -51,17 +41,6 @@ PREDEFINED_MODELS: list[ModelInfo] = [
         disallow_sampling_params=False,
         recommended_roles=["fallback", "reasoning"],
         description="Relais multimodal stable avec quota journalier indépendant (Free Tier).",
-    ),
-    ModelInfo(
-        id="gemini-3.5-flash",
-        display_name="Gemini 3.5 Flash",
-        tier="free",
-        badge_label="Gratuit",
-        supports_thinking_level=True,
-        allowed_thinking_levels=["low", "medium", "high"],
-        disallow_sampling_params=False,
-        recommended_roles=["fallback", "reasoning"],
-        description="Relais multimodal éprouvé avec quota journalier indépendant (Free Tier).",
     ),
     ModelInfo(
         id="gemini-3.5-flash-lite",
@@ -120,6 +99,7 @@ PREDEFINED_MODELS: list[ModelInfo] = [
     ),
 ]
 
+PREDEFINED_MODELS: list[ModelInfo] = [*GEMINI_PREDEFINED_MODELS, *CURATED_OPENROUTER_VISION_MODELS]
 _REGISTRY_BY_ID: dict[str, ModelInfo] = {m.id: m for m in PREDEFINED_MODELS}
 
 
@@ -129,6 +109,21 @@ def get_model_spec(model_id: str) -> ModelInfo:
     if normalized in _REGISTRY_BY_ID:
         return _REGISTRY_BY_ID[normalized].model_copy(deep=True)
 
+    if is_openrouter_model(normalized):
+        is_free = normalized.endswith(":free") or normalized == "openrouter/free"
+        return ModelInfo(
+            id=normalized,
+            display_name=normalized,
+            tier="free" if is_free else "custom",
+            badge_label="Gratuit" if is_free else "Personnalisé",
+            provider="openrouter",
+            supports_thinking_level=True,
+            allowed_thinking_levels=["low", "medium", "high"],
+            disallow_sampling_params=False,
+            recommended_roles=["reasoning", "fallback"],
+            description="Modèle OpenRouter Vision défini dynamiquement.",
+        )
+
     is_hydrogen_family = "hydrogen" in normalized.lower()
     is_lite = "lite" in normalized.lower()
     is_flash = "flash" in normalized.lower() and not is_lite
@@ -137,6 +132,7 @@ def get_model_spec(model_id: str) -> ModelInfo:
         display_name=normalized,
         tier="custom",
         badge_label="Personnalisé",
+        provider="gemini",
         supports_thinking_level=not is_lite,
         allowed_thinking_levels=[] if is_lite else (["low", "medium", "high"] if is_flash else ["low", "medium", "high", "xhigh"]),
         disallow_sampling_params=is_hydrogen_family,
@@ -169,14 +165,27 @@ def elevate_thinking_level(base: ThinkingLevel, minimum: ThinkingLevel = "high")
     return base if _THINKING_ORDER.index(base) >= _THINKING_ORDER.index(minimum) else minimum
 
 
-def build_models_response(settings: Settings) -> ModelsResponse:
-    """Construit la charge utile de GET /api/models avec le statut actif courant."""
+def build_models_response(
+    settings: Settings,
+    extra_openrouter_models: list[ModelInfo] | None = None,
+) -> ModelsResponse:
+    """Construit la charge utile de GET /api/models avec le statut actif courant (Gemini + OpenRouter)."""
     defaults = settings.resolve_model_config()
     active_ids = {defaults.reasoning_model, defaults.fast_model, defaults.fallback_model}
 
     models: list[ModelInfo] = []
     seen: set[str] = set()
-    for base in PREDEFINED_MODELS:
+    source_models: list[ModelInfo] = list(GEMINI_PREDEFINED_MODELS)
+    if extra_openrouter_models:
+        source_models.extend(extra_openrouter_models)
+        # S'assure que nos sélections curatées clés restent présentes si le live n'en retourne qu'une partie
+        source_models.extend(CURATED_OPENROUTER_VISION_MODELS)
+    else:
+        source_models.extend(CURATED_OPENROUTER_VISION_MODELS)
+
+    for base in source_models:
+        if base.id in seen:
+            continue
         item = base.model_copy(deep=True)
         item.is_active_reasoning = item.id == defaults.reasoning_model
         item.is_active_fast = item.id == defaults.fast_model

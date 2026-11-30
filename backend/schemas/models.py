@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 ThinkingLevel = Literal["low", "medium", "high", "xhigh"]
 ModelTier = Literal["free", "paid", "custom"]
 ModelRole = Literal["reasoning", "fast", "fallback"]
+ModelProvider = Literal["gemini", "openrouter"]
 
 
 class ModelInfo(BaseModel):
-    """Métadonnées d'un modèle Gemini exposé par GET /api/models."""
+    """Métadonnées d'un modèle Gemini ou OpenRouter exposé par GET /api/models."""
 
     id: str
     display_name: str
     tier: ModelTier
     badge_label: Literal["Gratuit", "Payant", "Personnalisé"]
+    provider: ModelProvider = "gemini"
     supports_thinking_level: bool
     allowed_thinking_levels: list[ThinkingLevel] = Field(default_factory=list)
     disallow_sampling_params: bool = False
@@ -41,6 +43,10 @@ class ModelConfigOverride(BaseModel):
     api_keys: list[str] | None = Field(
         default=None,
         description="Pool optionnel de clés API Gemini (jamais persisté dans l'état ni les exports).",
+    )
+    openrouter_api_keys: list[str] | None = Field(
+        default=None,
+        description="Pool optionnel de clés API OpenRouter (jamais persisté dans l'état ni les exports).",
     )
 
 
@@ -93,6 +99,44 @@ class ReverseSampleDecisionRequest(BaseModel):
     decision: Literal["pending", "confirmed", "rejected"]
 
 
+class ExtraPhotoProximityRequest(BaseModel):
+    """Mise à jour de la contrainte de distance d'une photo supplémentaire."""
+
+    proximity: Literal["exact_spot", "within_500m"]
+
+
+class GeoAreaOption(BaseModel):
+    """Région ou ville administrative résolue (avec polygone GeoJSON simplifié pour surbrillance carte)."""
+
+    id: str
+    label: str
+    short_name: str
+    area_type: Literal["region", "city"]
+    country: str | None = None
+    region: str | None = None
+    city: str | None = None
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    radius_m: float = Field(ge=500.0, le=2_000_000.0)
+    bbox: list[float]
+    geojson: dict[str, Any]
+    source: str = "nominatim"
+
+
+class GeoAreaSearchResponse(BaseModel):
+    """Réponse de GET /api/geo/search-areas."""
+
+    query: str
+    scope: Literal["all", "region", "city"]
+    areas: list[GeoAreaOption]
+
+
+class GeoAreaPointResponse(BaseModel):
+    """Réponse de GET /api/geo/area-at."""
+
+    area: GeoAreaOption | None = None
+
+
 class ModelsResponse(BaseModel):
     """Réponse de GET /api/models."""
 
@@ -101,9 +145,18 @@ class ModelsResponse(BaseModel):
 
 
 class ProviderStatusItem(BaseModel):
-    """Statut opérationnel d'un provider externe."""
+    """Statut opérationnel d'un provider externe ou local."""
 
-    id: Literal["gemini", "duckduckgo", "osm_overpass", "panoramax", "mapillary", "wikimedia"]
+    id: Literal[
+        "gemini",
+        "openrouter",
+        "duckduckgo",
+        "osm_overpass",
+        "panoramax",
+        "mapillary",
+        "wikimedia",
+        "local_pytorch_vpr",
+    ]
     name: str
     status: Literal["ready", "degraded", "disabled", "error"]
     requires_key: bool

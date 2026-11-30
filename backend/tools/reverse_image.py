@@ -354,7 +354,9 @@ async def reverse_image_search_and_verify(
         role="fast",
         thinking_level="low",
         api_keys=ctx.api_keys,
-        timeout_override_s=ctx.call_timeout_seconds(floor_s=25.0, ceiling_s=45.0),
+        openrouter_api_keys=ctx.openrouter_api_keys,
+        timeout_override_s=ctx.call_timeout_seconds(floor_s=20.0, ceiling_s=45.0),
+        deadline_monotonic=ctx.deadline_monotonic,
         on_model_switch=None,
     )
 

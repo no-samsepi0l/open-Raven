@@ -7,10 +7,14 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Crosshair,
   ExternalLink,
   Images,
+  Layers,
   Loader2,
   Lock,
+  Map as MapIcon,
+  MapPin,
   Play,
   RotateCcw,
   Sparkles,
@@ -24,6 +28,7 @@ import type {
   GeoCandidate,
   InvestigationStatus,
   ModelConfigOverride,
+  PredefinedSearchArea,
   ReverseImageSample,
   ThinkingLevel,
   VisualVerificationResult,
@@ -32,6 +37,9 @@ import type {
 interface CenterWorkflowOverlayProps {
   hasPendingFile: boolean;
   filename: string | null;
+  photoCount: number;
+  specificSearchMode: boolean;
+  predefinedArea: PredefinedSearchArea | null;
   status: InvestigationStatus;
   isFinalLocked: boolean;
   excludedCount: number;
@@ -50,6 +58,7 @@ interface CenterWorkflowOverlayProps {
   defaultThinking: ThinkingLevel;
   defaultTimeBudget: number | null;
   baseOverride: ModelConfigOverride;
+  onToggleSpecificSearchMode: (enabled: boolean) => void;
   onSelectCandidate: (id: string) => void;
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
   onStartCycle1: (override: ModelConfigOverride) => void;
@@ -106,6 +115,9 @@ const FUNNEL_STAGES = [
 export function CenterWorkflowOverlay({
   hasPendingFile,
   filename,
+  photoCount,
+  specificSearchMode,
+  predefinedArea,
   status,
   isFinalLocked,
   excludedCount,
@@ -124,6 +136,7 @@ export function CenterWorkflowOverlay({
   defaultThinking,
   defaultTimeBudget,
   baseOverride,
+  onToggleSpecificSearchMode,
   onSelectCandidate,
   onDecideReverseSample,
   onStartCycle1,
@@ -134,9 +147,13 @@ export function CenterWorkflowOverlay({
   onLockFinal,
   onCancel,
 }: CenterWorkflowOverlayProps) {
-  const [chosenBudget, setChosenBudget] = useState<number | null>(defaultTimeBudget ?? 120);
+  const [chosenBudget, setChosenBudget] = useState<number | null>(defaultTimeBudget);
   const [chosenThinking, setChosenThinking] = useState<ThinkingLevel>(defaultThinking);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setChosenBudget(defaultTimeBudget);
+  }, [defaultTimeBudget]);
 
   useEffect(() => {
     if (status !== "running" && status !== "queued") return;
@@ -158,16 +175,141 @@ export function CenterWorkflowOverlay({
     return verifications.find((v) => v.candidate_id === focusedCandidate.id) ?? null;
   }, [focusedCandidate, verifications]);
 
-  // 1. APRÈS DÉPÔT PHOTO : Fenêtre centrale pour choisir le temps du Cycle 1
+  // 1. APRÈS DÉPÔT PHOTO / PILE :
+  // - En mode Recherche mondiale : carte centrale classique + raccourci vers Recherche spécifique
+  // - En mode Recherche spécifique : barre compacte ancrée en bas pour laisser toute la carte libre au survol !
   if (hasPendingFile && status === "idle") {
-    return (
-      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
-        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
-          <div>
-            <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
-              Configuration · Cycle 1
+    const canLaunchSpecific = !specificSearchMode || predefinedArea !== null;
+    const launchLabel = specificSearchMode
+      ? predefinedArea
+        ? `Lancer le Cycle 2 · Quartier / Zone dans ${predefinedArea.short_name}`
+        : "Sélectionne une région ou une ville sur la carte"
+      : "Lancer le Cycle 1 · Région / Ville";
+
+    if (specificSearchMode) {
+      return (
+        <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass border border-sky-400/25 p-3.5 text-zinc-100 shadow-2xl">
+          <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-400/35 bg-sky-500/15 text-sky-200 shrink-0">
+                {predefinedArea?.area_type === "city" ? (
+                  <MapPin className="h-3.5 w-3.5" />
+                ) : (
+                  <MapIcon className="h-3.5 w-3.5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-white truncate max-w-[230px]">
+                    {filename || "Image chargée"}
+                  </span>
+                  {photoCount > 1 && (
+                    <span className="inline-flex items-center gap-1 rounded bg-white/12 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shrink-0">
+                      <Layers className="h-2.5 w-2.5" />
+                      Pile · {photoCount} photos
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 text-[10px] truncate">
+                  {predefinedArea ? (
+                    <span className="text-emerald-300 font-medium">
+                      Zone verrouillée : {predefinedArea.label} (
+                      {predefinedArea.area_type === "city" ? "Ville" : "Région"})
+                    </span>
+                  ) : (
+                    <span className="text-sky-200/85">
+                      Survole et clique une région/ville sur la carte, ou utilise la barre de recherche en haut.
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
-            <h2 className="mt-0.5 text-sm font-semibold text-zinc-100 truncate max-w-[310px]">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer shrink-0"
+              title="Annuler"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1">
+              <Clock className="h-3 w-3 text-zinc-400 mr-0.5" />
+              {TIME_CHOICES.map((opt) => (
+                <button
+                  key={String(opt.value)}
+                  type="button"
+                  onClick={() => setChosenBudget(opt.value)}
+                  className={`rounded-md border px-2 py-1 font-mono text-[10px] transition-all cursor-pointer ${
+                    chosenBudget === opt.value
+                      ? "border-white/45 bg-white/15 text-white font-semibold"
+                      : "border-white/10 bg-black/40 text-zinc-400 hover:border-white/25 hover:text-zinc-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <Sparkles className="h-3 w-3 text-zinc-400 mr-0.5" />
+              {THINKING_CHOICES.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setChosenThinking(opt.value)}
+                  className={`rounded-md border px-2 py-1 font-mono text-[10px] transition-all cursor-pointer ${
+                    chosenThinking === opt.value
+                      ? "border-white/45 bg-white/15 text-white font-semibold"
+                      : "border-white/10 bg-black/40 text-zinc-400 hover:border-white/25 hover:text-zinc-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!canLaunchSpecific}
+            onClick={() =>
+              onStartCycle1({
+                ...baseOverride,
+                thinking_level: chosenThinking,
+                time_budget_seconds: chosenBudget,
+                max_cycles: 1,
+              })
+            }
+            className={`mt-3 flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition-all shadow-lg ${
+              canLaunchSpecific
+                ? "bg-emerald-400 text-zinc-950 hover:bg-emerald-300 cursor-pointer"
+                : "bg-white/10 text-zinc-400 border border-white/10 cursor-not-allowed"
+            }`}
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            <span className="truncate px-2">{launchLabel}</span>
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[430px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
+              <span>Configuration · Cycle 1</span>
+              {photoCount > 1 && (
+                <span className="inline-flex items-center gap-1 rounded bg-white/12 px-1.5 py-0.5 text-[9px] tracking-normal text-zinc-200">
+                  <Layers className="h-2.5 w-2.5" />
+                  Pile · {photoCount}
+                </span>
+              )}
+            </div>
+            <h2 className="mt-0.5 text-sm font-semibold text-zinc-100 truncate max-w-[320px]">
               {filename || "Image chargée"}
             </h2>
           </div>
@@ -181,7 +323,27 @@ export function CenterWorkflowOverlay({
           </button>
         </div>
 
-        <div className="mt-4 space-y-4">
+        <div className="mt-3.5 space-y-4">
+          {/* Accès direct vers le mode Recherche Spécifique (Région ou Ville prédéfinie) */}
+          <button
+            type="button"
+            onClick={() => onToggleSpecificSearchMode(true)}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-sky-400/25 bg-sky-500/10 px-3 py-2 text-left text-[11px] text-sky-100 hover:border-sky-400/50 hover:bg-sky-500/16 transition-all cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Crosshair className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+              <div className="min-w-0">
+                <div className="font-medium text-white">Recherche spécifique (Région ou Ville)</div>
+                <div className="text-[10px] text-sky-200/80 truncate">
+                  {predefinedArea
+                    ? `Zone mémorisée : ${predefinedArea.label}`
+                    : "Survoler la carte ou rechercher un lieu prédéfini"}
+                </div>
+              </div>
+            </div>
+            <ArrowRight className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+          </button>
+
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
               <Clock className="h-3.5 w-3.5 text-zinc-400" />
@@ -247,7 +409,7 @@ export function CenterWorkflowOverlay({
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors shadow-lg cursor-pointer"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
-            <span>Lancer le Cycle 1 · Région / Ville</span>
+            <span>{launchLabel}</span>
           </button>
         </div>
       </div>
@@ -425,7 +587,7 @@ export function CenterWorkflowOverlay({
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Relancer le Cycle #{currentCycle}</span>
             </button>
-            {currentCycle > 1 && (
+            {currentCycle > (specificSearchMode && predefinedArea ? 2 : 1) && (
               <button
                 type="button"
                 onClick={onStepBackCycle}
@@ -466,7 +628,7 @@ export function CenterWorkflowOverlay({
               onRetryCycle({
                 ...baseOverride,
                 thinking_level: chosenThinking,
-                time_budget_seconds: chosenBudget ?? 120,
+                time_budget_seconds: chosenBudget,
                 max_cycles: 1,
               })
             }
@@ -479,23 +641,25 @@ export function CenterWorkflowOverlay({
       );
     }
     const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 12000;
-    // Entonnoir explicite en 3 cycles :
-    // Cycle 1 (Région/Ville) -> propose Cycle 2 (Quartier / Sous-zone)
-    // Cycle 2 (Quartier/Sous-zone) -> propose Cycle 3 (Route / Rue / Emplacement exact)
-    // Cycle 3+ -> affinage métrique ou verrouillage final
+    // En Recherche Spécifique, l'enquête démarre nativement au Cycle 2 (Quartier / Zone + Venn),
+    // puis le cycle suivant passe directement au Cycle 3 (Route / Rue exacte + PyTorch Street Hunter).
+    const minCycle = specificSearchMode && predefinedArea ? 2 : 1;
+    const effectiveStageIndex = currentCycle;
     const currentStageKey: "city" | "district" | "street" =
-      currentCycle <= 1 ? "city" : currentCycle === 2 ? "district" : "street";
-    const nextStage: "district" | "street" = currentCycle <= 1 ? "district" : "street";
+      effectiveStageIndex <= 1 ? "city" : effectiveStageIndex === 2 ? "district" : "street";
+    const nextStage: "district" | "street" = effectiveStageIndex <= 1 ? "district" : "street";
     const nextCycleNum = currentCycle + 1;
     const nextStageLabel =
       nextStage === "district"
         ? `Cycle ${nextCycleNum} · Quartier / Zone`
         : `Cycle ${nextCycleNum} · Route / Rue exacte`;
     const currentStageBadge =
-      currentCycle <= 1
+      effectiveStageIndex <= 1
         ? "Étape 1/3 · Région / Ville"
-        : currentCycle === 2
-          ? "Étape 2/3 · Quartier / Sous-zone"
+        : effectiveStageIndex === 2
+          ? specificSearchMode && predefinedArea
+            ? `Étape 2/3 · Quartier / Zone (${predefinedArea.short_name})`
+            : "Étape 2/3 · Quartier / Sous-zone"
           : "Étape 3/3 · Route / Emplacement exact";
 
     const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
@@ -556,8 +720,8 @@ export function CenterWorkflowOverlay({
         {/* Barre de progression 3 cycles : 1. Région/Ville -> 2. Quartier -> 3. Route/Rue exacte */}
         <div className="mb-2.5 grid grid-cols-3 gap-1.5">
           {FUNNEL_STAGES.map((st) => {
-            const completed = st.cycle <= currentCycle;
-            const isNext = st.cycle === currentCycle + 1;
+            const completed = st.cycle <= effectiveStageIndex;
+            const isNext = st.cycle === effectiveStageIndex + 1;
             return (
               <div
                 key={st.cycle}
@@ -597,7 +761,7 @@ export function CenterWorkflowOverlay({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {currentCycle > 1 && (
+            {currentCycle > minCycle && (
               <button
                 type="button"
                 onClick={onStepBackCycle}

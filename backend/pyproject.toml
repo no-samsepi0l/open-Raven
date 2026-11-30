@@ -27,6 +27,12 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
 ]
+vision = [
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "kornia>=0.8.0",
+    "opencv-python-headless>=4.10.0",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { resolveApiUrl } from "../config";
 import {
+  addExtraPhoto,
   cancelInvestigation,
   decideReverseSample,
   drilldownInvestigation,
   finalizeInvestigation,
+  removeExtraPhoto,
   rollbackInvestigationCycle,
   startInvestigation,
+  updateExtraPhotoProximity,
 } from "../services/api";
 import type {
+  AdditionalPhotoItem,
   CycleCritique,
   DrilldownPayload,
   ExifMetadata,
@@ -19,6 +23,8 @@ import type {
   InvestigationStatus,
   ModelConfigOverride,
   OverpassQueryRecord,
+  PhotoProximityRelation,
+  PredefinedSearchArea,
   ReverseImageSample,
   SSEEvent,
   SSEEventType,
@@ -27,6 +33,13 @@ import type {
   WebSearchRecord,
 } from "../types/geoint";
 
+interface StagedExtraPhoto {
+  localId: string;
+  file: File;
+  previewUrl: string;
+  proximity: PhotoProximityRelation;
+}
+
 export interface ActiveInvestigation {
   investigationId: string | null;
   status: InvestigationStatus;
@@ -34,6 +47,7 @@ export interface ActiveInvestigation {
   excludedCount: number;
   filename: string | null;
   imageUrl: string | null;
+  additionalPhotos: AdditionalPhotoItem[];
   activeModel: string | null;
   activeAgent: string | null;
   activeStep: string | null;
@@ -63,6 +77,7 @@ const INITIAL_STATE: ActiveInvestigation = {
   excludedCount: 0,
   filename: null,
   imageUrl: null,
+  additionalPhotos: [],
   activeModel: null,
   activeAgent: null,
   activeStep: null,
@@ -106,13 +121,23 @@ const SUBSCRIBED_EVENTS: SSEEventType[] = [
 export function useInvestigation() {
   const [state, setState] = useState<ActiveInvestigation>(INITIAL_STATE);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [specificSearchMode, setSpecificSearchMode] = useState<boolean>(false);
+  const [predefinedArea, setPredefinedArea] = useState<PredefinedSearchArea | null>(null);
   const [selectedClueId, setSelectedClueId] = useState<string | null>(null);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const lastFileRef = useRef<File | null>(null);
+  const stagedExtrasRef = useRef<StagedExtraPhoto[]>([]);
   const lastEventIdRef = useRef<number>(0);
+
+  const revokeStagedExtras = useCallback(() => {
+    for (const ex of stagedExtrasRef.current) {
+      URL.revokeObjectURL(ex.previewUrl);
+    }
+    stagedExtrasRef.current = [];
+  }, []);
 
   const closeStream = useCallback(() => {
     if (eventSourceRef.current) {
@@ -127,12 +152,17 @@ export function useInvestigation() {
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
       }
+      revokeStagedExtras();
     };
-  }, [closeStream]);
+  }, [closeStream, revokeStagedExtras]);
 
-  // Étape 1 : Dépôt de la photo -> affiche l'aperçu et ouvre le choix du temps imparti pour le Cycle 1
-  const stageFileForCycle1 = useCallback(
-    (file: File) => {
+  // Étape 1 : Dépôt d'une photo ou d'une pile (1..5 images) -> aperçu + choix du temps / zone pour le Cycle 1
+  const stageFilesForCycle1 = useCallback(
+    (files: File[], defaultProximity: PhotoProximityRelation = "exact_spot") => {
+      if (files.length === 0) return;
+      const primary = files[0];
+      const extras = files.slice(1, 5);
+
       closeStream();
       setSelectedClueId(null);
       setSelectedCandidateId(null);
@@ -141,19 +171,116 @@ export function useInvestigation() {
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
       }
-      const localPreviewUrl = URL.createObjectURL(file);
+      revokeStagedExtras();
+      const localPreviewUrl = URL.createObjectURL(primary);
       blobUrlRef.current = localPreviewUrl;
-      lastFileRef.current = file;
+      lastFileRef.current = primary;
 
-      setPendingFile(file);
+      const stagedList: StagedExtraPhoto[] = extras.map((exFile, idx) => ({
+        localId: `staged_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        file: exFile,
+        previewUrl: URL.createObjectURL(exFile),
+        proximity: defaultProximity,
+      }));
+      stagedExtrasRef.current = stagedList;
+
+      setPendingFile(primary);
       setState({
         ...INITIAL_STATE,
         status: "idle",
-        filename: file.name,
+        filename: primary.name,
         imageUrl: localPreviewUrl,
+        additionalPhotos: stagedList.map((s) => ({
+          id: s.localId,
+          filename: s.file.name,
+          image_url: s.previewUrl,
+          proximity: s.proximity,
+        })),
       });
     },
-    [closeStream]
+    [closeStream, revokeStagedExtras]
+  );
+
+  // Ajout / modification / suppression de photos supplémentaires (avant Cycle 1 OU entre deux cycles)
+  const addAdditionalPhoto = useCallback(
+    async (file: File, proximity: PhotoProximityRelation) => {
+      const invId = state.investigationId;
+      if (!invId) {
+        if (stagedExtrasRef.current.length >= 4) return;
+        const localId = `staged_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const previewUrl = URL.createObjectURL(file);
+        const staged: StagedExtraPhoto = { localId, file, previewUrl, proximity };
+        stagedExtrasRef.current = [...stagedExtrasRef.current, staged];
+        setState((prev) => ({
+          ...prev,
+          additionalPhotos: [
+            ...prev.additionalPhotos,
+            { id: localId, filename: file.name, image_url: previewUrl, proximity },
+          ],
+        }));
+        return;
+      }
+
+      try {
+        const saved = await addExtraPhoto(invId, file, proximity);
+        const resolved: AdditionalPhotoItem = {
+          ...saved,
+          image_url: resolveApiUrl(saved.image_url),
+        };
+        setState((prev) => ({
+          ...prev,
+          additionalPhotos: [...prev.additionalPhotos, resolved],
+        }));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Impossible d'ajouter la photo supplémentaire.";
+        setState((prev) => ({ ...prev, errorMessage: message }));
+      }
+    },
+    [state.investigationId]
+  );
+
+  const setAdditionalPhotoProximity = useCallback(
+    async (photoId: string, proximity: PhotoProximityRelation) => {
+      const invId = state.investigationId;
+      stagedExtrasRef.current = stagedExtrasRef.current.map((e) =>
+        e.localId === photoId ? { ...e, proximity } : e
+      );
+      setState((prev) => ({
+        ...prev,
+        additionalPhotos: prev.additionalPhotos.map((p) =>
+          p.id === photoId ? { ...p, proximity } : p
+        ),
+      }));
+      if (!invId || photoId.startsWith("staged_")) return;
+      try {
+        await updateExtraPhotoProximity(invId, photoId, proximity);
+      } catch {
+        // garde la mise à jour optimiste
+      }
+    },
+    [state.investigationId]
+  );
+
+  const deleteAdditionalPhoto = useCallback(
+    async (photoId: string) => {
+      const invId = state.investigationId;
+      const foundStaged = stagedExtrasRef.current.find((e) => e.localId === photoId);
+      if (foundStaged) {
+        URL.revokeObjectURL(foundStaged.previewUrl);
+        stagedExtrasRef.current = stagedExtrasRef.current.filter((e) => e.localId !== photoId);
+      }
+      setState((prev) => ({
+        ...prev,
+        additionalPhotos: prev.additionalPhotos.filter((p) => p.id !== photoId),
+      }));
+      if (!invId || photoId.startsWith("staged_")) return;
+      try {
+        await removeExtraPhoto(invId, photoId);
+      } catch {
+        // ignore
+      }
+    },
+    [state.investigationId]
   );
 
   const handleIncomingEvent = useCallback(
@@ -373,29 +500,59 @@ export function useInvestigation() {
         max_cycles: 1,
       };
 
+      const activeArea = specificSearchMode ? predefinedArea : null;
       setState((prev) => ({
         ...INITIAL_STATE,
         filename: prev.filename ?? file.name,
         imageUrl: blobUrlRef.current ?? prev.imageUrl,
+        additionalPhotos: prev.additionalPhotos,
         status: "queued",
+        currentCycle: activeArea ? 2 : 1,
         isFinalLocked: false,
         activeModel: singleCycleConfig.reasoning_model ?? null,
         activeAgent: "ForensicExtractorAgent",
-        activeStep: "Normalisation EXIF & préparation Zoom OCR HD...",
+        activeStep: activeArea
+          ? `Cycle 2 · Ciblage dans ${activeArea.short_name}...`
+          : "Normalisation EXIF & préparation Zoom OCR HD...",
         startedAtMs: Date.now(),
         timeBudgetSeconds: singleCycleConfig.time_budget_seconds ?? null,
         errorMessage: null,
       }));
 
       try {
-        const res = await startInvestigation(file, singleCycleConfig);
+        const extraPayload = stagedExtrasRef.current.map((e) => ({
+          file: e.file,
+          proximity: e.proximity,
+        }));
+        const res = await startInvestigation(file, singleCycleConfig, extraPayload, activeArea);
         const transposedImageUrl = resolveApiUrl(res.image_url);
+
+        // Synchronise les IDs serveur réels des photos supplémentaires si présentes
+        let serverExtras: AdditionalPhotoItem[] | null = null;
+        if (extraPayload.length > 0) {
+          try {
+            const snapResp = await fetch(resolveApiUrl(`/api/investigations/${res.investigation_id}`));
+            if (snapResp.ok) {
+              const snap = (await snapResp.json()) as { additional_photos?: AdditionalPhotoItem[] };
+              if (Array.isArray(snap.additional_photos)) {
+                serverExtras = snap.additional_photos.map((p) => ({
+                  ...p,
+                  image_url: resolveApiUrl(p.image_url),
+                }));
+                revokeStagedExtras();
+              }
+            }
+          } catch {
+            // garde l'aperçu local
+          }
+        }
 
         setState((prev) => ({
           ...prev,
           investigationId: res.investigation_id,
           status: "running",
           imageUrl: transposedImageUrl,
+          additionalPhotos: serverExtras ?? prev.additionalPhotos,
           activeModel: res.resolved_config.reasoning_model,
           timeBudgetSeconds: res.resolved_config.time_budget_seconds ?? null,
         }));
@@ -412,7 +569,7 @@ export function useInvestigation() {
         }));
       }
     },
-    [closeStream, openStream, pendingFile]
+    [closeStream, openStream, pendingFile, predefinedArea, revokeStagedExtras, specificSearchMode]
   );
 
   // Étape 3 : Continuer au prochain cycle dans la zone OU Refaire le cycle en excluant les faux résultats
@@ -495,6 +652,7 @@ export function useInvestigation() {
   const cancel = useCallback(async () => {
     if (pendingFile) {
       setPendingFile(null);
+      revokeStagedExtras();
       setState(INITIAL_STATE);
       return;
     }
@@ -512,7 +670,7 @@ export function useInvestigation() {
         errorMessage: "Cycle interrompu par l'utilisateur.",
       }));
     }
-  }, [closeStream, pendingFile, state.investigationId]);
+  }, [closeStream, pendingFile, revokeStagedExtras, state.investigationId]);
 
   const retryCycle = useCallback(
     async (override: ModelConfigOverride) => {
@@ -527,7 +685,7 @@ export function useInvestigation() {
           focus_lng: topCand.lng,
           focus_radius_m: Math.max(500, Math.min(8000, topCand.uncertainty_radius_m)),
           thinking_level: override.thinking_level ?? "medium",
-          time_budget_seconds: override.time_budget_seconds ?? 120,
+          time_budget_seconds: override.time_budget_seconds ?? null,
           model_config_override: override,
         });
         return;
@@ -556,6 +714,7 @@ export function useInvestigation() {
           status: "idle",
           filename: prev.filename ?? lastFileRef.current.name,
           imageUrl: blobUrlRef.current ?? prev.imageUrl,
+          additionalPhotos: prev.additionalPhotos,
         };
       }
       return INITIAL_STATE;
@@ -564,7 +723,8 @@ export function useInvestigation() {
 
   const stepBackCycle = useCallback(async () => {
     const invId = state.investigationId;
-    if (!invId || state.currentCycle <= 1) return;
+    const minCycle = specificSearchMode && predefinedArea ? 2 : 1;
+    if (!invId || state.currentCycle <= minCycle) return;
     closeStream();
     try {
       const rolled = await rollbackInvestigationCycle(invId);
@@ -595,7 +755,7 @@ export function useInvestigation() {
       const message = err instanceof Error ? err.message : "Impossible de revenir au cycle précédent.";
       setState((prev) => ({ ...prev, errorMessage: message }));
     }
-  }, [closeStream, state.currentCycle, state.investigationId]);
+  }, [closeStream, predefinedArea, specificSearchMode, state.currentCycle, state.investigationId]);
 
   const setReverseSampleDecision = useCallback(
     async (sampleId: string, decision: "pending" | "confirmed" | "rejected") => {
@@ -623,7 +783,14 @@ export function useInvestigation() {
   return {
     state,
     pendingFile,
-    stageFileForCycle1,
+    specificSearchMode,
+    setSpecificSearchMode,
+    predefinedArea,
+    setPredefinedArea,
+    stageFilesForCycle1,
+    addAdditionalPhoto,
+    setAdditionalPhotoProximity,
+    deleteAdditionalPhoto,
     launchCycle1,
     runNextCycle,
     stepBackCycle,

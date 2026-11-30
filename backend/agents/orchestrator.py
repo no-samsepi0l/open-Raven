@@ -70,6 +70,8 @@ class OrchestratorAgent(BaseAgent):
 
     async def run(self, ctx: AgentContext, exif: ExifMetadata) -> InvestigationState:
         ctx.state.status = "running"
+        start_cycle = 2 if ctx.state.predefined_area is not None else 1
+        ctx.state.current_cycle = start_cycle
         if ctx.state.config.time_budget_seconds is not None and ctx.deadline_monotonic is None:
             ctx.deadline_monotonic = time.monotonic() + float(ctx.state.config.time_budget_seconds)
         try:
@@ -79,6 +81,7 @@ class OrchestratorAgent(BaseAgent):
             routing_plan = await ctx.gateway.probe_and_rank_keys(
                 config=ctx.state.config,
                 api_keys=ctx.api_keys,
+                openrouter_api_keys=ctx.openrouter_api_keys,
                 deadline_monotonic=ctx.deadline_monotonic,
             )
             ctx.check_cancelled()
@@ -108,8 +111,10 @@ class OrchestratorAgent(BaseAgent):
             ctx.check_cancelled()
 
             # ÉTAPE 2 & 3 : Boucle Macro -> Micro + Vérification visuelle active
-            max_cycles = ctx.state.config.max_cycles
-            for cycle in range(1, max_cycles + 1):
+            # En Recherche Spécifique (Région ou Ville prédéfinie), démarre directement au Cycle 2 !
+            cycles_to_run = max(1, ctx.state.config.max_cycles)
+            end_cycle = start_cycle + cycles_to_run - 1
+            for cycle in range(start_cycle, end_cycle + 1):
                 ctx.state.current_cycle = cycle
                 ctx.check_cancelled()
 
@@ -144,7 +149,7 @@ class OrchestratorAgent(BaseAgent):
                     break
 
                 should_refine = (
-                    cycle < max_cycles
+                    cycle < end_cycle
                     and (
                         (any_street_coverage and best_visual_score < VISUAL_CONFIRMATION_THRESHOLD)
                         or (not any_street_coverage and best_prior_conf < PRIOR_CONFIDENCE_NO_COVERAGE_THRESHOLD)
@@ -331,7 +336,9 @@ class OrchestratorAgent(BaseAgent):
             system_instruction=build_critique_system_instruction(),
             thinking_level=thinking,
             api_keys=ctx.api_keys,
-            timeout_override_s=ctx.call_timeout_seconds(floor_s=40.0, ceiling_s=80.0),
+            openrouter_api_keys=ctx.openrouter_api_keys,
+            timeout_override_s=ctx.call_timeout_seconds(floor_s=25.0, ceiling_s=45.0),
+            deadline_monotonic=ctx.sub_deadline(45.0, reserve_s=5.0),
             handoff_context=ctx.build_handoff_context(),
             on_model_switch=ctx.make_model_switch_callback(self.name),
         )
@@ -415,8 +422,9 @@ class OrchestratorAgent(BaseAgent):
                     system_instruction=build_verdict_system_instruction(),
                     thinking_level="low",
                     api_keys=ctx.api_keys,
+                    openrouter_api_keys=ctx.openrouter_api_keys,
                     timeout_override_s=ctx.call_timeout_seconds(floor_s=8.0, ceiling_s=22.0, reserve_s=1.0),
-                    deadline_monotonic=ctx.sub_deadline(22.0, reserve_s=0.5),
+                    deadline_monotonic=ctx.sub_deadline(22.0, reserve_s=0.5, libre_max_s=35.0),
                     handoff_context=ctx.build_handoff_context(),
                     on_model_switch=None,
                 )

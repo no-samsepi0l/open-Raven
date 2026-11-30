@@ -108,9 +108,14 @@ export function LiveAgentFeed({
             "429_key_rotated": "Quota 429 → bascule horizontale sur la clé suivante (même modèle)",
             "429_model_tier_downgrade": "Plus de clé disponible sur ce modèle → palier inférieur",
             "429_daily_quota_exhausted": "Quota journalier 429 atteint → palier inférieur",
-            timeout_temporary_fallback: "Timeout → relais ponctuel (quota modèle préservé)",
+            "503_key_rotated": "Surcharge 503 → bascule horizontale sur la clé suivante (même modèle)",
+            "503_model_overloaded_skip": "Surcharge serveur 503 persistante → pause 60s et relais vers palier sain",
+            "503_hedged_race_winner": "Course anti-503 → relais parallèle plus rapide retenu",
+            timeout_temporary_fallback: "Timeout → saut direct au modèle suivant (quota clé préservé)",
             empty_response_fallback: "Réponse vide → bascule sur le relais suivant",
             circuit_breaker_relay: "Modèle en cooldown quota → relais actif",
+            http_402_insufficient_credits: "Crédit OpenRouter insuffisant (402) → bascule vers modèle Vision gratuit (:free)",
+            http_404_key_or_model_error: "Modèle indisponible (404) → bascule vers le relais suivant",
           };
           const reasonText = reasonLabels[rawReason] ?? rawReason;
           return (

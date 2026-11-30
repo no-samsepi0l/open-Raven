@@ -10,31 +10,47 @@ from typing import Literal
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
-from backend.agents.base import AgentContext, ToolBundle
+from backend.agents.base import AgentContext, ExtraQueryImage, ToolBundle
 from backend.agents.orchestrator import OrchestratorAgent
 from backend.core.config import Settings, get_settings
 from backend.core.gemini_client import GeminiGateway
 from backend.core.model_registry import build_models_response
+from backend.core.openrouter_client import (
+    DEFAULT_OPENROUTER_FREE_FALLBACKS,
+    fetch_openrouter_vision_models,
+    get_cached_openrouter_vision_models,
+    is_openrouter_model,
+)
 from backend.core.session_store import SessionStore
 from backend.providers.aggregator import StreetImageryAggregator
 from backend.providers.factory import build_default_imagery_aggregator
 from backend.schemas.investigation import (
+    AdditionalPhotoItem,
     ExcludedLocation,
     FinalVerdict,
+    GeoZone,
     InvestigationStartResponse,
     InvestigationState,
+    PhotoProximityRelation,
+    PredefinedSearchArea,
 )
 from backend.schemas.models import (
     DrilldownRequest,
+    ExtraPhotoProximityRequest,
     FinalizeRequest,
+    GeoAreaOption,
+    GeoAreaPointResponse,
+    GeoAreaSearchResponse,
     ModelConfigOverride,
     ModelsResponse,
     ProvidersStatusResponse,
     ProviderStatusItem,
     ReverseSampleDecisionRequest,
 )
+from backend.tools.admin_boundaries import resolve_area_at_point, search_admin_areas
 from backend.tools.external_links import build_verification_links
 from backend.tools.image_utils import prepare_investigation_image
+from backend.tools.local_vision_vpr import get_local_vision_status
 from backend.tools.osm_geospatial import geocode_osm
 from backend.tools.tool_registry import build_default_tool_bundle
 
@@ -50,6 +66,14 @@ def _format_markdown_report(state: InvestigationState) -> str:
         f"- **Statut :** `{state.status}`",
         f"- **Modèle principal :** `{state.active_reasoning_model}` (thinking: `{state.config.thinking_level}`)",
         f"- **Cycles exécutés :** `{state.current_cycle}/{state.config.max_cycles}`",
+        *(
+            [
+                f"- **Zone prédéfinie (Recherche spécifique) :** `{state.predefined_area.label}` "
+                f"(`{state.predefined_area.area_type}`, rayon ±{state.predefined_area.radius_m / 1000.0:.1f} km)"
+            ]
+            if state.predefined_area
+            else []
+        ),
         "",
     ]
     if state.verdict:
@@ -175,11 +199,23 @@ def create_api_router(
             "version": "0.1.0",
             "uptime_s": round(time.monotonic() - _START_TIME, 1),
             "gemini_configured": cfg.has_gemini_key,
+            "openrouter_configured": cfg.has_openrouter_key,
         }
 
     @router.get("/models", response_model=ModelsResponse)
     async def list_models() -> ModelsResponse:
-        return build_models_response(cfg)
+        return build_models_response(cfg, extra_openrouter_models=get_cached_openrouter_vision_models())
+
+    @router.get("/openrouter/models", response_model=ModelsResponse)
+    async def list_openrouter_models(
+        refresh: bool = Query(default=False),
+    ) -> ModelsResponse:
+        """Découvre en direct les modèles Vision multimodaux (:free & frontier) actifs sur OpenRouter."""
+        live_models = await fetch_openrouter_vision_models(
+            force_refresh=refresh,
+            http_client=gw._openrouter_http_client,  # noqa: SLF001
+        )
+        return build_models_response(cfg, extra_openrouter_models=live_models)
 
     @router.get("/providers/status", response_model=ProvidersStatusResponse)
     async def providers_status() -> ProvidersStatusResponse:
@@ -188,17 +224,34 @@ def create_api_router(
         has_osm_tool = "run_overpass_ql" in tools.handlers
 
         key_count = len(cfg.all_gemini_api_keys)
+        or_key_count = len(cfg.all_openrouter_api_keys)
         items = [
             ProviderStatusItem(
                 id="gemini",
                 name="Gemini API",
-                status="ready" if cfg.has_gemini_key else "error",
+                status="ready" if cfg.has_gemini_key else ("disabled" if cfg.has_openrouter_key else "error"),
                 requires_key=True,
                 configured=cfg.has_gemini_key,
                 detail=(
                     f"Actif ({key_count} clé{'s' if key_count > 1 else ''} · {cfg.gemini_reasoning_model} / fallback {cfg.gemini_fallback_model})"
                     if cfg.has_gemini_key
-                    else "GEMINI_API_KEY non configurée dans .env"
+                    else (
+                        "Non configuré (OpenRouter actif comme fournisseur principal)"
+                        if cfg.has_openrouter_key
+                        else "GEMINI_API_KEY non configurée dans .env"
+                    )
+                ),
+            ),
+            ProviderStatusItem(
+                id="openrouter",
+                name="OpenRouter Vision",
+                status="ready" if cfg.has_openrouter_key else "disabled",
+                requires_key=True,
+                configured=cfg.has_openrouter_key,
+                detail=(
+                    f"Actif ({or_key_count} clé{'s' if or_key_count > 1 else ''} · modèles Vision :free & frontier, 0 erreur 503 Google)"
+                    if cfg.has_openrouter_key
+                    else "Optionnel : ajoutez une clé OpenRouter (.env ou Paramètres IA) pour les modèles Vision gratuits & frontier"
                 ),
             ),
             ProviderStatusItem(
@@ -255,8 +308,60 @@ def create_api_router(
                 configured="wikimedia" in active_img,
                 detail="Actif (0 clé)" if "wikimedia" in active_img else "Connecteur prévu Phase 2",
             ),
+            (
+                lambda lv: ProviderStatusItem(
+                    id="local_pytorch_vpr",
+                    name="PyTorch VPR + LightGlue",
+                    status="ready" if lv["available"] else "disabled",
+                    requires_key=False,
+                    configured=bool(lv["available"]),
+                    detail=(
+                        f"Actif local CPU ({lv['cpu_threads']} threads · EigenPlaces VPR + DISK/LightGlue + MAGSAC)"
+                        if lv["available"]
+                        else "Optionnel non installé (pip install -e '.[vision]')"
+                    ),
+                )
+            )(get_local_vision_status()),
         ]
         return ProvidersStatusResponse(providers=items)
+
+    @router.get("/geo/search-areas", response_model=GeoAreaSearchResponse)
+    async def geo_search_areas(
+        q: str = Query(min_length=2, max_length=120),
+        scope: Literal["all", "region", "city"] = Query(default="all"),
+        limit: int = Query(default=6, ge=1, le=10),
+    ) -> GeoAreaSearchResponse:
+        """Recherche une région ou une ville avec son polygone administratif GeoJSON pour la Recherche Spécifique."""
+        raw_areas = await search_admin_areas(
+            q,
+            scope=scope,
+            limit=limit,
+            user_agent=cfg.http_user_agent,
+        )
+        return GeoAreaSearchResponse(
+            query=q,
+            scope=scope,
+            areas=[GeoAreaOption.model_validate(a) for a in raw_areas],
+        )
+
+    @router.get("/geo/area-at", response_model=GeoAreaPointResponse)
+    async def geo_area_at(
+        lat: float = Query(ge=-85.0, le=85.0),
+        lng: float = Query(ge=-180.0, le=180.0),
+        scope: Literal["region", "city"] = Query(default="region"),
+        zoom: float = Query(default=5.0, ge=0.0, le=22.0),
+    ) -> GeoAreaPointResponse:
+        """Résout la région ou la ville sous le curseur de la carte (surbrillance au survol)."""
+        raw_area = await resolve_area_at_point(
+            lat,
+            lng,
+            scope=scope,
+            map_zoom=zoom,
+            user_agent=cfg.http_user_agent,
+        )
+        return GeoAreaPointResponse(
+            area=GeoAreaOption.model_validate(raw_area) if raw_area is not None else None
+        )
 
     @router.post(
         "/investigate",
@@ -266,6 +371,9 @@ def create_api_router(
     async def start_investigation(
         image: UploadFile = File(...),
         model_config_raw: str | None = Form(default=None, alias="model_config"),
+        extra_images: list[UploadFile] | None = File(default=None),
+        extra_proximities_raw: str | None = Form(default=None, alias="extra_proximities"),
+        predefined_area_raw: str | None = Form(default=None, alias="predefined_area"),
     ) -> InvestigationStartResponse:
         override: ModelConfigOverride | None = None
         if model_config_raw and model_config_raw.strip():
@@ -277,11 +385,28 @@ def create_api_router(
                     detail=f"model_config JSON invalide : {exc}",
                 ) from exc
 
+        predefined_area: PredefinedSearchArea | None = None
+        if predefined_area_raw and predefined_area_raw.strip():
+            try:
+                predefined_area = PredefinedSearchArea.model_validate(json.loads(predefined_area_raw))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"predefined_area JSON invalide : {exc}",
+                ) from exc
+
         extra_keys = [k.strip() for k in (override.api_keys or []) if k and k.strip()] if override else []
-        if not cfg.has_gemini_key and not extra_keys and gw._injected_clients is None:  # noqa: SLF001
+        extra_or_keys = (
+            [k.strip() for k in (override.openrouter_api_keys or []) if k and k.strip()]
+            if override
+            else []
+        )
+        has_gemini_any = cfg.has_gemini_key or bool(extra_keys) or gw._injected_clients is not None  # noqa: SLF001
+        has_or_any = cfg.has_openrouter_key or bool(extra_or_keys)
+        if not has_gemini_any and not has_or_any:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Aucune clé API Gemini configurée (.env ou Paramètres IA).",
+                detail="Aucune clé API Gemini ni OpenRouter configurée (.env ou Paramètres IA).",
             )
 
         raw_bytes = await image.read()
@@ -314,6 +439,68 @@ def create_api_router(
             gemini_jpeg_bytes=prepared.gemini_jpeg_bytes,
         )
         session.api_keys = extra_keys
+        session.openrouter_api_keys = extra_or_keys
+        if not has_gemini_any and has_or_any and not is_openrouter_model(session.state.active_reasoning_model):
+            session.state.active_reasoning_model = f"{DEFAULT_OPENROUTER_FREE_FALLBACKS[0]} (OpenRouter)"
+        elif is_openrouter_model(session.state.active_reasoning_model):
+            session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (OpenRouter)"
+        session.state.predefined_area = predefined_area
+
+        initial_focus_constraint: dict[str, object] | None = None
+        if predefined_area is not None:
+            # Une Recherche Spécifique (Région ou Ville prédéfinie) démarre directement au Cycle 2
+            # (Quartier / Zone + intersection spatiale Venn dans la zone choisie), le Cycle 1 étant déjà établi !
+            session.state.current_cycle = 2
+            session.state.zone_history.append(
+                GeoZone(
+                    level="city" if predefined_area.area_type == "city" else "region",
+                    label=predefined_area.label,
+                    center_lat=predefined_area.lat,
+                    center_lng=predefined_area.lng,
+                    radius_km=max(0.5, round(predefined_area.radius_m / 1000.0, 2)),
+                )
+            )
+            initial_focus_constraint = {
+                "target_stage": "district",
+                "focus_label": predefined_area.label,
+                "focus_lat": predefined_area.lat,
+                "focus_lng": predefined_area.lng,
+                "focus_radius_m": predefined_area.radius_m,
+                "predefined_area_type": predefined_area.area_type,
+                "predefined_bbox": predefined_area.bbox,
+            }
+
+        # Enregistre les éventuelles photos supplémentaires envoyées dès le Cycle 1 (max 4)
+        parsed_proximities: list[str] = []
+        if extra_proximities_raw and extra_proximities_raw.strip():
+            try:
+                raw_prox = json.loads(extra_proximities_raw)
+                if isinstance(raw_prox, list):
+                    parsed_proximities = [str(p) for p in raw_prox]
+            except Exception:
+                parsed_proximities = []
+
+        additional_ctx_images: list[ExtraQueryImage] = []
+        for idx_ex, ex_upload in enumerate((extra_images or [])[:4]):
+            ex_bytes = await ex_upload.read()
+            if not ex_bytes or len(ex_bytes) > max_bytes:
+                continue
+            try:
+                ex_prep = await asyncio.to_thread(prepare_investigation_image, ex_bytes)
+            except Exception:
+                continue
+            raw_p = parsed_proximities[idx_ex] if idx_ex < len(parsed_proximities) else "within_500m"
+            prox: PhotoProximityRelation = "exact_spot" if raw_p == "exact_spot" else "within_500m"
+            ex_item = store.add_additional_photo(
+                session.state.investigation_id,
+                filename=ex_upload.filename or f"extra_{idx_ex + 2}.jpg",
+                proximity=prox,
+                original_bytes=ex_prep.original_bytes,
+                original_media_type=ex_prep.original_media_type,
+                gemini_jpeg_bytes=ex_prep.gemini_jpeg_bytes,
+                exif=ex_prep.exif,
+            )
+            additional_ctx_images.append(ExtraQueryImage(item=ex_item, gemini_bytes=ex_prep.gemini_jpeg_bytes))
 
         agent_ctx = AgentContext(
             state=session.state,
@@ -321,12 +508,15 @@ def create_api_router(
             gateway=gw,
             gemini_image_bytes=prepared.gemini_jpeg_bytes,
             full_res_image_bytes=prepared.original_bytes,
+            additional_images=additional_ctx_images,
             imagery_aggregator=aggregator,
             session_store=store,
             tool_bundle=tools,
             cancel_event=session.cancel_event,
             http_user_agent=cfg.http_user_agent,
             api_keys=extra_keys,
+            openrouter_api_keys=extra_or_keys,
+            focus_constraint=initial_focus_constraint,
             executed_web_queries=session.executed_web_queries,
         )
 
@@ -416,7 +606,12 @@ def create_api_router(
 
         ov = payload.model_config_override or ModelConfigOverride()
         extra_keys = [k.strip() for k in (ov.api_keys or []) if k and k.strip()] or session.api_keys
+        extra_or_keys = (
+            [k.strip() for k in (ov.openrouter_api_keys or []) if k and k.strip()]
+            or session.openrouter_api_keys
+        )
         session.api_keys = extra_keys
+        session.openrouter_api_keys = extra_or_keys
         session.state.is_final_locked = False
 
         # Mode "Refaire ce cycle en excluant les faux résultats"
@@ -463,21 +658,39 @@ def create_api_router(
             }
         elif payload.mode == "retry_exclude":
             focus_constraint = {"target_stage": payload.target_stage}
+            if session.state.predefined_area is not None:
+                pa = session.state.predefined_area
+                focus_constraint.update(
+                    {
+                        "focus_label": pa.label,
+                        "focus_lat": pa.lat,
+                        "focus_lng": pa.lng,
+                        "focus_radius_m": pa.radius_m,
+                        "predefined_area_type": pa.area_type,
+                        "predefined_bbox": pa.bbox,
+                    }
+                )
 
         gemini_bytes = session.gemini_image_path.read_bytes()
         full_bytes = session.original_image_path.read_bytes() if session.original_image_path.is_file() else None
+        extra_loaded = [
+            ExtraQueryImage(item=ex_item, gemini_bytes=ex_gbytes)
+            for ex_item, ex_gbytes in store.load_additional_gemini_images(investigation_id)
+        ]
         agent_ctx = AgentContext(
             state=session.state,
             event_bus=session.event_bus,
             gateway=gw,
             gemini_image_bytes=gemini_bytes,
             full_res_image_bytes=full_bytes,
+            additional_images=extra_loaded,
             imagery_aggregator=aggregator,
             session_store=store,
             tool_bundle=tools,
             cancel_event=session.cancel_event,
             http_user_agent=cfg.http_user_agent,
             api_keys=extra_keys,
+            openrouter_api_keys=extra_or_keys,
             focus_constraint=focus_constraint,
             executed_web_queries=session.executed_web_queries,
         )
@@ -530,6 +743,68 @@ def create_api_router(
 
         return session.state
 
+    @router.post(
+        "/investigations/{investigation_id}/extra-photos",
+        response_model=AdditionalPhotoItem,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def add_extra_photo(
+        investigation_id: str,
+        image: UploadFile = File(...),
+        proximity: PhotoProximityRelation = Form(default="within_500m"),
+    ) -> AdditionalPhotoItem:
+        """Ajoute une photo supplémentaire (même endroit pile ou < 500 m) en cours d'enquête."""
+        session = store.get(investigation_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+        if len(session.state.additional_photos) >= 4:
+            raise HTTPException(status_code=400, detail="Maximum 4 photos supplémentaires par enquête.")
+
+        raw_bytes = await image.read()
+        max_bytes = cfg.max_upload_mb * 1024 * 1024
+        if not raw_bytes or len(raw_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Image vide ou trop volumineuse (max {cfg.max_upload_mb} Mo).",
+            )
+        try:
+            prepared = await asyncio.to_thread(prepare_investigation_image, raw_bytes)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Image invalide ou illisible : {exc}") from exc
+
+        return store.add_additional_photo(
+            investigation_id,
+            filename=image.filename or "extra.jpg",
+            proximity=proximity,
+            original_bytes=prepared.original_bytes,
+            original_media_type=prepared.original_media_type,
+            gemini_jpeg_bytes=prepared.gemini_jpeg_bytes,
+            exif=prepared.exif,
+        )
+
+    @router.patch(
+        "/investigations/{investigation_id}/extra-photos/{photo_id}",
+        response_model=AdditionalPhotoItem,
+    )
+    async def update_extra_photo_proximity(
+        investigation_id: str,
+        photo_id: str,
+        payload: ExtraPhotoProximityRequest,
+    ) -> AdditionalPhotoItem:
+        """Change la relation de proximité ('exact_spot' vs 'within_500m') d'une photo supplémentaire."""
+        updated = store.update_additional_photo_proximity(investigation_id, photo_id, payload.proximity)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Enquête ou photo supplémentaire introuvable.")
+        return updated
+
+    @router.delete("/investigations/{investigation_id}/extra-photos/{photo_id}")
+    async def delete_extra_photo(investigation_id: str, photo_id: str) -> dict[str, object]:
+        """Supprime une photo supplémentaire de la session."""
+        removed = store.remove_additional_photo(investigation_id, photo_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Enquête ou photo supplémentaire introuvable.")
+        return {"removed": True, "photo_id": photo_id}
+
     @router.post("/investigations/{investigation_id}/rollback-cycle", response_model=InvestigationState)
     async def rollback_investigation_cycle(investigation_id: str) -> InvestigationState:
         """Revient proprement d'un cycle en arrière (ex. Cycle 3 -> Cycle 2 ou Cycle 2 -> Cycle 1)."""
@@ -541,13 +816,14 @@ def create_api_router(
                 status_code=409,
                 detail="Impossible de revenir en arrière pendant qu'un cycle est en cours d'exécution.",
             )
-        if session.state.current_cycle <= 1:
+        min_cycle = 2 if session.state.predefined_area is not None else 1
+        if session.state.current_cycle <= min_cycle:
             raise HTTPException(
                 status_code=400,
-                detail="Vous êtes déjà au Cycle 1 (aucun cycle précédent disponible).",
+                detail=f"Vous êtes déjà au Cycle {min_cycle} (cycle initial de cette enquête).",
             )
 
-        target_cycle = max(1, session.state.current_cycle - 1)
+        target_cycle = max(min_cycle, session.state.current_cycle - 1)
         state = session.state
         state.candidates = [c for c in state.candidates if c.cycle <= target_cycle]
         state.verifications = [v for v in state.verifications if v.cycle <= target_cycle]

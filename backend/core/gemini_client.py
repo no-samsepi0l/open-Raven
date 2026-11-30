@@ -1,4 +1,4 @@
-"""Passerelle asynchrone Gemini (google-genai) : multi-clés API, rate-limit, backoff 429, timeout et fallback."""
+"""Passerelle asynchrone hybride Gemini + OpenRouter Vision : multi-clés API, rate-limit, backoff 429, timeout et fallback."""
 
 from __future__ import annotations
 
@@ -10,15 +10,40 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, TypeVar
 
+import httpx
+try:
+    import httpx2 as _httpx2  # backend HTTP natif de google-genai >= 3.x
+except ImportError:  # pragma: no cover
+    _httpx2 = None
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel
 
+_TIMEOUT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    (asyncio.TimeoutError, httpx.TimeoutException, _httpx2.TimeoutException)
+    if _httpx2 is not None
+    else (asyncio.TimeoutError, httpx.TimeoutException)
+)
+_TRANSPORT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    (httpx.TransportError, _httpx2.TransportError)
+    if _httpx2 is not None
+    else (httpx.TransportError,)
+)
+
 from backend.core.config import Settings, get_settings
 from backend.core.model_registry import clamp_thinking_level, get_model_spec
+from backend.core.openrouter_client import (
+    DEFAULT_OPENROUTER_FREE_FALLBACKS,
+    OpenRouterAPIError,
+    call_openrouter_chat,
+    convert_gemini_contents_to_messages,
+    convert_gemini_tools_to_openai,
+    is_openrouter_model,
+)
 from backend.core.rate_limiter import ModelCircuitBreaker, SlidingWindowRateLimiter
 from backend.schemas.models import ResolvedModelConfig, ThinkingLevel
 
@@ -71,6 +96,7 @@ class KeyRoutingPlan:
     pool_signature: tuple[tuple[int, int], ...]
     model_chain: list[str]
     entries: list[KeyProbeEntry]
+    overloaded_models: set[str] = field(default_factory=set)
     probed_at_monotonic: float = field(default_factory=time.monotonic)
 
     def describe_french(self) -> str:
@@ -82,7 +108,10 @@ class KeyRoutingPlan:
                 parts.append(f"Clé #{entry.key_index} → {entry.best_model} ({int(round(entry.latency_ms))}ms)")
             else:
                 parts.append(f"Clé #{entry.key_index} (quota épuisé)")
-        return " · ".join(parts)
+        summary = " · ".join(parts)
+        if self.overloaded_models:
+            summary += f" | 503 écartés : {', '.join(sorted(self.overloaded_models))}"
+        return summary
 
 
 _THINKING_STEP_ORDER: tuple[ThinkingLevel, ...] = ("low", "medium", "high", "xhigh")
@@ -120,19 +149,27 @@ def _extract_http_status(exc: Exception) -> int | None:
 
 
 def _is_daily_quota_error(exc: Exception) -> bool:
+    """
+    Détecte UNIQUEMENT un vrai quota journalier (RPD) ou `limit: 0`.
+    Ne doit JAMAIS matcher `"quota exceeded for metric"` qui apparaît sur TOUTES les erreurs
+    RPM/TPM par minute de Google (sinon une simple limite 5 RPM bannit la clé 15 minutes !).
+    """
     text = str(exc).lower()
     markers = (
         "perday",
         "per_day",
         "daily",
         "requestsperday",
+        "requests_per_day",
         "limit: 0",
-        "quota exceeded for metric",
     )
     return any(m in text for m in markers)
 
 
 def _extract_retry_after(exc: Exception) -> float | None:
+    direct = getattr(exc, "retry_after", None)
+    if isinstance(direct, (int, float)) and direct > 0:
+        return min(62.0, float(direct))
     text = str(exc)
     match = re.search(
         r"(?:retry(?:\s+in|\s+after|delay)?['\"\s:=]+)(\d+(?:\.\d+)?)\s*s",
@@ -209,6 +246,68 @@ def _describe_empty_response(response: Any) -> str:
     return ", ".join(details) if details else "empty_payload"
 
 
+def _sanitize_contents_for_gemini(contents: Any) -> Any:
+    """
+    Protège Gemini contre l'erreur HTTP 400 `Function call is missing a thought_signature in functionCall parts`
+    lorsqu'une boucle d'outils a démarré sur OpenRouter (qui ne produit pas de `thought_signature` Google)
+    puis bascule vers la chaîne horizontale Gemini en cours de conversation.
+    """
+    if not isinstance(contents, list):
+        return contents
+
+    has_unsigned_fc = False
+    for item in contents:
+        parts = getattr(item, "parts", None)
+        if not parts:
+            continue
+        for p in parts:
+            if getattr(p, "function_call", None) is not None and not getattr(p, "thought_signature", None):
+                has_unsigned_fc = True
+                break
+        if has_unsigned_fc:
+            break
+
+    if not has_unsigned_fc:
+        return contents
+
+    cleaned: list[Any] = []
+    tool_trace_lines: list[str] = []
+
+    for item in contents:
+        parts = getattr(item, "parts", None)
+        role = getattr(item, "role", None)
+        if parts is None or not isinstance(role, str):
+            cleaned.append(item)
+            continue
+
+        kept_parts: list[Any] = []
+        for p in parts:
+            fc = getattr(p, "function_call", None)
+            if fc is not None and getattr(fc, "name", None):
+                args_str = json.dumps(getattr(fc, "args", None) or {}, ensure_ascii=False, default=str)
+                tool_trace_lines.append(f"- Appel outil déjà exécuté : `{fc.name}({args_str[:500]})`")
+                continue
+            fr = getattr(p, "function_response", None)
+            if fr is not None and getattr(fr, "name", None):
+                resp_str = json.dumps(getattr(fr, "response", None) or {}, ensure_ascii=False, default=str)
+                tool_trace_lines.append(f"- Résultat outil `{fr.name}` : {resp_str[:1800]}")
+                continue
+            kept_parts.append(p)
+
+        if kept_parts:
+            cleaned.append(types.Content(role=role, parts=kept_parts))
+
+    if tool_trace_lines:
+        summary_text = (
+            "=== CONTINUITÉ MULTI-PROVIDER : OUTILS DÉJÀ EXÉCUTÉS ===\n"
+            + "\n".join(tool_trace_lines)
+            + "\nPoursuis directement à partir de ces résultats déjà obtenus sans répéter ces appels."
+        )
+        cleaned.append(types.Content(role="user", parts=[types.Part.from_text(text=summary_text)]))
+
+    return cleaned
+
+
 class GeminiGateway:
     """Point d'entrée unique vers Gemini : sondage parallèle multi-clés, descente horizontale par modèle, timeout strict."""
 
@@ -218,36 +317,81 @@ class GeminiGateway:
         *,
         client: Any | None = None,
         clients_pool: list[Any] | None = None,
+        openrouter_http_client: httpx.AsyncClient | None = None,
         max_retries_per_model: int = 2,
         base_backoff_seconds: float = 2.0,
         call_timeout_seconds: float = DEFAULT_CALL_TIMEOUT_SECONDS,
         enable_key_probing: bool | None = None,
+        hedge_delay_seconds: float = 7.5,
     ) -> None:
         self._settings = settings or get_settings()
         self._injected_clients: list[Any] | None = (
             list(clients_pool) if clients_pool is not None else ([client] if client is not None else None)
         )
+        self._openrouter_http_client: httpx.AsyncClient | None = openrouter_http_client
         self._clients_by_key: dict[str, Any] = {}
         self._semaphore = asyncio.Semaphore(self._settings.max_concurrent_gemini)
         self._min_spacing = 0.0 if self._injected_clients is not None else 2.2
+        self._global_spacing_limiter = SlidingWindowRateLimiter(
+            rpm=60,
+            min_interval_seconds=0.0 if self._injected_clients is not None else 0.75,
+        )
         self._rpm_limiter = SlidingWindowRateLimiter(
             rpm=self._settings.rate_limit_rpm,
             min_interval_seconds=self._min_spacing,
         )
         self._rpm_limiters_by_key: dict[int, SlidingWindowRateLimiter] = {}
+        self._openrouter_rpm_limiters_by_key: dict[int, SlidingWindowRateLimiter] = {}
         self._circuit_breaker = ModelCircuitBreaker()
+        self._model_overload_strikes: dict[str, int] = {}
         self._routing_plans: dict[tuple[tuple[int, int], ...], KeyRoutingPlan] = {}
-        self._enable_key_probing = (
-            (self._injected_clients is None) if enable_key_probing is None else enable_key_probing
-        )
+        # Désactivé par défaut en production : le sondage en rafale consommait du RPD précieux
+        # sur Hydrogen et bannissait les modèles thinking dès qu'un cold-start dépassait 5-7s.
+        self._enable_key_probing = bool(enable_key_probing)
         self._grounding_quota_unavailable = False
         self._max_retries = max_retries_per_model
         self._base_backoff = base_backoff_seconds
         self._call_timeout = call_timeout_seconds
+        self._hedge_delay = max(0.02, float(hedge_delay_seconds))
 
     @property
     def circuit_breaker(self) -> ModelCircuitBreaker:
         return self._circuit_breaker
+
+    @staticmethod
+    def _model_overload_cb_key(model_id: str) -> str:
+        return f"model_overload:{model_id}"
+
+    def _is_model_overloaded(self, model_id: str) -> bool:
+        return self._circuit_breaker.is_open(self._model_overload_cb_key(model_id))
+
+    def _trip_model_overload(
+        self,
+        model_id: str,
+        *,
+        reason: str,
+        base_cooldown_s: float = 60.0,
+    ) -> float:
+        """
+        Applique un cooldown modéré (60s -> max 120s, jamais 4-7 min) lorsqu'un modèle
+        renvoie 503 de manière répétée sur plusieurs projets/clés distincts (ou 600s sur HTTP 404).
+        """
+        strikes = self._model_overload_strikes.get(model_id, 0) + 1
+        self._model_overload_strikes[model_id] = strikes
+        cap = max(base_cooldown_s, 120.0)
+        cooldown = base_cooldown_s if strikes == 1 else min(cap, base_cooldown_s * 1.5)
+        self._circuit_breaker.trip(self._model_overload_cb_key(model_id), cooldown_seconds=cooldown, reason=reason)
+        logger.warning(
+            "Cooldown modèle %s (%s, incident #%d) -> pause %.0fs",
+            model_id,
+            reason,
+            strikes,
+            cooldown,
+        )
+        return cooldown
+
+    def _clear_model_overload(self, model_id: str) -> None:
+        self._model_overload_strikes.pop(model_id, None)
 
     def _get_key_rpm_limiter(self, key_index: int) -> SlidingWindowRateLimiter:
         limiter = self._rpm_limiters_by_key.get(key_index)
@@ -258,6 +402,23 @@ class GeminiGateway:
             )
             self._rpm_limiters_by_key[key_index] = limiter
         return limiter
+
+    def _get_openrouter_rpm_limiter(self, key_index: int) -> SlidingWindowRateLimiter:
+        limiter = self._openrouter_rpm_limiters_by_key.get(key_index)
+        if limiter is None:
+            min_gap = 0.0 if (self._injected_clients is not None or self._openrouter_http_client is not None) else 1.2
+            limiter = SlidingWindowRateLimiter(rpm=18, min_interval_seconds=min_gap)
+            self._openrouter_rpm_limiters_by_key[key_index] = limiter
+        return limiter
+
+    def _resolve_openrouter_key_pool(self, override_openrouter_keys: list[str] | None = None) -> list[tuple[int, str]]:
+        """Retourne [(key_index_1based, api_key), ...] pour OpenRouter sans jamais logger les secrets."""
+        merged: list[str] = []
+        for raw in list(override_openrouter_keys or []) + self._settings.all_openrouter_api_keys:
+            k = raw.strip()
+            if k and k != "your_openrouter_api_key_here" and k not in merged:
+                merged.append(k)
+        return [(idx, key) for idx, key in enumerate(merged, start=1)]
 
     @staticmethod
     def _pool_signature(pool: list[tuple[int, Any]]) -> tuple[tuple[int, int], ...]:
@@ -276,30 +437,71 @@ class GeminiGateway:
         *,
         config: ResolvedModelConfig,
         api_keys: list[str] | None = None,
+        openrouter_api_keys: list[str] | None = None,
         deadline_monotonic: float | None = None,
-        probe_timeout_s: float = 8.0,
+        probe_timeout_s: float = 7.0,
     ) -> KeyRoutingPlan | None:
         """
-        Sondage parallèle par paliers au début de chaque nouvelle analyse photo :
-          1. Envoie en simultané une micro-requête avec le modèle le plus fort (`reasoning_model`, ex. Hydrogen)
-             à TOUTES les clés API. Les clés qui répondent sont classées en tête (les plus rapides d'abord)
-             et immédiatement sorties du sondage (pas besoin de tester les sous-modèles sur ces clés !).
-          2. Pour les clés restantes uniquement, passe au sous-modèle suivant (`3.8-flash`, `3.7-flash`, ...)
-             en simultané, en court-circuitant chaque clé dès qu'elle répond.
-          3. Réinitialise les cooldowns obsolètes d'anciennes enquêtes puis enregistre le plan ciblé
-             qui sera réutilisé sans re-sondage durant tous les cycles (1, 2, 3...) de cette photo.
+        Sondage parallèle par paliers au début de chaque nouvelle analyse photo (uniquement sur les clés Gemini —
+        ne consomme JAMAIS le quota journalier gratuit OpenRouter avec des requêtes de sondage 'OK') :
+          1. Si le modèle principal est un modèle OpenRouter ou s'il n'y a aucune clé Gemini, retourne None en 0 ms.
+          2. Envoie en simultané une micro-requête avec le modèle Gemini principal à TOUTES les clés Gemini.
+          3. Si une clé OpenRouter est aussi configurée en relais, limite le sondage Gemini aux modèles forts
+             (ex. Hydrogen + 3.8-Flash) pour sauter en 0 ms vers OpenRouter Vision si Google est en 503 !
         """
         if not self._enable_key_probing:
             return None
 
-        pool = self._resolve_client_pool(api_keys)
-        chain = self._build_fallback_chain(config, role="reasoning")
+        if is_openrouter_model(config.reasoning_model):
+            return None
+
+        try:
+            pool = self._resolve_client_pool(api_keys)
+        except GeminiConfigError:
+            return None
+        if not pool:
+            return None
+
+        or_pool = self._resolve_openrouter_key_pool(openrouter_api_keys)
+        has_or = bool(or_pool)
+        full_chain = self._build_fallback_chain(
+            config,
+            role="reasoning",
+            has_gemini_keys=True,
+            has_openrouter_keys=has_or,
+        )
+        # Ne sonde QUE les modèles Gemini (jamais OpenRouter) ; si OpenRouter est configuré en relais,
+        # inutile de sonder les petits Flash/Lite Google : on vérifie uniquement les modèles forts Google avant OpenRouter.
+        if has_or:
+            chain: list[str] = []
+            for m in full_chain:
+                if is_openrouter_model(m):
+                    break
+                chain.append(m)
+            if not chain:
+                return None
+        else:
+            chain = [m for m in full_chain if not is_openrouter_model(m)]
+            if not chain:
+                return None
+
         signature = self._pool_signature(pool)
 
-        # Nouvelle analyse photo : purge les anciens cooldowns des clés sondées pour repartir d'un état frais
-        for k_idx, _ in pool:
-            for model_id in chain:
-                self._circuit_breaker.reset(f"{model_id}@key{k_idx}")
+        # Nouvelle analyse photo : purge les anciens cooldowns pour réévaluer l'état réel de Google à l'instant T
+        for model_id in full_chain:
+            self._circuit_breaker.reset(self._model_overload_cb_key(model_id))
+            self._model_overload_strikes.pop(model_id, None)
+            if is_openrouter_model(model_id):
+                for or_idx, _ in or_pool:
+                    self._circuit_breaker.reset(f"{model_id}@or_key{or_idx}")
+            else:
+                for k_idx, _ in pool:
+                    self._circuit_breaker.reset(f"{model_id}@key{k_idx}")
+
+        probe_hard_deadline = time.monotonic() + 16.0
+        if deadline_monotonic is not None:
+            rem_total = deadline_monotonic - time.monotonic()
+            probe_hard_deadline = min(probe_hard_deadline, time.monotonic() + max(4.0, (rem_total - 10.0) * 0.30))
 
         entries_by_key: dict[int, KeyProbeEntry] = {
             k_idx: KeyProbeEntry(
@@ -310,6 +512,7 @@ class GeminiGateway:
             )
             for k_idx, _ in pool
         }
+        overloaded_models: set[str] = set()
         remaining: list[tuple[int, Any]] = list(pool)
 
         async def _probe_single(
@@ -357,6 +560,8 @@ class GeminiGateway:
                         return key_idx, "quota", (time.monotonic() - t0) * 1000.0, exc
                     if status == 404 or "not found" in msg_lower:
                         return key_idx, "unavailable_model", (time.monotonic() - t0) * 1000.0, exc
+                    if status in (500, 502, 503) or "unavailable" in msg_lower or "overloaded" in msg_lower:
+                        return key_idx, "overloaded_503", (time.monotonic() - t0) * 1000.0, exc
                     return key_idx, "transient", (time.monotonic() - t0) * 1000.0, exc
 
             return key_idx, "transient", (time.monotonic() - t0) * 1000.0, None
@@ -364,14 +569,13 @@ class GeminiGateway:
         for tier_idx, model_id in enumerate(chain):
             if not remaining:
                 break
-            if deadline_monotonic is not None:
-                rem = deadline_monotonic - time.monotonic()
-                if rem < 12.0:
-                    break
-                base_tier_t = probe_timeout_s if tier_idx == 0 else min(probe_timeout_s, 5.5)
-                tier_timeout = min(base_tier_t, max(2.5, (rem - 10.0) * 0.25))
-            else:
-                tier_timeout = probe_timeout_s if tier_idx == 0 else min(probe_timeout_s, 5.5)
+            rem_probe = probe_hard_deadline - time.monotonic()
+            if rem_probe < 1.8:
+                break
+            if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) < 12.0:
+                break
+            base_tier_t = probe_timeout_s if tier_idx == 0 else min(probe_timeout_s, 5.0)
+            tier_timeout = min(base_tier_t, max(1.8, rem_probe))
 
             # Envoi STRICTEMENT SIMULTANÉ à toutes les clés encore non classées sur ce palier modèle
             probe_results = await asyncio.gather(
@@ -380,9 +584,14 @@ class GeminiGateway:
 
             next_remaining: list[tuple[int, Any]] = []
             cli_by_key = dict(remaining)
+            ok_count = 0
+            overloaded_count = 0
+            timeout_count = 0
+
             for k_idx, outcome, elapsed_ms, exc in probe_results:
                 entry = entries_by_key[k_idx]
                 if outcome == "ok":
+                    ok_count += 1
                     entry.best_model = model_id
                     entry.best_model_tier = tier_idx
                     entry.latency_ms = elapsed_ms
@@ -398,11 +607,23 @@ class GeminiGateway:
                         reason=f"probe_{outcome}",
                     )
                     next_remaining.append((k_idx, cli_by_key[k_idx]))
+                elif outcome == "overloaded_503":
+                    overloaded_count += 1
+                    next_remaining.append((k_idx, cli_by_key[k_idx]))
                 else:
-                    # Simple timeout ou erreur transitoire : NE marque PAS le quota comme épuisé !
                     if outcome == "timeout":
+                        timeout_count += 1
                         entry.timed_out_models.add(model_id)
                     next_remaining.append((k_idx, cli_by_key[k_idx]))
+
+            # Si AUCUNE clé n'a répondu OK et que Google renvoie 503/surcharge (ou 100 % timeout),
+            # écarte ce modèle au niveau GLOBAL pour ne pas perdre 3 minutes dessus dès le 1er agent !
+            if ok_count == 0 and overloaded_count >= 1:
+                overloaded_models.add(model_id)
+                self._trip_model_overload(model_id, reason="probe_503_unavailable", base_cooldown_s=240.0)
+            elif ok_count == 0 and timeout_count > 0 and timeout_count == len(probe_results):
+                overloaded_models.add(model_id)
+                self._trip_model_overload(model_id, reason="probe_all_timeout", base_cooldown_s=90.0)
 
             remaining = next_remaining
 
@@ -414,6 +635,7 @@ class GeminiGateway:
             pool_signature=signature,
             model_chain=list(chain),
             entries=ranked_entries,
+            overloaded_models=overloaded_models,
         )
         self._routing_plans[signature] = plan
         logger.info("Sondage parallèle multi-clés terminé : %s", plan.describe_french())
@@ -422,43 +644,51 @@ class GeminiGateway:
     def _build_ordered_slots(
         self,
         *,
-        pool: list[tuple[int, Any]],
+        gemini_pool: list[tuple[int, Any]],
+        openrouter_pool: list[tuple[int, str]],
         chain: list[str],
         role: str,
-    ) -> tuple[list[tuple[str, int, Any]], dict[int, KeyProbeEntry]]:
+    ) -> tuple[list[tuple[str, int, Any, str]], dict[int, KeyProbeEntry]]:
         """
-        Construit la séquence de slots en DESCENTE HORIZONTALE (par palier de modèle) :
-          1. Épuise d'abord TOUTES les clés disponibles sur le modèle le plus fort (`gemini-4-hydrogen`),
-             classées de la plus rapide à la plus lente d'après le sondage parallèle (en sautant les clés
-             déjà connues à 429 sur ce palier).
-          2. Seulement quand aucune clé ne peut plus répondre sur ce modèle, descend au palier inférieur
-             (`gemini-3.8-flash` -> `3.7-flash` -> ...), en priorisant sur chaque palier les clés déjà
-             vérifiées vivantes dessus, puis les autres clés non épuisées.
-          -> Maintient la puissance maximale (Hydrogen) et laisse les fenêtres RPM/TPM (60s) se recharger !
+        Construit la séquence de slots hybride (Gemini + OpenRouter) en DESCENTE HORIZONTALE (par palier de modèle) :
+          1. Saute d'emblée (0 ms) tout modèle en surcharge globale 503 (`model_overload:{model_id}`)
+             tant qu'au moins un autre modèle sain existe dans la chaîne.
+          2. Sur chaque palier, épuise d'abord toutes les clés disponibles du provider correspondant
+             (Gemini triées par vitesse d'après le sondage, ou clés OpenRouter).
+          3. Seulement quand aucune clé ne peut plus répondre sur ce modèle, descend au palier suivant.
         """
-        plan = self._routing_plans.get(self._pool_signature(pool))
-        pool_by_idx = dict(pool)
+        plan = self._routing_plans.get(self._pool_signature(gemini_pool)) if gemini_pool else None
+        pool_by_idx = dict(gemini_pool)
         entries_map: dict[int, KeyProbeEntry] = {}
 
-        base_keys: list[tuple[int, Any, KeyProbeEntry | None]] = []
+        base_gemini_keys: list[tuple[int, Any, KeyProbeEntry | None]] = []
         if plan is not None:
             seen_keys: set[int] = set()
             valid_entries = [e for e in plan.entries if not e.invalid_key] or list(plan.entries)
             for entry in valid_entries:
                 if entry.key_index in pool_by_idx and entry.key_index not in seen_keys:
-                    base_keys.append((entry.key_index, pool_by_idx[entry.key_index], entry))
+                    base_gemini_keys.append((entry.key_index, pool_by_idx[entry.key_index], entry))
                     entries_map[entry.key_index] = entry
                     seen_keys.add(entry.key_index)
-            for k_idx, cli in pool:
+            for k_idx, cli in gemini_pool:
                 if k_idx not in seen_keys:
-                    base_keys.append((k_idx, cli, None))
+                    base_gemini_keys.append((k_idx, cli, None))
         else:
-            base_keys = [(k_idx, cli, None) for k_idx, cli in pool]
+            base_gemini_keys = [(k_idx, cli, None) for k_idx, cli in gemini_pool]
 
-        slots: list[tuple[str, int, Any]] = []
-        for model_id in chain:
-            # Sur chaque palier modèle, priorise les clés vérifiées directement sur ce modèle (plus rapides d'abord),
-            # puis les clés classées sur un palier supérieur (court-circuitées au sondage -> probablement fraîches ici).
+        healthy_models = [m for m in chain if not self._is_model_overloaded(m)]
+        active_chain = healthy_models if healthy_models else chain
+
+        slots: list[tuple[str, int, Any, str]] = []
+        for model_id in active_chain:
+            if is_openrouter_model(model_id):
+                for or_idx, or_key in openrouter_pool:
+                    slots.append((model_id, or_idx, or_key, "openrouter"))
+                continue
+
+            if not base_gemini_keys:
+                continue
+
             def _tier_sort_key(item: tuple[int, Any, KeyProbeEntry | None]) -> tuple[int, int, float, int]:
                 k_idx, _cli, entry = item
                 if entry is None:
@@ -466,7 +696,7 @@ class GeminiGateway:
                 exact_hit = 0 if entry.best_model == model_id else 1
                 return (exact_hit, entry.best_model_tier, entry.latency_ms, k_idx)
 
-            tier_keys = sorted(base_keys, key=_tier_sort_key) if plan is not None else base_keys
+            tier_keys = sorted(base_gemini_keys, key=_tier_sort_key) if plan is not None else base_gemini_keys
             for k_idx, cli, entry in tier_keys:
                 if (
                     entry is not None
@@ -474,14 +704,20 @@ class GeminiGateway:
                     and self._circuit_breaker.is_open(f"{model_id}@key{k_idx}")
                 ):
                     continue
-                slots.append((model_id, k_idx, cli))
+                slots.append((model_id, k_idx, cli, "gemini"))
 
         if not slots:
-            slots = [(model_id, k_idx, cli) for model_id in chain for k_idx, cli, _ in base_keys]
+            for model_id in active_chain:
+                if is_openrouter_model(model_id):
+                    for or_idx, or_key in openrouter_pool:
+                        slots.append((model_id, or_idx, or_key, "openrouter"))
+                else:
+                    for k_idx, cli, _ in base_gemini_keys:
+                        slots.append((model_id, k_idx, cli, "gemini"))
         return slots, entries_map
 
-    def _resolve_client_pool(self, override_api_keys: list[str] | None = None) -> list[tuple[int, Any]]:
-        """Retourne [(key_index_1based, client), ...] sans jamais exposer les clés dans les logs."""
+    def _try_resolve_gemini_pool(self, override_api_keys: list[str] | None = None) -> list[tuple[int, Any]]:
+        """Retourne [(key_index_1based, client), ...] pour Gemini ou [] si aucune clé Gemini n'est configurée."""
         if self._injected_clients is not None:
             return [(idx + 1, cli) for idx, cli in enumerate(self._injected_clients)]
 
@@ -492,10 +728,7 @@ class GeminiGateway:
                 merged_keys.append(k)
 
         if not merged_keys:
-            raise GeminiConfigError(
-                "Aucune clé API Gemini configurée. Renseignez GEMINI_API_KEY (ou GEMINI_API_KEYS) dans .env "
-                "ou ajoutez vos clés dans Paramètres IA."
-            )
+            return []
 
         pool: list[tuple[int, Any]] = []
         for idx, key in enumerate(merged_keys, start=1):
@@ -510,33 +743,104 @@ class GeminiGateway:
             pool.append((idx, self._clients_by_key[key]))
         return pool
 
-    def _build_fallback_chain(self, config: ResolvedModelConfig, role: str) -> list[str]:
-        # Chaque modèle Free Tier Google AI Studio possède son propre quota journalier (RPD ~20/jour) et RPM indépendant !
+    def _resolve_client_pool(self, override_api_keys: list[str] | None = None) -> list[tuple[int, Any]]:
+        """Retourne [(key_index_1based, client), ...] sans jamais exposer les clés dans les logs."""
+        pool = self._try_resolve_gemini_pool(override_api_keys)
+        if not pool:
+            raise GeminiConfigError(
+                "Aucune clé API Gemini configurée. Renseignez GEMINI_API_KEY (ou GEMINI_API_KEYS) dans .env "
+                "ou ajoutez vos clés Gemini / OpenRouter dans Paramètres IA."
+            )
+        return pool
+
+    def _build_fallback_chain(
+        self,
+        config: ResolvedModelConfig,
+        role: str,
+        *,
+        has_gemini_keys: bool = True,
+        has_openrouter_keys: bool = False,
+    ) -> list[str]:
+        # Modèles Free Tier Google AI Studio réellement actifs (3.7-flash redirige vers 3.8-flash et 3.5-flash a été retiré du Free Tier)
         extra_reasoning_relays = (
-            ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+            ["gemini-3.6-flash", "gemini-3.1-flash-lite"]
             if self._injected_clients is None
             else []
         )
         extra_fast_relays = (
-            ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
+            ["gemini-3.1-flash-lite", "gemini-3.6-flash"]
             if self._injected_clients is None
             else []
         )
+        or_reasoning_relays = list(DEFAULT_OPENROUTER_FREE_FALLBACKS)
+        or_fast_relays = list(DEFAULT_OPENROUTER_FREE_FALLBACKS)
+
         if role == "fast":
-            ordered = [config.fast_model, *extra_fast_relays, config.fallback_model, config.reasoning_model]
+            if has_gemini_keys and not is_openrouter_model(config.fast_model):
+                ordered = [
+                    config.fast_model,
+                    *extra_fast_relays,
+                    config.fallback_model,
+                    config.reasoning_model,
+                    *(or_fast_relays if has_openrouter_keys else []),
+                ]
+            elif has_openrouter_keys:
+                ordered = [
+                    config.fast_model,
+                    *or_fast_relays,
+                    config.fallback_model,
+                    config.reasoning_model,
+                    *(extra_fast_relays if has_gemini_keys else []),
+                ]
+            else:
+                ordered = [config.fast_model, *extra_fast_relays, config.fallback_model, config.reasoning_model]
         else:
-            ordered = [
-                config.reasoning_model,
-                config.fallback_model,
-                *extra_reasoning_relays[:-1],
-                config.fast_model,
-                *extra_reasoning_relays[-1:],
-            ]
+            if has_openrouter_keys:
+                if is_openrouter_model(config.reasoning_model):
+                    # Mode OpenRouter principal (uniquement Nemotron) : en cas de timeout / 429 / 503,
+                    # bascule directement sur la chaîne horizontale Gemini (Hydrogen -> 3.8-Flash -> 3.6-Flash -> Lite)
+                    default_gem_top = self._settings.gemini_reasoning_model.strip() or "gemini-4-hydrogen"
+                    gem_top = [default_gem_top] if not is_openrouter_model(default_gem_top) else ["gemini-4-hydrogen"]
+                    gem_fb = [config.fallback_model] if not is_openrouter_model(config.fallback_model) else []
+                    ordered = [
+                        config.reasoning_model,
+                        *gem_top,
+                        *gem_fb,
+                        *extra_reasoning_relays[:-1],
+                        config.fast_model,
+                        *extra_reasoning_relays[-1:],
+                    ]
+                else:
+                    # Mode hybride (Gemini principal + OpenRouter configuré) :
+                    # privilégie tous les modèles Gemini forts (Hydrogen -> 3.8-Flash -> 3.6-Flash),
+                    # puis Nemotron (OpenRouter), AVANT de jamais dégrader vers flash-lite !
+                    ordered = [
+                        config.reasoning_model,
+                        config.fallback_model,
+                        *extra_reasoning_relays[:-1],
+                        *or_reasoning_relays,
+                        config.fast_model,
+                        *extra_reasoning_relays[-1:],
+                    ]
+            else:
+                ordered = [
+                    config.reasoning_model,
+                    config.fallback_model,
+                    *extra_reasoning_relays[:-1],
+                    config.fast_model,
+                    *extra_reasoning_relays[-1:],
+                ]
+
         deduped: list[str] = []
         for model_id in ordered:
             m = model_id.strip()
-            if m and m not in deduped:
-                deduped.append(m)
+            if not m or m in deduped:
+                continue
+            if is_openrouter_model(m) and not has_openrouter_keys:
+                continue
+            if not is_openrouter_model(m) and not has_gemini_keys:
+                continue
+            deduped.append(m)
         return deduped
 
     def _build_generate_config(
@@ -588,8 +892,52 @@ class GeminiGateway:
         return types.GenerateContentConfig(**kwargs), effective_thinking
 
     @staticmethod
-    def _format_slot_label(model_id: str, key_index: int, total_keys: int) -> str:
+    def _format_slot_label(
+        model_id: str,
+        key_index: int,
+        total_keys: int,
+        provider: str = "gemini",
+    ) -> str:
+        if provider == "openrouter":
+            return f"{model_id} (OpenRouter · Clé #{key_index})" if total_keys > 1 else f"{model_id} (OpenRouter)"
         return f"{model_id} (Clé #{key_index})" if total_keys > 1 else model_id
+
+    @staticmethod
+    def _cb_key_for_slot(model_id: str, key_index: int, provider: str) -> str:
+        return f"{model_id}@or_key{key_index}" if provider == "openrouter" else f"{model_id}@key{key_index}"
+
+    @staticmethod
+    def _wrap_openrouter_response(or_resp: Any) -> Any:
+        fn_calls = [
+            types.FunctionCall(id=tc.id, name=tc.name, args=tc.args)
+            for tc in (or_resp.tool_calls or [])
+        ]
+        assistant_parts: list[types.Part] = []
+        if or_resp.text:
+            assistant_parts.append(types.Part.from_text(text=or_resp.text))
+        for fc in fn_calls:
+            assistant_parts.append(types.Part(function_call=fc))
+        cand_content = types.Content(role="model", parts=assistant_parts) if assistant_parts else None
+        candidates = (
+            [
+                SimpleNamespace(
+                    content=cand_content,
+                    finish_reason=or_resp.finish_reason,
+                    grounding_metadata=None,
+                )
+            ]
+            if cand_content is not None
+            else []
+        )
+        return SimpleNamespace(
+            text=or_resp.text,
+            parsed=None,
+            function_calls=fn_calls or None,
+            candidates=candidates,
+            prompt_feedback=None,
+            usage_metadata=None,
+            _openrouter_actual_model=or_resp.actual_model,
+        )
 
     async def _invoke_raw(
         self,
@@ -604,46 +952,100 @@ class GeminiGateway:
         max_output_tokens: int | None = None,
         temperature: float | None = None,
         api_keys: list[str] | None = None,
+        openrouter_api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
         deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
         require_non_empty: bool = True,
         on_model_switch: ModelSwitchCallback | None = None,
     ) -> tuple[Any, str, str | None]:
-        pool = self._resolve_client_pool(api_keys)
-        total_keys = len(pool)
-        chain = self._build_fallback_chain(config, role=role)
+        try:
+            gemini_pool = self._resolve_client_pool(api_keys)
+        except GeminiConfigError:
+            gemini_pool = []
+        openrouter_pool = self._resolve_openrouter_key_pool(openrouter_api_keys)
+        if not gemini_pool and not openrouter_pool:
+            raise GeminiConfigError(
+                "Aucune clé API Gemini ni OpenRouter configurée. Renseignez GEMINI_API_KEY ou OPENROUTER_API_KEY "
+                "dans .env, ou ajoutez vos clés dans Paramètres IA."
+            )
 
-        # Séquence en DESCENTE HORIZONTALE (par palier de modèle) guidée par le sondage parallèle :
-        # toutes les clés vivantes sur le modèle le plus fort (ex. Hydrogen), puis le palier inférieur (3.8-flash...),
-        # afin de garder une puissance moyenne maximale et laisser les quotas RPM/TPM (60s) se recharger !
-        slots, entries_by_key = self._build_ordered_slots(pool=pool, chain=chain, role=role)
+        total_gemini_keys = len(gemini_pool)
+        total_or_keys = len(openrouter_pool)
+        chain = self._build_fallback_chain(
+            config,
+            role=role,
+            has_gemini_keys=bool(gemini_pool),
+            has_openrouter_keys=bool(openrouter_pool),
+        )
+        if not chain:
+            raise GeminiConfigError(
+                "Le modèle sélectionné requiert une clé API du provider correspondant (OpenRouter ou Gemini). "
+                "Ajoutez la clé dans Paramètres IA."
+            )
+
+        def _slot_label(s_model: str, s_key_idx: int, s_provider: str) -> str:
+            tot = total_or_keys if s_provider == "openrouter" else total_gemini_keys
+            return self._format_slot_label(s_model, s_key_idx, tot, provider=s_provider)
+
+        # Séquence hybride (Gemini + OpenRouter) en DESCENTE HORIZONTALE (par palier de modèle)
+        slots, entries_by_key = self._build_ordered_slots(
+            gemini_pool=gemini_pool,
+            openrouter_pool=openrouter_pool,
+            chain=chain,
+            role=role,
+        )
+        is_mocked = self._injected_clients is not None or self._openrouter_http_client is not None
         last_error: Exception | None = None
         switched_from_first = False
         skipped_by_cb = False
-        timeout_floor = 0.05 if self._injected_clients is not None else 8.0
+        attempted_slots = 0
+        consecutive_503_by_model: dict[str, int] = {}
+        skipped_models_this_call: set[str] = set()
+        timeout_floor = 0.05 if is_mocked else 6.0
         effective_timeout = max(timeout_floor, min(self._call_timeout, timeout_override_s or self._call_timeout))
+        # En mode "Libre" (deadline_monotonic is None), AUCUN plafond synthétique ne doit lever
+        # GeminiBudgetExceededError ("Temps imparti du cycle atteint").
+        effective_deadline = deadline_monotonic
 
         def _budget_remaining() -> float | None:
-            if deadline_monotonic is None:
+            if effective_deadline is None:
                 return None
-            return deadline_monotonic - time.monotonic()
+            return effective_deadline - time.monotonic()
 
-        for slot_pos, (model_id, key_idx, client) in enumerate(slots):
+        def _find_next_distinct_model_slot(from_pos: int, cur_model: str) -> tuple[str, int, Any, str] | None:
+            for cand_m, cand_k, cand_cli, cand_prov in slots[from_pos + 1 :]:
+                if cand_m == cur_model:
+                    continue
+                if cand_m in skipped_models_this_call or self._is_model_overloaded(cand_m):
+                    continue
+                if self._circuit_breaker.is_open(self._cb_key_for_slot(cand_m, cand_k, cand_prov)):
+                    continue
+                return cand_m, cand_k, cand_cli, cand_prov
+            return None
+
+        for slot_pos, (model_id, key_idx, client_or_key, provider) in enumerate(slots):
             rem_before_slot = _budget_remaining()
             if rem_before_slot is not None and rem_before_slot <= 2.5:
                 raise GeminiBudgetExceededError(
-                    "Temps imparti du cycle atteint — arrêt des tentatives Gemini pour conclure dans le délai choisi."
+                    "Temps imparti du cycle atteint — arrêt des tentatives IA pour conclure dans le délai choisi."
                 )
 
-            cb_key = f"{model_id}@key{key_idx}"
-            key_entry = entries_by_key.get(key_idx)
-            key_rpm_limiter = self._get_key_rpm_limiter(key_idx)
-            next_slot = slots[slot_pos + 1] if slot_pos + 1 < len(slots) else None
-            current_label = self._format_slot_label(model_id, key_idx, total_keys)
-            next_label = (
-                self._format_slot_label(next_slot[0], next_slot[1], total_keys) if next_slot else None
+            cb_key = self._cb_key_for_slot(model_id, key_idx, provider)
+            key_entry = entries_by_key.get(key_idx) if provider == "gemini" else None
+            key_rpm_limiter = (
+                self._get_openrouter_rpm_limiter(key_idx)
+                if provider == "openrouter"
+                else self._get_key_rpm_limiter(key_idx)
             )
+            next_slot = slots[slot_pos + 1] if slot_pos + 1 < len(slots) else None
+            current_label = _slot_label(model_id, key_idx, provider)
+            next_label = _slot_label(next_slot[0], next_slot[1], next_slot[3]) if next_slot else None
+
+            # Saute en 0 ms tout modèle explicitement écarté pour cet appel ou en cooldown global
+            if (model_id in skipped_models_this_call or self._is_model_overloaded(model_id)) and next_slot is not None:
+                switched_from_first = True
+                continue
 
             if self._circuit_breaker.is_open(cb_key) and next_slot is not None:
                 reason = self._circuit_breaker.open_reason(cb_key) or "circuit_breaker_open"
@@ -654,10 +1056,13 @@ class GeminiGateway:
 
             if skipped_by_cb and on_model_switch:
                 skipped_by_cb = False
-                first_label = self._format_slot_label(slots[0][0], slots[0][1], total_keys)
+                first_label = _slot_label(slots[0][0], slots[0][1], slots[0][3])
                 on_model_switch(first_label, current_label, "circuit_breaker_relay", 429, None)
 
-            # En cas de bascule sur un sous-modèle (même clé) ou une autre clé, injecte le résumé de continuité !
+            current_attempt_rank = attempted_slots
+            attempted_slots += 1
+
+            # En cas de bascule sur un sous-modèle ou une autre clé, injecte le résumé de continuité !
             effective_sys = system_instruction or ""
             if switched_from_first and handoff_context:
                 effective_sys = (
@@ -670,11 +1075,25 @@ class GeminiGateway:
             slot_thinking: ThinkingLevel | None = thinking_level
             downgraded_for_empty = False
             timeout_downgrades = 0
-            base_slot_cap = (
-                min(effective_timeout, 20.0 if deadline_monotonic is not None else 35.0)
-                if (slot_pos >= 1 and next_slot is not None)
-                else effective_timeout
-            )
+            transient_retries_on_slot = 0
+            if not is_mocked and next_slot is not None:
+                if deadline_monotonic is None:
+                    # Mode Libre : laisse le temps réel aux modèles thinking (Hydrogen / 3.8-Flash / 3.6-Flash)
+                    base_slot_cap = min(
+                        effective_timeout,
+                        45.0 if provider == "openrouter" else (75.0 if current_attempt_rank == 0 else 55.0),
+                    )
+                else:
+                    base_slot_cap = min(
+                        effective_timeout,
+                        30.0 if provider == "openrouter" else (45.0 if current_attempt_rank == 0 else 30.0),
+                    )
+            else:
+                base_slot_cap = (
+                    min(effective_timeout, 30.0 if deadline_monotonic is not None else 55.0)
+                    if (current_attempt_rank >= 1 and next_slot is not None)
+                    else effective_timeout
+                )
             slot_tools: list[types.Tool] | None = (
                 [t for t in tools if getattr(t, "google_search", None) is None] or None
                 if (tools and self._grounding_quota_unavailable)
@@ -682,33 +1101,73 @@ class GeminiGateway:
             )
             max_slot_attempts = max(4, self._max_retries + 3)
 
+            async def _run_provider_call(
+                s_model: str,
+                s_cli_or_key: Any,
+                s_provider: str,
+                s_thinking: ThinkingLevel | None,
+                s_inc_thinking: bool,
+                s_timeout: float,
+            ) -> tuple[Any, str | None]:
+                if s_provider == "openrouter":
+                    eff_t = clamp_thinking_level(s_model, s_thinking) if s_inc_thinking else None
+                    or_messages = convert_gemini_contents_to_messages(
+                        contents,
+                        system_instruction=effective_sys or None,
+                    )
+                    or_tools = convert_gemini_tools_to_openai(slot_tools)
+                    or_resp = await call_openrouter_chat(
+                        api_key=str(s_cli_or_key),
+                        model_id=s_model,
+                        messages=or_messages,
+                        response_schema=response_schema,
+                        tools=or_tools,
+                        thinking_level=eff_t,
+                        max_output_tokens=max_output_tokens,
+                        temperature=temperature,
+                        timeout_s=s_timeout,
+                        http_client=self._openrouter_http_client,
+                    )
+                    return self._wrap_openrouter_response(or_resp), eff_t
+
+                g_cfg, eff_t = self._build_generate_config(
+                    model_id=s_model,
+                    system_instruction=effective_sys or None,
+                    thinking_level=s_thinking,
+                    response_schema=response_schema,
+                    tools=slot_tools,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    include_thinking=s_inc_thinking,
+                )
+                gemini_safe_contents = _sanitize_contents_for_gemini(contents)
+                g_resp = await s_cli_or_key.aio.models.generate_content(
+                    model=s_model,
+                    contents=gemini_safe_contents,
+                    config=g_cfg,
+                )
+                return g_resp, eff_t
+
             for attempt in range(max_slot_attempts):
                 rem_attempt = _budget_remaining()
                 if rem_attempt is not None and rem_attempt <= 2.5:
                     raise GeminiBudgetExceededError(
-                        "Temps imparti du cycle atteint — arrêt des tentatives Gemini."
+                        "Temps imparti du cycle atteint — arrêt des tentatives IA."
                     )
                 if rem_attempt is not None:
-                    # Lorsqu'un modèle de relais rapide existe derrière (ex. gemini-3.8-flash),
-                    # un slot lent ne peut JAMAIS engloutir plus de 52 % du temps restant :
-                    # ainsi le relais rapide dispose toujours d'assez de temps pour répondre !
                     if next_slot is not None and rem_attempt > 10.0:
-                        fair_share = max(5.5, rem_attempt * (0.52 if slot_pos == 0 else 0.45))
+                        fair_share = max(5.5, rem_attempt * (0.52 if current_attempt_rank == 0 else 0.45))
                         slot_timeout = min(base_slot_cap, fair_share)
                     else:
                         slot_timeout = min(base_slot_cap, max(4.0, rem_attempt - 1.2))
                 else:
                     slot_timeout = base_slot_cap
 
-                gen_config, effective_thinking = self._build_generate_config(
-                    model_id=model_id,
-                    system_instruction=effective_sys or None,
-                    thinking_level=slot_thinking,
-                    response_schema=response_schema,
-                    tools=slot_tools,
-                    max_output_tokens=max_output_tokens,
-                    temperature=temperature,
-                    include_thinking=include_thinking,
+                if timeout_downgrades > 0 and not is_mocked:
+                    slot_timeout = min(slot_timeout, 45.0 if deadline_monotonic is None else 25.0)
+
+                effective_thinking: str | None = (
+                    clamp_thinking_level(model_id, slot_thinking) if include_thinking else None
                 )
 
                 try:
@@ -717,8 +1176,15 @@ class GeminiGateway:
                             key_rpm_limiter.acquire(),
                             timeout=max(1.0, rem_attempt - 2.0),
                         )
+                        if not is_mocked and provider == "gemini":
+                            await asyncio.wait_for(
+                                self._global_spacing_limiter.acquire(),
+                                timeout=max(1.0, rem_attempt - 2.0),
+                            )
                     else:
                         await key_rpm_limiter.acquire()
+                        if not is_mocked and provider == "gemini":
+                            await self._global_spacing_limiter.acquire()
 
                     rem_call = _budget_remaining()
                     if rem_call is not None and rem_call <= 2.0:
@@ -729,15 +1195,29 @@ class GeminiGateway:
                         else slot_timeout
                     )
 
+                    winning_model_id = model_id
+                    winning_key_idx = key_idx
+                    winning_provider = provider
+                    winning_label = current_label
+                    winning_thinking = effective_thinking
+
                     async with self._semaphore:
-                        response = await asyncio.wait_for(
-                            client.aio.models.generate_content(
-                                model=model_id,
-                                contents=contents,
-                                config=gen_config,
+                        response, winning_thinking = await asyncio.wait_for(
+                            _run_provider_call(
+                                model_id,
+                                client_or_key,
+                                provider,
+                                slot_thinking,
+                                include_thinking,
+                                call_timeout,
                             ),
                             timeout=call_timeout,
                         )
+
+                    if winning_provider == "openrouter":
+                        actual_or_model = getattr(response, "_openrouter_actual_model", None)
+                        if isinstance(actual_or_model, str) and actual_or_model.strip() and actual_or_model != winning_model_id:
+                            winning_label = _slot_label(actual_or_model.strip(), winning_key_idx, "openrouter")
 
                     if require_non_empty:
                         parsed_obj = getattr(response, "parsed", None)
@@ -750,19 +1230,18 @@ class GeminiGateway:
                         if not (has_valid_parsed or has_text or has_tool_calls):
                             diag = _describe_empty_response(response)
                             last_error = ValueError(
-                                f"Réponse vide renvoyée par {current_label} ({diag})"
+                                f"Réponse vide renvoyée par {winning_label} ({diag})"
                             )
                             logger.warning(
                                 "Réponse HTTP 200 vide sur %s (%s) — tentative %d/%d",
-                                current_label,
+                                winning_label,
                                 diag,
                                 attempt + 1,
                                 max_slot_attempts,
                             )
-                            # 1) Premier réflexe sur le même modèle : abaisser thinking_level -> 'low' (évite MAX_TOKENS en pensée)
-                            if not downgraded_for_empty and effective_thinking is not None:
+                            if not downgraded_for_empty and winning_thinking is not None and winning_model_id == model_id:
                                 downgraded_for_empty = True
-                                if effective_thinking != "low":
+                                if winning_thinking != "low":
                                     slot_thinking = "low"
                                     logger.info(
                                         "Relance immédiate sur %s avec thinking_level=low suite à réponse vide (%s)",
@@ -770,25 +1249,27 @@ class GeminiGateway:
                                         diag,
                                     )
                                     continue
-                                include_thinking = False
-                                logger.info(
-                                    "Relance immédiate sur %s sans thinking_config suite à réponse vide (%s)",
-                                    current_label,
-                                    diag,
-                                )
-                                continue
+                                # Sur gemini-4-hydrogen (disallow_sampling_params=True), omettre thinking_config
+                                # remonte le modèle en HIGH par défaut tout en réduisant max_output_tokens à 8192 !
+                                if not get_model_spec(model_id).disallow_sampling_params:
+                                    include_thinking = False
+                                    logger.info(
+                                        "Relance immédiate sur %s sans thinking_config suite à réponse vide (%s)",
+                                        current_label,
+                                        diag,
+                                    )
+                                    continue
 
-                            # 2) Sinon bascule automatique sur le sous-modèle / la clé suivante
                             if next_slot is not None and next_label:
                                 switched_from_first = True
                                 logger.warning(
                                     "Réponse vide persistante sur %s -> bascule vers %s",
-                                    current_label,
+                                    winning_label,
                                     next_label,
                                 )
                                 if on_model_switch:
                                     on_model_switch(
-                                        current_label,
+                                        winning_label,
                                         next_label,
                                         "empty_response_fallback",
                                         None,
@@ -796,13 +1277,14 @@ class GeminiGateway:
                                     )
                                 break
                             raise GeminiExhaustedError(
-                                f"Réponse vide sur toute la chaîne Gemini ({diag})."
+                                f"Réponse vide sur toute la chaîne IA ({diag})."
                             ) from last_error
 
-                    return response, current_label, effective_thinking
+                    self._clear_model_overload(winning_model_id)
+                    return response, winning_label, winning_thinking
                 except asyncio.CancelledError:
                     raise
-                except asyncio.TimeoutError as exc:
+                except _TIMEOUT_EXCEPTIONS as exc:
                     last_error = exc
                     rem_after_timeout = _budget_remaining()
                     lower_thinking = _step_down_thinking_level(
@@ -810,11 +1292,10 @@ class GeminiGateway:
                         effective_thinking,  # type: ignore[arg-type]
                         aggressive=(deadline_monotonic is not None),
                     )
-                    # Un simple timeout N'EST PAS une limite de quota :
-                    # 1) On descend d'abord le niveau de réflexion sur la MÊME clé et le MÊME modèle !
                     can_step_down = (
                         lower_thinking is not None
-                        and timeout_downgrades < 2
+                        and not (provider == "openrouter" and next_slot is not None)
+                        and timeout_downgrades < 1
                         and attempt + 1 < max_slot_attempts
                         and (rem_after_timeout is None or rem_after_timeout >= 12.0)
                     )
@@ -831,20 +1312,27 @@ class GeminiGateway:
                         )
                         continue
 
-                    # 2) Si déjà au niveau minimal ou budget temps trop court : relais ponctuel pour CET appel uniquement,
-                    #    SANS griller le circuit-breaker quota du modèle sur cette clé !
+                    if provider == "openrouter":
+                        skipped_models_this_call.add(model_id)
+                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id) or next_slot
+                    else:
+                        # Sur Gemini, un timeout ne bannit JAMAIS le modèle globalement sur toutes les clés :
+                        # on passe proprement au slot suivant (autre clé du même modèle fort ou palier suivant).
+                        jump_slot = next_slot
+                    jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3]) if jump_slot else None
                     logger.warning(
-                        "Timeout (%.1fs) sur %s (thinking=%s) -> relais ponctuel sans marquer le quota épuisé",
+                        "Timeout persistant (%.1fs) sur %s (thinking=%s) -> bascule vers %s (quota clé conservé)",
                         slot_timeout,
                         current_label,
                         effective_thinking,
+                        jump_label or "fin de chaîne",
                     )
-                    if next_slot is not None and next_label:
+                    if jump_slot is not None and jump_label:
                         switched_from_first = True
                         if on_model_switch:
-                            on_model_switch(current_label, next_label, "timeout_temporary_fallback", 504, None)
+                            on_model_switch(current_label, jump_label, "timeout_temporary_fallback", 504, None)
                         break
-                    raise GeminiExhaustedError(f"Timeout sur toute la chaîne Gemini ({effective_timeout:.0f}s).") from exc
+                    raise GeminiExhaustedError(f"Timeout sur toute la chaîne IA ({effective_timeout:.0f}s).") from exc
                 except Exception as exc:
                     last_error = exc
                     status = _extract_http_status(exc)
@@ -855,10 +1343,10 @@ class GeminiGateway:
                         include_thinking = False
                         continue
 
-                    # Google Search Grounding a un quota 0 sur de nombreux comptes Free Tier (renvoie HTTP 429 ou 400 sur TOUS les modèles) :
-                    # on retire immédiatement GoogleSearch() sans pénaliser le modèle actif et on poursuit avec nos outils OSINT gratuits !
                     has_google_search_tool = bool(
-                        slot_tools and any(getattr(t, "google_search", None) is not None for t in slot_tools)
+                        provider == "gemini"
+                        and slot_tools
+                        and any(getattr(t, "google_search", None) is not None for t in slot_tools)
                     )
                     if has_google_search_tool and (status in (400, 429) or "resource_exhausted" in msg_lower):
                         self._grounding_quota_unavailable = True
@@ -875,22 +1363,24 @@ class GeminiGateway:
                     is_transient = (
                         status in (500, 502, 503, 504)
                         or "unavailable" in msg_lower
+                        or "overloaded" in msg_lower
                         or "deadline_exceeded" in msg_lower
+                        or isinstance(exc, _TRANSPORT_EXCEPTIONS)
                     )
 
                     if is_rate_limit:
                         daily = _is_daily_quota_error(exc)
                         retry_after = _extract_retry_after(exc)
-                        cooldown = 900.0 if daily else 55.0
+                        cooldown = 900.0 if daily else max(55.0, (retry_after or 0.0) + 2.0)
                         if key_entry is not None:
                             key_entry.exhausted_models.add(model_id)
 
-                        # Descente horizontale sur quota 429 :
-                        # 1) S'il reste une autre clé sur le MÊME modèle (ex. Hydrogen Clé #1 -> Hydrogen Clé #2),
-                        #    bascule immédiatement dessus en gardant le modèle le plus fort + le contexte !
-                        # 2) Seulement quand toutes les clés sont à court de quota sur ce modèle, descend au palier inférieur.
                         if next_slot is not None and next_label:
-                            same_model_next_key = next_slot[0] == model_id and next_slot[1] != key_idx
+                            same_model_next_key = (
+                                next_slot[0] == model_id
+                                and next_slot[3] == provider
+                                and next_slot[1] != key_idx
+                            )
                             if same_model_next_key:
                                 reason = "429_key_rotated"
                             elif daily:
@@ -907,7 +1397,7 @@ class GeminiGateway:
                                 )
                             else:
                                 logger.warning(
-                                    "Plus aucune clé disponible sur %s -> descente au palier inférieur %s (contexte conservé)",
+                                    "Plus aucune clé disponible sur %s -> descente au palier suivant %s (contexte conservé)",
                                     model_id,
                                     next_label,
                                 )
@@ -915,9 +1405,8 @@ class GeminiGateway:
                                 on_model_switch(current_label, next_label, reason, 429, retry_after)
                             break
 
-                        # Dernier slot de toute la chaîne (toutes clés & tous modèles épuisés) : attend si budget suffisant !
                         if not daily and attempt < self._max_retries:
-                            min_window_wait = 16.0 * (attempt + 1) if self._injected_clients is None else self._base_backoff
+                            min_window_wait = 16.0 * (attempt + 1) if not is_mocked else self._base_backoff
                             backoff = (
                                 max(retry_after, min_window_wait)
                                 if retry_after is not None
@@ -943,8 +1432,8 @@ class GeminiGateway:
 
                         self._circuit_breaker.trip(cb_key, cooldown_seconds=cooldown, reason="429_retries_exceeded")
                         raise GeminiExhaustedError(
-                            "Quota Gemini Free Tier atteint sur toutes les clés et tous les modèles configurés. "
-                            "Patientez ~60 secondes puis cliquez sur « Relancer le Cycle », ou ajoutez une clé issue d'un autre projet Google AI Studio."
+                            "Quota atteint sur toutes les clés et tous les modèles configurés (Gemini / OpenRouter). "
+                            "Patientez ~60 secondes puis cliquez sur « Relancer le Cycle », ou ajoutez une clé OpenRouter / Gemini."
                         ) from exc
 
                     if is_transient:
@@ -958,7 +1447,7 @@ class GeminiGateway:
                             )
                             if (
                                 lower_t is not None
-                                and timeout_downgrades < 2
+                                and timeout_downgrades < 1
                                 and attempt + 1 < max_slot_attempts
                                 and (rem_after_to is None or rem_after_to >= 12.0)
                             ):
@@ -973,47 +1462,116 @@ class GeminiGateway:
                                 )
                                 continue
 
-                        # En production avec plusieurs relais disponibles, bascule sans bloquer sur 503/504
-                        # (et sans griller le quota en cas de simple 504 deadline_exceeded !)
-                        if self._injected_clients is None and next_slot is not None and next_label:
-                            reason = "timeout_temporary_fallback" if is_server_timeout else f"http_{status or 503}_unavailable"
-                            if not is_server_timeout:
-                                self._circuit_breaker.trip(cb_key, cooldown_seconds=35.0, reason=reason)
+                            if next_slot is not None and next_label:
+                                switched_from_first = True
+                                if on_model_switch:
+                                    on_model_switch(current_label, next_label, "timeout_temporary_fallback", 504, None)
+                                break
+                            raise GeminiExhaustedError(f"Timeout serveur (504) sur toute la chaîne IA : {exc}") from exc
+
+                        # HTTP 500/502/503 ou erreur transport transitoire :
+                        # 1) Un retry poli avec court backoff + jitter sur la MÊME clé (les pics 503 Google passent souvent en 2s)
+                        if transient_retries_on_slot < 1 and self._max_retries >= 1:
+                            backoff = (
+                                1.8 + random.uniform(0.2, 1.0)
+                                if not is_mocked
+                                else max(0.005, self._base_backoff)
+                            )
+                            rem_sleep = _budget_remaining()
+                            if rem_sleep is None or rem_sleep > backoff + 8.0:
+                                transient_retries_on_slot += 1
+                                logger.warning(
+                                    "HTTP %s transitoire sur %s -> retry poli dans %.2fs (même modèle, même clé)",
+                                    status or 503,
+                                    current_label,
+                                    backoff,
+                                )
+                                await asyncio.sleep(backoff)
+                                continue
+
+                        # 2) Si encore en 503 après retry : cooldown PAR CLÉ (45s) + rotation horizontale sur la clé suivante
+                        #    du MÊME modèle fort (jusqu'à 3 projets/clés distincts avant de descendre au palier suivant !).
+                        consecutive_503_by_model[model_id] = consecutive_503_by_model.get(model_id, 0) + 1
+                        self._circuit_breaker.trip(cb_key, cooldown_seconds=45.0, reason="503_key_cooldown")
+
+                        same_model_next_key = (
+                            next_slot is not None
+                            and next_slot[0] == model_id
+                            and next_slot[3] == provider
+                            and next_slot[1] != key_idx
+                        )
+                        if same_model_next_key and next_label and consecutive_503_by_model[model_id] < 3:
                             switched_from_first = True
                             logger.warning(
-                                "Indisponibilité %s sur %s -> bascule vers %s",
+                                "HTTP %s persistant sur %s -> rotation horizontale vers %s (même modèle fort)",
                                 status or 503,
                                 current_label,
                                 next_label,
                             )
                             if on_model_switch:
-                                on_model_switch(current_label, next_label, reason, status, None)
+                                on_model_switch(current_label, next_label, "503_key_rotated", status or 503, None)
+                            break
+
+                        # 3) Plusieurs clés/projets distincts en 503 (ou dernière clé du modèle) -> pause douce 60s + palier suivant
+                        skipped_models_this_call.add(model_id)
+                        self._trip_model_overload(
+                            model_id,
+                            reason="503_model_overloaded_skip",
+                            base_cooldown_s=60.0,
+                        )
+                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id)
+                        if jump_slot is not None:
+                            jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3])
+                            switched_from_first = True
+                            logger.warning(
+                                "HTTP %s sur %s (%d clé(s) en 503) -> pause 60s sur %s et relais vers %s",
+                                status or 503,
+                                current_label,
+                                consecutive_503_by_model[model_id],
+                                model_id,
+                                jump_label,
+                            )
+                            if on_model_switch:
+                                on_model_switch(
+                                    current_label,
+                                    jump_label,
+                                    "503_model_overloaded_skip",
+                                    status or 503,
+                                    None,
+                                )
                             break
 
                         if attempt < self._max_retries:
-                            backoff = min(14.0, self._base_backoff * (2**attempt) + random.uniform(0.1, 0.4))
+                            backoff = min(8.0, self._base_backoff * (2**attempt) + random.uniform(0.1, 0.3))
                             rem_sleep = _budget_remaining()
                             if rem_sleep is not None:
                                 if rem_sleep <= 8.0:
                                     raise GeminiBudgetExceededError(
-                                        "Service indisponible et budget temps écoulé."
+                                        "Service indisponible (503) et budget temps écoulé."
                                     ) from exc
                                 backoff = min(backoff, max(0.5, rem_sleep - 6.0))
-                            logger.warning("Erreur transitoire %s sur %s — backoff %.2fs", status, current_label, backoff)
+                            logger.warning("Dernier modèle %s en %s — backoff court %.2fs", current_label, status or 503, backoff)
                             await asyncio.sleep(backoff)
                             continue
-                        reason = "timeout_temporary_fallback" if is_server_timeout else f"http_{status or 503}_unavailable"
-                        if not is_server_timeout:
-                            self._circuit_breaker.trip(cb_key, cooldown_seconds=90.0, reason=reason)
-                        if next_slot is not None and next_label:
+                        raise GeminiExhaustedError(f"Service IA indisponible (503 sur tous les modèles) : {exc}") from exc
+
+                    if status == 404:
+                        skipped_models_this_call.add(model_id)
+                        self._trip_model_overload(model_id, reason="http_404_model_not_found", base_cooldown_s=600.0)
+                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id)
+                        if jump_slot is not None:
+                            jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3])
                             switched_from_first = True
                             if on_model_switch:
-                                on_model_switch(current_label, next_label, reason, status, None)
+                                on_model_switch(current_label, jump_label, "http_404_key_or_model_error", 404, None)
                             break
-                        raise GeminiExhaustedError(f"Service Gemini indisponible : {exc}") from exc
 
-                    if status in (401, 403, 404) and next_slot is not None and next_label:
-                        reason = f"http_{status}_key_or_model_error"
+                    if status in (401, 402, 403, 404) and next_slot is not None and next_label:
+                        reason = (
+                            "http_402_insufficient_credits"
+                            if status == 402
+                            else f"http_{status}_key_or_model_error"
+                        )
                         if key_entry is not None:
                             if status in (401, 403):
                                 key_entry.invalid_key = True
@@ -1025,7 +1583,7 @@ class GeminiGateway:
                             on_model_switch(current_label, next_label, reason, status, None)
                         break
 
-                    if isinstance(exc, genai_errors.APIError):
+                    if isinstance(exc, (genai_errors.APIError, OpenRouterAPIError)):
                         raise
                     raise
 
@@ -1042,6 +1600,7 @@ class GeminiGateway:
         thinking_level: ThinkingLevel | None = None,
         max_output_tokens: int | None = None,
         api_keys: list[str] | None = None,
+        openrouter_api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
         deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
@@ -1057,6 +1616,7 @@ class GeminiGateway:
             response_schema=response_schema,
             max_output_tokens=max_output_tokens,
             api_keys=api_keys,
+            openrouter_api_keys=openrouter_api_keys,
             timeout_override_s=timeout_override_s,
             deadline_monotonic=deadline_monotonic,
             handoff_context=handoff_context,
@@ -1095,6 +1655,7 @@ class GeminiGateway:
                     response_schema=response_schema,
                     max_output_tokens=max_output_tokens,
                     api_keys=api_keys,
+                    openrouter_api_keys=openrouter_api_keys,
                     timeout_override_s=timeout_override_s,
                     deadline_monotonic=deadline_monotonic,
                     require_non_empty=True,
@@ -1126,6 +1687,7 @@ class GeminiGateway:
                     response_schema=response_schema,
                     max_output_tokens=max_output_tokens,
                     api_keys=api_keys,
+                    openrouter_api_keys=openrouter_api_keys,
                     timeout_override_s=timeout_override_s,
                     deadline_monotonic=deadline_monotonic,
                     handoff_context=handoff_context,
@@ -1150,6 +1712,7 @@ class GeminiGateway:
         max_tool_rounds: int = 4,
         max_output_tokens: int | None = None,
         api_keys: list[str] | None = None,
+        openrouter_api_keys: list[str] | None = None,
         timeout_override_s: float | None = None,
         deadline_monotonic: float | None = None,
         handoff_context: str | None = None,
@@ -1202,6 +1765,7 @@ class GeminiGateway:
                 tools=active_tools,
                 max_output_tokens=max_output_tokens,
                 api_keys=api_keys,
+                openrouter_api_keys=openrouter_api_keys,
                 timeout_override_s=timeout_override_s,
                 deadline_monotonic=deadline_monotonic,
                 handoff_context=handoff_context,

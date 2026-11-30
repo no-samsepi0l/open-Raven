@@ -42,7 +42,7 @@ class PanoramaxProvider(StreetImageryProvider):
         async with httpx.AsyncClient(timeout=httpx.Timeout(14.0, connect=6.0), headers=headers) as client:
             resp = await client.get(
                 PANORAMAX_SEARCH_URL,
-                params={"bbox": bbox_param, "limit": max(6, min(20, limit * 2))},
+                params={"bbox": bbox_param, "limit": max(6, min(60, limit * 2))},
             )
             resp.raise_for_status()
             data = resp.json()

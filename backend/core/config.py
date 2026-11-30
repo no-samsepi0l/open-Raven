@@ -31,10 +31,14 @@ class Settings(BaseSettings):
     gemini_fast_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_FAST_MODEL")
     gemini_fallback_model: str = Field(default="gemini-3.8-flash", alias="GEMINI_FALLBACK_MODEL")
 
+    # API OpenRouter (modèles Vision multimodaux gratuits :free & payants frontier)
+    openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
+    openrouter_api_keys: str = Field(default="", alias="OPENROUTER_API_KEYS")
+
     # Pipeline multi-agents
     max_cycles: int = Field(default=2, ge=1, le=3, alias="MAX_CYCLES")
     max_candidates: int = Field(default=3, ge=1, le=5, alias="MAX_CANDIDATES")
-    rate_limit_rpm: int = Field(default=10, ge=1, le=120, alias="RATE_LIMIT_RPM")
+    rate_limit_rpm: int = Field(default=5, ge=1, le=120, alias="RATE_LIMIT_RPM")
     max_concurrent_gemini: int = Field(default=2, ge=1, le=8, alias="MAX_CONCURRENT_GEMINI")
     default_thinking_level: ThinkingLevel = Field(default="medium", alias="DEFAULT_THINKING_LEVEL")
     enable_search_grounding: bool = Field(default=False, alias="ENABLE_SEARCH_GROUNDING")
@@ -75,6 +79,21 @@ class Settings(BaseSettings):
     @property
     def has_gemini_key(self) -> bool:
         return bool(self.all_gemini_api_keys)
+
+    @property
+    def all_openrouter_api_keys(self) -> list[str]:
+        """Retourne toutes les clés API OpenRouter configurées (OPENROUTER_API_KEY + OPENROUTER_API_KEYS), dédupliquées."""
+        keys: list[str] = []
+        candidates = [self.openrouter_api_key] + [k.strip() for k in self.openrouter_api_keys.split(",")]
+        for raw in candidates:
+            k = raw.strip()
+            if k and k != "your_openrouter_api_key_here" and k not in keys:
+                keys.append(k)
+        return keys
+
+    @property
+    def has_openrouter_key(self) -> bool:
+        return bool(self.all_openrouter_api_keys)
 
     @property
     def has_mapillary_token(self) -> bool:

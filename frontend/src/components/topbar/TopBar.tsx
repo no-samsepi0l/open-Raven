@@ -10,6 +10,7 @@ interface TopBarProps {
   models: ModelInfo[];
   providers: ProviderStatusItem[];
   backendOnline: boolean;
+  refreshingOpenRouter: boolean;
   config: StoredAiSettings;
   runtimeActiveModel: string | null;
   status: InvestigationStatus;
@@ -18,6 +19,7 @@ interface TopBarProps {
   onToggleDrawer: () => void;
   onOpenAgentGraph: () => void;
   onUpdateConfig: (patch: Partial<StoredAiSettings>) => void;
+  onRefreshOpenRouter: () => void;
   onCancel: () => void;
 }
 
@@ -25,6 +27,7 @@ export function TopBar({
   models,
   providers,
   backendOnline,
+  refreshingOpenRouter,
   config,
   runtimeActiveModel,
   status,
@@ -33,9 +36,13 @@ export function TopBar({
   onToggleDrawer,
   onOpenAgentGraph,
   onUpdateConfig,
+  onRefreshOpenRouter,
   onCancel,
 }: TopBarProps) {
   const isRunning = status === "running" || status === "queued";
+  const hasOpenRouterKey =
+    config.openrouter_api_keys.some((k) => k.trim().length > 0) ||
+    providers.some((p) => p.id === "openrouter" && p.configured);
 
   return (
     <header className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-black/80 px-3.5 backdrop-blur-2xl">
@@ -66,6 +73,9 @@ export function TopBar({
           models={models}
           selectedModel={config.reasoning_model}
           runtimeActiveModel={runtimeActiveModel}
+          hasOpenRouterKey={hasOpenRouterKey}
+          refreshingOpenRouter={refreshingOpenRouter}
+          onRefreshOpenRouter={onRefreshOpenRouter}
           onSelect={(modelId) => onUpdateConfig({ reasoning_model: modelId })}
         />
       </div>
@@ -95,7 +105,13 @@ export function TopBar({
           <span className="hidden md:inline">Graphe Agents</span>
         </button>
 
-        <AiSettingsPanel models={models} config={config} onUpdate={onUpdateConfig} />
+        <AiSettingsPanel
+          models={models}
+          config={config}
+          refreshingOpenRouter={refreshingOpenRouter}
+          onRefreshOpenRouter={onRefreshOpenRouter}
+          onUpdate={onUpdateConfig}
+        />
         <ExportMenu investigationId={investigationId} />
 
         {/* Tiroir droit optionnel (masqué par défaut) */}

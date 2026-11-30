@@ -9,11 +9,27 @@ import { useModelSettings } from "./hooks/useModelSettings";
 import { useResizablePanels } from "./hooks/useResizablePanels";
 
 export function App() {
-  const { models, providers, backendOnline, config, updateConfig, toOverridePayload } = useModelSettings();
+  const {
+    models,
+    providers,
+    backendOnline,
+    refreshingOpenRouter,
+    config,
+    updateConfig,
+    toOverridePayload,
+    refreshOpenRouterCatalog,
+  } = useModelSettings();
   const {
     state,
     pendingFile,
-    stageFileForCycle1,
+    specificSearchMode,
+    setSpecificSearchMode,
+    predefinedArea,
+    setPredefinedArea,
+    stageFilesForCycle1,
+    addAdditionalPhoto,
+    setAdditionalPhotoProximity,
+    deleteAdditionalPhoto,
     launchCycle1,
     runNextCycle,
     stepBackCycle,
@@ -39,6 +55,7 @@ export function App() {
         models={models}
         providers={providers}
         backendOnline={backendOnline}
+        refreshingOpenRouter={refreshingOpenRouter}
         config={config}
         runtimeActiveModel={state.activeModel}
         status={state.status}
@@ -47,6 +64,7 @@ export function App() {
         onToggleDrawer={() => setDrawerOpen((o) => !o)}
         onOpenAgentGraph={() => setAgentGraphOpen(true)}
         onUpdateConfig={updateConfig}
+        onRefreshOpenRouter={() => void refreshOpenRouterCatalog()}
         onCancel={() => void cancel()}
       />
 
@@ -55,12 +73,16 @@ export function App() {
           <DossierPanel
             imageUrl={state.imageUrl}
             filename={state.filename}
+            additionalPhotos={state.additionalPhotos}
             status={state.status}
             exif={state.exif}
             clues={state.clues}
             selectedClueId={selectedClueId}
             onSelectClue={setSelectedClueId}
-            onUploadFile={stageFileForCycle1}
+            onUploadFiles={stageFilesForCycle1}
+            onAddAdditionalPhoto={(f, p) => void addAdditionalPhoto(f, p)}
+            onUpdateAdditionalPhotoProximity={(id, p) => void setAdditionalPhotoProximity(id, p)}
+            onRemoveAdditionalPhoto={(id) => void deleteAdditionalPhoto(id)}
           />
         </div>
 
@@ -74,6 +96,9 @@ export function App() {
         <TacticalGlobeMap
           hasPendingFile={pendingFile !== null}
           filename={state.filename}
+          photoCount={state.imageUrl ? 1 + state.additionalPhotos.length : 0}
+          specificSearchMode={specificSearchMode}
+          predefinedArea={predefinedArea}
           status={state.status}
           isFinalLocked={state.isFinalLocked}
           excludedCount={state.excludedCount}
@@ -94,6 +119,8 @@ export function App() {
           defaultThinking={config.thinking_level}
           defaultTimeBudget={config.time_budget_seconds}
           baseOverride={toOverridePayload()}
+          onToggleSpecificSearchMode={setSpecificSearchMode}
+          onSelectPredefinedArea={setPredefinedArea}
           onSelectCandidate={setSelectedCandidateId}
           onDecideReverseSample={(id, dec) => void setReverseSampleDecision(id, dec)}
           onStartCycle1={(ov) => void launchCycle1(ov)}

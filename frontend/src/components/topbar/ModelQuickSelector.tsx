@@ -1,4 +1,4 @@
-import { ChevronDown, Cpu, Sparkles } from "lucide-react";
+import { ChevronDown, Cpu, RefreshCw, Sparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { ModelInfo } from "../../types/geoint";
 
@@ -6,6 +6,9 @@ interface ModelQuickSelectorProps {
   models: ModelInfo[];
   selectedModel: string;
   runtimeActiveModel: string | null;
+  hasOpenRouterKey?: boolean;
+  refreshingOpenRouter?: boolean;
+  onRefreshOpenRouter?: () => void;
   onSelect: (modelId: string) => void;
 }
 
@@ -16,10 +19,17 @@ function tierBadgeClass(tier: ModelInfo["tier"]): string {
   return "bg-white/[0.04] text-zinc-400 border border-white/10";
 }
 
+function isOpenRouterInfo(m: ModelInfo | undefined, id: string): boolean {
+  return m?.provider === "openrouter" || id.includes("/");
+}
+
 export function ModelQuickSelector({
   models,
   selectedModel,
   runtimeActiveModel,
+  hasOpenRouterKey = false,
+  refreshingOpenRouter = false,
+  onRefreshOpenRouter,
   onSelect,
 }: ModelQuickSelectorProps) {
   const [open, setOpen] = useState(false);
@@ -34,7 +44,67 @@ export function ModelQuickSelector({
   }, []);
 
   const currentInfo = models.find((m) => m.id === selectedModel);
-  const switched = Boolean(runtimeActiveModel && runtimeActiveModel !== selectedModel);
+  const currentIsOR = isOpenRouterInfo(currentInfo, selectedModel);
+  const switched = Boolean(
+    runtimeActiveModel &&
+      runtimeActiveModel !== selectedModel &&
+      runtimeActiveModel !== `${selectedModel} (OpenRouter)`
+  );
+
+  const openRouterFree = models.filter((m) => isOpenRouterInfo(m, m.id) && m.tier === "free");
+  const geminiFree = models.filter((m) => !isOpenRouterInfo(m, m.id) && m.tier === "free");
+  const frontierPaid = models.filter((m) => m.tier === "paid");
+
+  const renderGroup = (title: string, items: ModelInfo[], extraRight?: React.ReactNode) => {
+    if (items.length === 0) return null;
+    return (
+      <div className="mb-1.5 last:mb-0">
+        <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-widest text-zinc-400">
+          <span>{title}</span>
+          {extraRight}
+        </div>
+        <div className="space-y-0.5">
+          {items.map((m) => {
+            const active = m.id === selectedModel;
+            const orBadge = isOpenRouterInfo(m, m.id);
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  onSelect(m.id);
+                  setOpen(false);
+                }}
+                className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                  active
+                    ? "bg-white/12 border border-white/25"
+                    : "border border-transparent hover:bg-white/[0.06]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-zinc-100 flex items-center gap-1.5 truncate">
+                    {active && <Sparkles className="h-3 w-3 text-white shrink-0" />}
+                    <span className="truncate">{m.display_name}</span>
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {orBadge && (
+                      <span className="rounded border border-emerald-400/25 bg-emerald-500/10 px-1 py-0.5 font-mono text-[9px] text-emerald-300">
+                        OR
+                      </span>
+                    )}
+                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tierBadgeClass(m.tier)}`}>
+                      {m.badge_label}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-0.5 font-mono text-[10px] text-zinc-400 truncate">{m.id}</div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div ref={ref} className="relative">
@@ -44,9 +114,14 @@ export function ModelQuickSelector({
         className="flex items-center gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs hover:border-white/25 hover:bg-white/[0.08] transition-colors cursor-pointer"
       >
         <Cpu className="h-3.5 w-3.5 text-zinc-300 shrink-0" />
-        <span className="font-mono text-zinc-100 max-w-[175px] truncate">
+        <span className="font-mono text-zinc-100 max-w-[185px] truncate">
           {currentInfo ? currentInfo.display_name : selectedModel}
         </span>
+        {currentIsOR && (
+          <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1 py-0.5 font-mono text-[9px] text-emerald-300">
+            OR
+          </span>
+        )}
         <span
           className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider ${tierBadgeClass(
             currentInfo?.tier ?? "custom"
@@ -56,7 +131,7 @@ export function ModelQuickSelector({
         </span>
         {switched && (
           <span
-            className="rounded border border-orange-400/35 bg-orange-500/10 px-1.5 py-0.5 font-mono text-[10px] text-orange-300"
+            className="rounded border border-orange-400/35 bg-orange-500/10 px-1.5 py-0.5 font-mono text-[10px] text-orange-300 max-w-[190px] truncate"
             title={`Actif en cours d'enquête : ${runtimeActiveModel}`}
           >
             {runtimeActiveModel}
@@ -66,40 +141,36 @@ export function ModelQuickSelector({
       </button>
 
       {open && (
-        <div className="absolute left-0 top-full z-50 mt-1.5 w-80 rounded-xl ocean-glass p-1.5">
-          <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-widest text-zinc-400">
-            Modèles Prédéfinis
-          </div>
-          <div className="space-y-0.5 max-h-72 overflow-y-auto">
-            {models.map((m) => {
-              const active = m.id === selectedModel;
-              return (
+        <div className="absolute left-0 top-full z-50 mt-1.5 w-[355px] rounded-xl ocean-glass p-2">
+          {!hasOpenRouterKey && (
+            <div className="mb-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[10px] text-zinc-400 leading-snug">
+              Ajoutez une clé <span className="text-zinc-200 font-medium">OpenRouter</span> dans{" "}
+              <span className="text-zinc-200 font-medium">Paramètres IA</span> pour activer les modèles Vision{" "}
+              <span className="font-mono text-emerald-300">:free</span> (sans erreur 503 Google).
+            </div>
+          )}
+          <div className="max-h-80 overflow-y-auto pr-0.5">
+            {renderGroup(
+              "OpenRouter Vision · Gratuit",
+              openRouterFree,
+              onRefreshOpenRouter ? (
                 <button
-                  key={m.id}
                   type="button"
-                  onClick={() => {
-                    onSelect(m.id);
-                    setOpen(false);
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRefreshOpenRouter();
                   }}
-                  className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                    active
-                      ? "bg-white/12 border border-white/25"
-                      : "border border-transparent hover:bg-white/[0.06]"
-                  }`}
+                  disabled={refreshingOpenRouter}
+                  className="flex items-center gap-1 rounded border border-white/12 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
+                  title="Récupérer la liste live des modèles Vision gratuits actifs sur OpenRouter"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-zinc-100 flex items-center gap-1.5">
-                      {active && <Sparkles className="h-3 w-3 text-white" />}
-                      {m.display_name}
-                    </span>
-                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tierBadgeClass(m.tier)}`}>
-                      {m.badge_label}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 font-mono text-[10px] text-zinc-400">{m.id}</div>
+                  <RefreshCw className={`h-2.5 w-2.5 ${refreshingOpenRouter ? "animate-spin" : ""}`} />
+                  <span>Live</span>
                 </button>
-              );
-            })}
+              ) : undefined
+            )}
+            {renderGroup("Gemini Direct · Gratuit", geminiFree)}
+            {renderGroup("Modèles Frontier · Payant", frontierPaid)}
           </div>
         </div>
       )}

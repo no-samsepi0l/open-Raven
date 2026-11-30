@@ -199,12 +199,25 @@ def test_api_models_proxy_security_and_cancel() -> None:
         assert r_models.status_code == 200
         body = r_models.json()
         ids = {m["id"] for m in body["models"]}
-        assert {"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"} <= ids
+        assert {
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "nvidia/nemotron-3.5-super-vl:free",
+        } <= ids
+        assert "google/gemma-4-31b-it:free" not in ids
+        assert "qwen/qwen3.8-27b:free" not in ids
+        assert "openrouter/free" not in ids
 
         # GET /api/providers/status
         r_prov = client.get("/api/providers/status")
         assert r_prov.status_code == 200
-        assert len(r_prov.json()["providers"]) == 6
+        providers_payload = r_prov.json()["providers"]
+        assert len(providers_payload) == 8
+        assert any(p["id"] == "openrouter" for p in providers_payload)
 
         # Proxy sécurisé : ID valide OK, ID inexistant ou path traversal -> 404
         r_photo = client.get(photo_url)

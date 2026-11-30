@@ -158,6 +158,68 @@ export function buildGeodesicCircleGeoJson(
   };
 }
 
+export function pointInGeoJsonGeometry(
+  lng: number,
+  lat: number,
+  geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon | null | undefined
+): boolean {
+  if (!geometry) return false;
+
+  const pointInRing = (x: number, y: number, ring: GeoJSON.Position[]): boolean => {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i][0];
+      const yi = ring[i][1];
+      const xj = ring[j][0];
+      const yj = ring[j][1];
+      const intersects = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi || 1e-12) + xi;
+      if (intersects) inside = !inside;
+    }
+    return inside;
+  };
+
+  if (geometry.type === "Polygon") {
+    const rings = geometry.coordinates;
+    if (!rings.length || !pointInRing(lng, lat, rings[0])) return false;
+    for (let h = 1; h < rings.length; h++) {
+      if (pointInRing(lng, lat, rings[h])) return false;
+    }
+    return true;
+  }
+
+  if (geometry.type === "MultiPolygon") {
+    for (const poly of geometry.coordinates) {
+      if (!poly.length || !pointInRing(lng, lat, poly[0])) continue;
+      let inHole = false;
+      for (let h = 1; h < poly.length; h++) {
+        if (pointInRing(lng, lat, poly[h])) {
+          inHole = true;
+          break;
+        }
+      }
+      if (!inHole) return true;
+    }
+  }
+  return false;
+}
+
+export function buildAreaFeatureCollection(
+  geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon | null | undefined,
+  props: Record<string, unknown> = {}
+): GeoJSON.FeatureCollection {
+  if (!geometry) return { type: "FeatureCollection", features: [] };
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: props,
+        geometry,
+      },
+    ],
+  };
+}
+
 function buildOverlayLayers(labelFont?: string[]): LayerSpecification[] {
   const layers: LayerSpecification[] = [
     {
@@ -288,6 +350,66 @@ function buildOverlayLayers(labelFont?: string[]): LayerSpecification[] {
   }
 
   layers.push(
+    {
+      id: "predefined-hover-fill",
+      type: "fill",
+      source: "predefined-area-hover",
+      paint: {
+        "fill-color": "#38bdf8",
+        "fill-opacity": 0.16,
+      },
+    },
+    {
+      id: "predefined-hover-glow",
+      type: "line",
+      source: "predefined-area-hover",
+      paint: {
+        "line-color": "#38bdf8",
+        "line-width": 6.5,
+        "line-blur": 5,
+        "line-opacity": 0.36,
+      },
+    },
+    {
+      id: "predefined-hover-outline",
+      type: "line",
+      source: "predefined-area-hover",
+      paint: {
+        "line-color": "#7dd3fc",
+        "line-width": 2.0,
+        "line-opacity": 0.94,
+      },
+    },
+    {
+      id: "predefined-selected-fill",
+      type: "fill",
+      source: "predefined-area-selected",
+      paint: {
+        "fill-color": "#10b981",
+        "fill-opacity": 0.14,
+      },
+    },
+    {
+      id: "predefined-selected-glow",
+      type: "line",
+      source: "predefined-area-selected",
+      paint: {
+        "line-color": "#34d399",
+        "line-width": 7.0,
+        "line-blur": 6,
+        "line-opacity": 0.34,
+      },
+    },
+    {
+      id: "predefined-selected-outline",
+      type: "line",
+      source: "predefined-area-selected",
+      paint: {
+        "line-color": "#6ee7b7",
+        "line-width": 2.4,
+        "line-opacity": 0.96,
+      },
+    },
     {
       id: "search-zone-active-fill",
       type: "fill",
@@ -582,6 +704,14 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
       },
+      "predefined-area-hover": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
+      "predefined-area-selected": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
     },
     layers: [
       { id: "obsidian-bg", type: "background", paint: { "background-color": "#1e1e1e" } },
@@ -694,6 +824,14 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
           data: { type: "FeatureCollection", features: [] },
         },
         "intersection-venn": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "predefined-area-hover": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "predefined-area-selected": {
           type: "geojson",
           data: { type: "FeatureCollection", features: [] },
         },

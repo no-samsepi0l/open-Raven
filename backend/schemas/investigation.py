@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -44,6 +44,8 @@ UrbanScale = Literal[
 ]
 GeoZoneLevel = Literal["world", "continent", "country", "region", "city", "district", "street"]
 InvestigationStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
+PhotoProximityRelation = Literal["exact_spot", "within_500m"]
+SearchAreaType = Literal["region", "city"]
 
 
 class BoundingBox(BaseModel):
@@ -124,6 +126,33 @@ class ExifMetadata(BaseModel):
     raw_tags: dict[str, str] = Field(default_factory=dict)
 
 
+class AdditionalPhotoItem(BaseModel):
+    """Photo supplémentaire liée à l'enquête (même endroit exact <= 30 m ou zone < 500 m)."""
+
+    id: str
+    filename: str
+    image_url: str
+    proximity: PhotoProximityRelation = "within_500m"
+    exif: ExifMetadata | None = None
+
+
+class PredefinedSearchArea(BaseModel):
+    """Zone géographique prédéfinie (Région ou Ville) sélectionnée avant le lancement d'une recherche spécifique."""
+
+    id: str | None = None
+    label: str = Field(min_length=1, max_length=240)
+    short_name: str | None = Field(default=None, max_length=160)
+    area_type: SearchAreaType = "region"
+    country: str | None = None
+    region: str | None = None
+    city: str | None = None
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    radius_m: float = Field(default=25000.0, ge=500.0, le=2_000_000.0)
+    bbox: list[float] | None = None
+    geojson: dict[str, Any] | None = None
+
+
 class ClueFootprintZone(BaseModel):
     """Zone géographique dans laquelle un élément observé (flore, sol, poteau, architecture...) est typique."""
 
@@ -155,8 +184,8 @@ class ElementEllipseLobe(BaseModel):
 
     center_lat: float = Field(ge=-90.0, le=90.0)
     center_lng: float = Field(ge=-180.0, le=180.0)
-    semi_major_km: float = Field(gt=0.05, le=250.0)
-    semi_minor_km: float = Field(gt=0.05, le=250.0)
+    semi_major_km: float = Field(gt=0.05, le=1200.0)
+    semi_minor_km: float = Field(gt=0.05, le=1200.0)
     azimuth_deg: float = Field(default=0.0, ge=0.0, le=360.0)
 
 
@@ -297,6 +326,8 @@ class GeoCandidate(BaseModel):
         "zone_intersection",
         "road_geometry",
         "dem_horizon",
+        "local_vpr_lightglue",
+        "local_crossview",
         "visual_reasoning",
     ] = "visual_reasoning"
 
@@ -420,6 +451,8 @@ class InvestigationState(BaseModel):
     completed_at: datetime | None = None
     filename: str
     image_url: str
+    additional_photos: list[AdditionalPhotoItem] = Field(default_factory=list)
+    predefined_area: PredefinedSearchArea | None = None
     config: ResolvedModelConfig
     active_reasoning_model: str
     current_cycle: int = 1

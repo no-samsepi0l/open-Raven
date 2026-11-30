@@ -69,7 +69,7 @@ class MapillaryProvider(StreetImageryProvider):
                 params={
                     "bbox": bbox_param,
                     "fields": "id,geometry,compass_angle,is_pano,thumb_1024_url,captured_at",
-                    "limit": max(6, min(20, limit * 2)),
+                    "limit": max(6, min(60, limit * 2)),
                     "access_token": self._token,
                 },
             )

@@ -157,48 +157,50 @@ class ForensicExtractorAgent(BaseAgent):
         ctx.state.exif = exif
         ctx.emit("exif_extracted", exif.model_dump(mode="json"), agent=self.name)
 
-        thinking = ctx.effective_thinking(ctx.state.config.thinking_level)
         ctx.emit(
             "agent_started",
             {
                 "agent": self.name,
-                "step": "Extraction forensique exhaustive & bounding boxes [0, 1000]",
-                "model": ctx.state.active_reasoning_model,
-                "thinking_level": thinking,
+                "step": "Inventaire forensique rapide & bounding boxes [0, 1000]",
+                "model": ctx.state.config.fast_model,
+                "thinking_level": "low",
                 "message": (
-                    "Inspection granulaire multi-couches (enseignes, reflets vitrines, marquages, drainage, "
-                    "architecture, équipements muraux, véhicules, végétation, ombres)."
+                    "Extraction mécanique multi-couches sur modèle rapide (enseignes, OCR, marquages, architecture, "
+                    "véhicules, végétation) — 100 % du quota modèle fort réservé à la triangulation géographique."
                 ),
             },
             agent=self.name,
         )
 
         image_part = types.Part.from_bytes(data=ctx.gemini_image_bytes, mime_type="image/jpeg")
-        user_prompt = build_forensic_user_prompt(exif)
-
-        # L'extraction visuelle (Passe 1) privilégie un niveau de réflexion rapide (low/medium) afin de
-        # produire 20-30 indices en ~10-20s au lieu de consommer 60s de réflexion avant même l'enquête OSINT.
-        budget_s = ctx.state.config.time_budget_seconds
-        pass1_thinking: Literal["low", "medium", "high", "xhigh"] = (
-            "low"
-            if (budget_s is not None and budget_s <= 120) or thinking == "low"
-            else "medium"
+        all_image_parts = ctx.gemini_all_image_parts()
+        user_prompt = (
+            build_forensic_user_prompt(exif)
+            + ctx.build_predefined_area_prompt_block(for_forensic=True)
+            + ctx.build_additional_images_prompt_block(for_forensic=True)
         )
-        pass1_slot_cap = 32.0 if (budget_s is not None and budget_s <= 120) else 55.0
+
+        # Piste 3 (Répartition intelligente des rôles) :
+        # L'inventaire forensique & bounding boxes tourne sur `role="fast"` (ex. 3.5-flash-lite, quasi zéro 503
+        # et quota séparé), afin de ne JAMAIS consommer ni déclencher de 503 sur Hydrogen / 3.8-Flash avant
+        # l'étape critique de raisonnement géographique (`GeoHypothesizerAgent` + Venn).
+        budget_s = ctx.state.config.time_budget_seconds
+        pass1_slot_cap = 22.0 if (budget_s is not None and budget_s <= 120) else 32.0
 
         raw_output, model_used = await ctx.gateway.generate_structured(
-            contents=[image_part, user_prompt],
+            contents=[*all_image_parts, user_prompt],
             response_schema=_RawForensicOutput,
             config=ctx.state.config,
-            role="reasoning",
+            role="fast",
             system_instruction=build_forensic_system_instruction(),
-            thinking_level=pass1_thinking,
-            max_output_tokens=24576,
+            thinking_level="low",
+            max_output_tokens=16384,
             api_keys=ctx.api_keys,
+            openrouter_api_keys=ctx.openrouter_api_keys,
             timeout_override_s=pass1_slot_cap,
             deadline_monotonic=ctx.deadline_monotonic,
             handoff_context=ctx.build_handoff_context(),
-            on_model_switch=ctx.make_model_switch_callback(self.name),
+            on_model_switch=None,
         )
         ctx.check_cancelled()
 
@@ -259,7 +261,7 @@ class ForensicExtractorAgent(BaseAgent):
                     for c in clues
                 ]
                 try:
-                    micro_deadline = ctx.sub_deadline(20.0, reserve_s=32.0)
+                    micro_deadline = ctx.sub_deadline(20.0, reserve_s=32.0, libre_max_s=38.0)
                     micro_out, _ = await ctx.gateway.generate_structured(
                         contents=[
                             image_part,
@@ -277,6 +279,7 @@ class ForensicExtractorAgent(BaseAgent):
                         thinking_level="low",
                         max_output_tokens=16384,
                         api_keys=ctx.api_keys,
+                        openrouter_api_keys=ctx.openrouter_api_keys,
                         timeout_override_s=18.0,
                         deadline_monotonic=micro_deadline,
                         on_model_switch=None,
