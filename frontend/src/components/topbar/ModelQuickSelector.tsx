@@ -6,6 +6,8 @@ interface ModelQuickSelectorProps {
   models: ModelInfo[];
   selectedModel: string;
   runtimeActiveModel: string | null;
+  usePaidApi?: boolean;
+  hasPaidGeminiKey?: boolean;
   hasOpenRouterKey?: boolean;
   refreshingOpenRouter?: boolean;
   onRefreshOpenRouter?: () => void;
@@ -15,6 +17,9 @@ interface ModelQuickSelectorProps {
 function tierBadgeClass(tier: ModelInfo["tier"]): string {
   if (tier === "free") {
     return "bg-white/[0.07] text-zinc-200 border border-white/15";
+  }
+  if (tier === "paid") {
+    return "bg-amber-500/12 text-amber-200 border border-amber-400/30";
   }
   return "bg-white/[0.04] text-zinc-400 border border-white/10";
 }
@@ -27,6 +32,8 @@ export function ModelQuickSelector({
   models,
   selectedModel,
   runtimeActiveModel,
+  usePaidApi = false,
+  hasPaidGeminiKey = false,
   hasOpenRouterKey = false,
   refreshingOpenRouter = false,
   onRefreshOpenRouter,
@@ -45,10 +52,12 @@ export function ModelQuickSelector({
 
   const currentInfo = models.find((m) => m.id === selectedModel);
   const currentIsOR = isOpenRouterInfo(currentInfo, selectedModel);
+  const isTier1Active = !currentIsOR && (usePaidApi || currentInfo?.tier === "paid");
   const switched = Boolean(
     runtimeActiveModel &&
       runtimeActiveModel !== selectedModel &&
-      runtimeActiveModel !== `${selectedModel} (OpenRouter)`
+      runtimeActiveModel !== `${selectedModel} (OpenRouter)` &&
+      runtimeActiveModel !== `${selectedModel} (Payant · Tier 1)`
   );
 
   const openRouterFree = models.filter((m) => isOpenRouterInfo(m, m.id) && m.tier === "free");
@@ -122,13 +131,20 @@ export function ModelQuickSelector({
             OR
           </span>
         )}
-        <span
-          className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider ${tierBadgeClass(
-            currentInfo?.tier ?? "custom"
-          )}`}
-        >
-          {currentInfo?.badge_label ?? "Custom"}
-        </span>
+        {isTier1Active && (
+          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-medium text-amber-200">
+            TIER 1
+          </span>
+        )}
+        {!isTier1Active && (
+          <span
+            className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider ${tierBadgeClass(
+              currentInfo?.tier ?? "custom"
+            )}`}
+          >
+            {currentInfo?.badge_label ?? "Custom"}
+          </span>
+        )}
         {switched && (
           <span
             className="rounded border border-orange-400/35 bg-orange-500/10 px-1.5 py-0.5 font-mono text-[10px] text-orange-300 max-w-[190px] truncate"
@@ -170,7 +186,14 @@ export function ModelQuickSelector({
               ) : undefined
             )}
             {renderGroup("Gemini Direct · Gratuit", geminiFree)}
-            {renderGroup("Modèles Frontier · Payant", frontierPaid)}
+            {!hasPaidGeminiKey && frontierPaid.length > 0 && (
+              <div className="mb-1.5 mt-1 rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-1.5 text-[10px] text-amber-200/85 leading-snug">
+                Ajoutez votre clé <span className="font-medium text-amber-100">Gemini Payante (Tier 1)</span> dans{" "}
+                <span className="font-medium text-amber-100">Paramètres IA</span> pour activer{" "}
+                <span className="font-mono">Gemini 4 Neon</span> (sans 503 Free Tier).
+              </div>
+            )}
+            {renderGroup("Modèles Frontier · Payant (Tier 1)", frontierPaid)}
           </div>
         </div>
       )}

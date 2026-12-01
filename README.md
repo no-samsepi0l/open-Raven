@@ -28,14 +28,14 @@
 
 <br />
 
-[Architecture](#architecture-du-système) · [Entonnoir 3 Cycles](#entonnoir-géospatial-en-3-cycles) · [Modèles Mathématiques](#fondements-mathématiques--moteurs-géométriques) · [Passerelle IA](#passerelle-ia-résiliente-gemini--openrouter) · [Installation](#installation--démarrage-rapide) · [Sécurité](#sécurité-éthique--licence)
+[Architecture](#architecture-du-système) · [Entonnoir 3 Cycles](#entonnoir-géospatial-en-3-cycles) · [Comment ça fonctionne](#comment-ça-fonctionne--moteurs-danalyse) · [Passerelle IA](#passerelle-ia-résiliente-free-tier-openrouter--option-tier-1-neon) · [Installation](#installation--démarrage-rapide) · [Sécurité](#sécurité-éthique--licence)
 
 </div>
 
 ---
 
 > [!NOTE]
-> **Open-Raven** est conçu pour fonctionner **100 % en local** à **0 € de coût d'API tierces** grâce au Free Tier Google AI Studio (multi-projets), à un relais optionnel OpenRouter Vision, à des sources géospatiales ouvertes (*OpenStreetMap, Overpass, Nominatim, Photon, Wikidata, AWS Terrarium DEM, Panoramax, KartaView, Wikimedia*) et à un moteur de vision géométrique **PyTorch CPU local** (*EigenPlaces / ConvNeXt-GeM + DISK/LightGlue + MAGSAC++*).
+> **Open-Raven** est conçu pour fonctionner **100 % en local** à **0 € de coût d'API tierces** grâce au Free Tier Google AI Studio (multi-projets), à un relais optionnel OpenRouter Vision, à des sources géospatiales ouvertes (*OpenStreetMap, Overpass, Nominatim, Photon, Wikidata, AWS Terrarium DEM, Panoramax, KartaView, Wikimedia*) et à un moteur de vision géométrique **PyTorch CPU local** (*EigenPlaces / ConvNeXt-GeM + DISK/LightGlue + MAGSAC++*). Une **option dédiée API Payante (Tier 1)** strictement isolée est également disponible pour activer **`gemini-4-neon`** sans jamais impacter le mode gratuit.
 
 ---
 
@@ -43,13 +43,13 @@
 
 | Domaine | Capacités intégrées |
 | :--- | :--- |
-| **Forensique Multimodale** | Lecture EXIF brute avant `exif_transpose`, extraction en **2 passes** (12 couches visuelles + mosaïque HD 6 zones dès `640 px` pour reflets, enseignes lointaines, CJK droite-gauche), *bounding boxes* normalisées `[0, 1000]`. |
-| **Triangulation Multi-Photos** | Import de **1 à 5 photos** dès le lancement ou en cours d'enquête avec contrainte de distance sélectionnable par cliché : **`Même endroit pile (≤ 30 m)`** ou **`Zone < 500 m`**, exploitée simultanément par Gemini et PyTorch. |
-| **Recherche Spécifique** | Mode dédié permettant de désigner intuitivement une **région** ou une **ville** (barre de recherche intégrée + surbrillance des contours administratifs GeoJSON au survol de la souris sur le globe 3D) et de **démarrer directement au Cycle 2**. |
-| **Intersection Spatiale Venn** | Au Cycle 2, génération d'ellipses géodésiques par indice visuel, calcul sur grille dense `61 × 61`, découpage polygonal **Sutherland–Hodgman** et extraction du noyau de recouvrement maximal. |
-| **Chasseur de Rue PyTorch (Cycle 3)** | Balayage massif des clichés *Panoramax / KartaView / Mapillary / Wikimedia* autour du quartier en **0 appel API LLM** : filtrage global **EigenPlaces / ConvNeXt-GeM VPR** + appariement local **DISK + LightGlue + MAGSAC++ RANSAC** + fallback **Cross-View Satellite**. |
-| **Vérification Terrain & Aérienne** | *Street Scout* multi-sources (`50 m → 150 m`), découpage panoramique 360° (`±85°`), appariement vectoriel de polylignes routières OSM, **ray-casting d'horizon MNT 3D**, et orthophoto satellite centrée *Esri Zoom 18/19*. |
-| **Interface Tactique 3D OceanIR** | Globe 3D **MapLibre GL JS v5**, ciel étoilé WebGL anthracite (`#353535`), suivi temps réel **SSE**, retour arrière de cycle (*rollback*), mémoire d'exclusion des faux positifs, graphe dynamique des agents et export Markdown / JSON. |
+| **Forensique Multimodale** | Lecture EXIF brute avant redressement d'orientation, extraction en **2 passes** (12 catégories d'indices + mosaïque HD 6 zones dès `640 px` pour reflets, enseignes lointaines et textes droite-gauche), zones d'indices encadrées directement sur la photo. |
+| **Triangulation Multi-Photos** | Import de **1 à 5 photos** dès le lancement ou en cours d'enquête avec contrainte de distance sélectionnable par cliché : **`Même endroit pile (≤ 30 m)`** ou **`Zone < 500 m`**, exploitée simultanément par l'IA et PyTorch. |
+| **Recherche Spécifique** | Mode dédié permettant de désigner intuitivement une **région** ou une **ville** (barre de recherche intégrée + surbrillance des contours administratifs au survol de la souris sur le globe 3D) et de **démarrer directement au Cycle 2**. |
+| **Intersection Spatiale Venn** | Au Cycle 2, dessin d'une zone ovale par indice visuel et calcul exact de leurs superpositions pour isoler sur le globe le noyau de recoupement maximal (zones partielles en vert, noyau central en rouge). |
+| **Chasseur de Rue PyTorch (Cycle 3)** | Balayage massif des clichés *Panoramax / KartaView / Mapillary / Wikimedia* autour du quartier en **0 appel API IA** : pré-filtrage visuel global puis vérification géométrique point par point en local sur CPU + secours vue satellite. |
+| **Vérification Terrain & Aérienne** | *Street Scout* multi-sources (`50 m → 150 m`), découpage de panoramas 360°, comparaison de forme de route OpenStreetMap, profil d'horizon 3D en montagne et vue aérienne centrée *Esri Zoom 18/19*. |
+| **Interface Tactique 3D OceanIR** | Globe 3D **MapLibre GL JS v5**, ciel étoilé WebGL anthracite, suivi temps réel **SSE**, retour arrière de cycle (*rollback*), mémoire d'exclusion des faux positifs, graphe dynamique des agents et export Markdown / JSON. |
 
 ---
 
@@ -58,7 +58,7 @@
 ```mermaid
 flowchart TB
     subgraph FE["Frontend Tactique 3D (React 19 + TypeScript + MapLibre GL v5)"]
-        UI_DOSSIER["Panneau Dossier\n(Multi-Photos + EXIF + Indices BBox)"]
+        UI_DOSSIER["Panneau Dossier\n(Multi-Photos + EXIF + Indices)"]
         UI_GLOBE["Globe 3D OceanIR\n(Venn · Candidats · Recherche Spécifique)"]
         UI_FEED["Flux SSE Live & Comparateur\n(Street-Level + Mini-Carte + Graphe Agents)"]
     end
@@ -70,20 +70,21 @@ flowchart TB
 
     subgraph AGENTS["Pipeline Multi-Agents GEOINT"]
         ORCH["OrchestratorAgent\n(Cycle-par-Cycle · Critique · Verdict)"]
-        A1["1. ForensicExtractorAgent\n(EXIF + 2 Passes HD + BBox)"]
+        A1["1. ForensicExtractorAgent\n(EXIF + 2 Passes HD + Zones d'indices)"]
         A2["2. GeoHypothesizerAgent\n(Outils OSINT · Venn · Chasseur Cycle 3)"]
         A3["3. StreetImageryVerifierAgent\n(Panoramax · KartaView · 360° · Orthophoto)"]
     end
 
     subgraph ENGINES["Moteurs Locaux & Outils Ouverts (0 €)"]
-        PYTORCH["Moteur PyTorch CPU Local\n(EigenPlaces/ConvNeXt-GeM + DISK/LightGlue + MAGSAC++)"]
-        GEO["OSM Overpass · Nominatim · Photon\nWikidata SPARQL · DuckDuckGo · Reverse Image"]
-        PHYS["Géométrie Routière OSM\nRay-Casting MNT AWS Terrarium · Esri Imagery"]
+        PYTORCH["Moteur PyTorch CPU Local\n(Empreinte visuelle VPR + Points clés LightGlue)"]
+        GEO["OSM Overpass · Nominatim · Photon\nWikidata · DuckDuckGo · Reverse Image"]
+        PHYS["Forme des routes OSM\nProfil d'horizon 3D · Imagerie Satellite Esri"]
     end
 
-    subgraph AI["Passerelle IA Hybride (GeminiGateway)"]
-        FAST["Rôle fast : gemini-3.5-flash-lite\n(Forensics · Triage · Verdict)"]
-        REASON["Rôle reasoning : Rotation Multi-Projets\nHydrogen → 3.8-Flash → 3.6-Flash → Nemotron OR"]
+    subgraph AI["Passerelle IA Hybride (GeminiGateway · Streaming natif)"]
+        FAST["Rôle fast (0 € Free Tier) : gemini-3.5-flash-lite\n(Forensics · Triage · Verdict)"]
+        REASON["Rôle reasoning : Rotation Free Tier\nHydrogen → 3.8-Flash → 3.6-Flash → Nemotron OR"]
+        PAID["Option isolée Tier 1 Payant\ngemini-4-neon / 4-hydrogen (si activé)"]
     end
 
     FE -- "REST + SSE" --> ROUTES
@@ -94,6 +95,7 @@ flowchart TB
     A3 --> PYTORCH & PHYS
     A1 --> FAST
     A2 & A3 --> REASON
+    A2 & A3 -. "si option Tier 1 ON" .-> PAID
     ORCH --> FAST
 ```
 
@@ -101,7 +103,7 @@ flowchart TB
 
 ## Entonnoir Géospatial en 3 Cycles
 
-Open-Raven calibre strictement la précision géographique étape par étape afin d'éliminer l'hallucination de coordonnées prématurées et le biais des grandes capitales :
+Open-Raven resserre progressivement l'échelle géographique étape par étape afin d'éviter de deviner une rue au hasard trop tôt ou de tomber dans le biais des grandes capitales :
 
 ```mermaid
 flowchart LR
@@ -109,127 +111,91 @@ flowchart LR
 
     START -- "Mode Standard" --> C1["Cycle 1 · Région / Ville\nRayon calibré : 6,5–35 km (urbain)\nou 25–140 km (rural)"]
     START -- "Recherche Spécifique\n(Région / Ville sélectionnée)" --> C2
-    C1 -- "Validation analyste\n(ou Exclure & Refaire)" --> C2["Cycle 2 · Quartier / Secteur\nIntersection Venn 61×61 +\nRayon calibré : 0,8–4,5 km (urbain)\nou 2–12 km (rural)"]
-    C2 -- "Validation analyste\n(ou Rollback Cycle)" --> C3["Cycle 3 · Rue & Point Exact\nChasseur PyTorch VPR/LightGlue +\nStreet Scout + Orthophoto\nRayon calibré : 15–600 m"]
+    C1 -- "Validation analyste\n(ou Exclure & Refaire)" --> C2["Cycle 2 · Quartier / Secteur\nIntersection spatiale Venn +\nRayon calibré : 0,8–4,5 km (urbain)\nou 2–12 km (rural)"]
+    C2 -- "Validation analyste\n(ou Rollback Cycle)" --> C3["Cycle 3 · Rue & Point Exact\nChasseur PyTorch local +\nStreet Scout + Orthophoto\nRayon calibré : 15–600 m"]
     C3 --> FINAL(["Verdict Verrouillé\n+ Liens Street View / Panoramax / OSM\n+ Export JSON / Markdown"])
 ```
 
 ---
 
-## Fondements Mathématiques & Moteurs Géométriques
+## Comment ça fonctionne : Moteurs d'Analyse
 
-Open-Raven ne se contente pas d'interroger un LLM : les hypothèses visuelles sont contraintes et vérifiées par **5 moteurs mathématiques déterministes**.
+Open-Raven ne se contente pas de demander une réponse à une IA : chaque piste visuelle est croisée, filtrée et recoupée sur le terrain par **5 mécanismes complémentaires**.
 
-### 1. Intersection Spatiale Multi-Éléments (Cycle 2 — Venn & Sutherland–Hodgman)
+### 1. Zones d'Indices & Intersection Spatiale (Cycle 2 — Style GeoSpy)
 
-Pour chaque indice visuel $k \in \{1, \dots, M\}$ détecté sur la photo (ou la pile de photos), l'agent délimite sa zone géographique plausible à l'intérieur du cercle de recherche courant $(\varphi_0, \lambda_0, R)$ par une union d'ellipses géodésiques orientées $(c_k, a_k, b_k, \theta_k)$.
+<div align="center">
+  <img src="docs/assets/spatial-intersection-geospy.svg" alt="Schéma d'intersection spatiale multi-indices style GeoSpy — Open-Raven" width="100%" />
+</div>
 
-En projection tangente locale ENU (*East–North–Up*) centrée sur l'ellipse $(\varphi_c, \lambda_c)$ :
+<br />
 
-$$\Delta x = R_\oplus \cos(\varphi_c)\,(\lambda - \lambda_c), \qquad \Delta y = R_\oplus\,(\varphi - \varphi_c)$$
+Au lieu de chercher un point unique à l'aveugle, Open-Raven raisonne **par croisement d'indices**, exactement comme un enquêteur qui superpose des calques transparents sur une carte :
 
-Un point $p = (\Delta x, \Delta y)$ appartient à l'ellipse orientée d'angle $\theta_k$ (sens horaire depuis le Nord) et de demi-axes $(a_k, b_k)$ si et seulement si :
-
-$$\left(\frac{\Delta x \cos\theta_k + \Delta y \sin\theta_k}{a_k}\right)^2 + \left(\frac{-\Delta x \sin\theta_k + \Delta y \cos\theta_k}{b_k}\right)^2 \le 1$$
-
-Sur une grille d'échantillonnage dense $61 \times 61$ couvrant la zone du Cycle 1, la densité de recouvrement $D(p)$ compte le nombre d'indices distincts simultanément satisfaits :
-
-$$D(p) = \sum_{k=1}^{M} \mathbf{1}\!\left[p \in \mathcal{E}_k\right], \qquad \mathcal{K}_{\max} = \arg\max_{p \in \mathcal{G}_{61\times 61}} D(p)$$
-
-Les polygones d'empreintes sont découpés de façon exacte contre l'enveloppe de recherche via l'algorithme de **Sutherland–Hodgman**, puis restitués sur le globe 3D (*recouvrements partiels en vert, noyau d'intersection maximal en rouge*).
+1. **Une zone par indice visuel** *(ellipses violettes en pointillés)* : chaque indice distinct observé sur la photo — orientation de la lumière et des ombres, type de végétation et relief, style d'architecture et matériaux de construction, mobilier urbain — dessine sa propre zone géographique probable à l'intérieur de la région trouvée au Cycle 1.
+2. **Recouvrements partiels** *(en vert)* : partout où plusieurs ellipses se chevauchent, plusieurs indices indépendants pointent simultanément vers le même secteur. Les zones isolées qui ne satisfont qu'un seul critère sont naturellement dépriorisées.
+3. **Noyau d'intersection maximal** *(en rouge)* : l'endroit exact où **tous les indices concordent en même temps** forme un noyau central beaucoup plus petit que la zone initiale. Open-Raven découpe proprement ces formes à l'intérieur du périmètre de recherche et place ses candidats prioritaires (`01`, `02`…) directement dans ce cœur pour le passage au Cycle 3.
 
 ---
 
-### 2. Vision Locale PyTorch Cycle 3 : VPR (GeM) + DISK/LightGlue + MAGSAC++
+### 2. Chasseur de Rue Local en PyTorch (Cycle 3 — 0 appel API IA)
 
-Au Cycle 3, le chasseur local (`local_vision_vpr.py` + `cycle3_street_hunter.py`) inspecte des dizaines de clichés de rue **sans consommer aucun quota IA** en deux étages :
+Quand on passe à l'échelle de la rue exacte, comparer manuellement des dizaines de photos Street-Level avec un LLM serait trop lent et trop coûteux. Open-Raven embarque donc un **moteur de vision 100 % local sur ton CPU** (`local_vision_vpr.py` + `cycle3_street_hunter.py`) qui fonctionne en deux temps :
 
-#### Étage A — Descripteur Global VPR (*EigenPlaces* ou *ConvNeXt-Tiny + GeM*)
-
-Chaque image $I$ produit une carte de caractéristiques $X \in \mathbb{R}^{C \times H \times W}$ agrégée par **Generalized Mean Pooling (GeM)** d'exposant $p = 3$ puis normalisée $L_2$ :
-
-$$\mathbf{f}_{\text{GeM}}(X)_c = \left(\frac{1}{H W}\sum_{u=1}^{H}\sum_{v=1}^{W} \max(X_{c,u,v}, \varepsilon)^{p}\right)^{1/p}, \qquad \mathbf{v} = \frac{\mathbf{f}_{\text{GeM}}}{\|\mathbf{f}_{\text{GeM}}\|_2}$$
-
-La similarité globale requête–candidat est mesurée par produit scalaire cosinus :
-
-$$s_{\text{VPR}}(\mathbf{v}_q, \mathbf{v}_c) = \langle \mathbf{v}_q, \mathbf{v}_c \rangle \in [-1, 1], \qquad S_{\text{VPR}} = 100 \cdot \mathrm{clip}\!\left(\frac{s_{\text{VPR}} - 0.15}{0.72},\, 0,\, 1\right)$$
-
-#### Étage B — Appariement Géométrique Épipolaire (*DISK + LightGlue + MAGSAC++*)
-
-Les meilleures vues VPR subissent un appariement de points clés locaux filtrés par confiance LightGlue ($\ge 0.25$), puis une estimation géométrique robuste par **USAC-MAGSAC++** (*matrice fondamentale / homographie*). Afin d'éliminer les faux positifs dus à une grappe locale (ex. logo isolé), le nombre d'inliers $N_{\text{in}}$ est pondéré par la dispersion spatiale $\sigma_{\text{spread}}$ des correspondances dans l'image :
-
-$$N_{\text{eff}} = N_{\text{in}} \cdot \alpha(\sigma_{\text{spread}}), \qquad \alpha(\sigma) = \begin{cases} 1.00 & \text{si } \sigma \ge 0.08 \\ 0.78 & \text{si } 0.04 \le \sigma < 0.08 \\ 0.55 & \text{si } \sigma < 0.04 \end{cases}$$
-
-Le score composite final $S_{\text{total}} \in [0, 99]$ applique un **garde-fou anti-faux-verrous** strict :
-
-$$S_{\text{total}} = \begin{cases} \mathrm{clip}_{[0,99]}\!\big(0.72\,S_{\text{geo}}(N_{\text{eff}}, r_{\text{in}}) + 0.28\,S_{\text{VPR}}\big) & \text{si } N_{\text{in}} \ge 28 \;\land\; \sigma_{\text{spread}} \ge 0.05 \;\land\; s_{\text{VPR}} \ge 0.32 \\[6pt] \mathrm{clip}_{[0,72]}\!\big(0.42\,S_{\text{geo}}(N_{\text{eff}}, r_{\text{in}}) + 0.58\,S_{\text{VPR}}\big) & \text{sinon (plafonné à } 72/100\text{)} \end{cases}$$
+- **Étape 1 — Tri visuel ultra-rapide (empreinte globale)** : l'IA locale résume ta photo cible ainsi que toutes les photos de rue publiques (*Panoramax, KartaView, Mapillary, Wikimedia*) collectées autour du quartier en une « empreinte visuelle » compacte. En quelques fractions de seconde, elle classe les rues par ressemblance globale et écarte les endroits manifestement différents.
+- **Étape 2 — Comparaison point par point & garde-fou anti-faux-positifs** : sur les meilleures pistes retenues, le moteur repère des centaines de points clés (angles de fenêtres, arêtes de toitures, poteaux, perspectives) et vérifie qu'ils s'alignent de façon géométriquement cohérente sur **toute la scène**. Un garde-fou empêche un faux verrouillage : si seuls quelques détails regroupés dans un coin se ressemblent (par exemple un panneau ou un logo courant), le score est automatiquement plafonné pour éviter toute fausse certitude.
 
 ---
 
-### 3. Triangulation d'Horizon 3D (Ray-Casting sur MNT AWS Terrarium)
+### 3. Lecture du Relief & Profil d'Horizon 3D (Zones rurales et montagnes)
 
-Pour les scènes montagneuses ou rurales sans couverture Street-Level, Open-Raven télécharge les tuiles altimétriques ouvertes **AWS Terrarium PNG** (`0 €`, aucune clé) et décode chaque pixel $(R, G, B)$ en altitude réelle :
+Dans les zones de campagne ou de montagne sans couverture Street View, le relief lui-même sert de signature géographique :
 
-$$h(R, G, B) = \left(256\,R + G + \frac{B}{256}\right) - 32768 \quad [\text{m}]$$
-
-Les coordonnées géographiques $(\varphi, \lambda)$ sont projetées sur la grille Web Mercator de zoom $z$ :
-
-$$x_t = \frac{\lambda + 180^\circ}{360^\circ}\,2^z, \qquad y_t = \frac{1 - \dfrac{\ln\!\big(\tan\varphi + \sec\varphi\big)}{\pi}}{2}\,2^z$$
-
-Pour un observateur à l'altitude $h_0$ regardant selon le cap $\psi_0$, 5 rayons d'azimuts $\psi \in \psi_0 + \{-30^\circ, -15^\circ, 0^\circ, +15^\circ, +30^\circ\}$ calculent l'angle d'élévation maximal de la ligne de crête en tenant compte de la courbure terrestre ($R_\oplus = 6\,371\,000\,\text{m}$) :
-
-$$\alpha_{\max}(\psi) = \max_{d \in [d_{\min}, d_{\max}]} \arctan\!\left(\frac{h(\psi, d) - h_0 - \dfrac{d^2}{2 R_\oplus}}{d}\right)$$
-
-Le vecteur de 5 angles classe automatiquement la signature d'horizon (`flat`, `central_peak`, `valley_u`, `ridge_wall`, `rising_left_to_right`, `rising_right_to_left`).
+- Open-Raven télécharge gratuitement les données d'altitude mondiales (*AWS Terrarium*) autour de chaque lieu candidat.
+- À partir de la position supposée du photographe et de la direction dans laquelle pointe l'appareil, le moteur simule **5 lignes de vue en éventail** (de la gauche vers la droite) en tenant compte de la courbure de la Terre.
+- Il en déduit automatiquement la forme réelle de l'horizon visible depuis ce point précis (*terrain plat, pic central, vallée en U, crête montante vers la gauche ou vers la droite*) et élimine les candidats dont la silhouette de montagne contredit la photo.
 
 ---
 
-### 4. Appariement Vectoriel de Géométrie Routière OpenStreetMap
+### 4. Lecture de la Géométrie Routière (OpenStreetMap)
 
-Les polylignes `way` extraites d'Overpass sont analysées géométriquement par azimut géodésique initial entre deux sommets consécutifs $(\varphi_1, \lambda_1) \to (\varphi_2, \lambda_2)$ :
+Une route photographiée porte des indices géométriques très fiables : sens de la chaussée, virage à gauche ou à droite, carrefour en T ou en croix.
 
-$$\beta = \Big(\operatorname{atan2}\!\big(\sin\Delta\lambda\cos\varphi_2,\; \cos\varphi_1\sin\varphi_2 - \sin\varphi_1\cos\varphi_2\cos\Delta\lambda\big) + 360^\circ\Big) \bmod 360^\circ$$
-
-La courbure en aval est mesurée par la déviation angulaire signée :
-
-$$\Delta\beta = \Big((\beta_{\text{aval}} - \beta_{\text{amont}} + 540^\circ) \bmod 360^\circ\Big) - 180^\circ \in [-180^\circ, +180^\circ]$$
-
-- $\Delta\beta > +11^\circ \implies$ virage à **droite** (`right`)
-- $\Delta\beta < -11^\circ \implies$ virage à **gauche** (`left`)
-- $|\Delta\beta| \le 11^\circ \implies$ **ligne droite** (`straight`)
-- **Détection topologique de carrefours** : un nœud OSM $v$ est qualifié d'intersection si son degré de voies distinctes vérifie $\deg_{\text{ways}}(v) \ge 2$.
+- Open-Raven extrait directement les tracés vectoriels d'OpenStreetMap autour de chaque candidat et mesure l'orientation ainsi que la courbure de chaque segment de voie.
+- Dès qu'une route s'incurve franchement (plus d'environ 11°), elle est étiquetée comme **virage à gauche** ou **virage à droite** ; sinon comme **ligne droite**. Les points où plusieurs voies distinctes se rejoignent sont automatiquement identifiés comme **carrefours**.
+- Cela permet d'écarter d'office une avenue rectiligne quand la photo montre clairement une courbe ou une intersection.
 
 ---
 
-### 5. Contraintes Multi-Photos & Calibrage Géodésique
+### 5. Triangulation Multi-Photos
 
-Lorsque l'analyste ajoute des photos complémentaires $I_2, \dots, I_k$, leurs indices (enseignes, façades, carrefours, EXIF éventuel) imposent une contrainte métrique géodésique Haversine $d_{\mathcal{H}}(p_1, p_j)$ autour du point cible $p_1$ :
+Si tu disposes de plusieurs clichés liés à la même scène (jusqu'à **5 photos** par enquête), tu peux les charger ensemble dès le départ ou en ajouter en cours d'analyse en précisant leur proximité réelle :
 
-$$d_{\mathcal{H}}(p_1, p_j) = 2 R_\oplus \arcsin\!\sqrt{\sin^2\!\left(\frac{\Delta\varphi}{2}\right) + \cos\varphi_1 \cos\varphi_j \sin^2\!\left(\frac{\Delta\lambda}{2}\right)}$$
-
-- **`exact_spot`** : $d_{\mathcal{H}}(p_1, p_j) \le 30\,\text{m}$ *(même point GPS exact, requête Overpass `around:40` + appariement PyTorch multi-angles)*
-- **`within_500m`** : $d_{\mathcal{H}}(p_1, p_j) \le 500\,\text{m}$ *(même quartier / rues adjacentes, triangulation Overpass `around:500`)*
+- **`Même endroit pile (≤ 30 m)`** : les photos montrent le même lieu sous différents angles. Open-Raven croise tous les détails sur un mouchoir de poche et les confronte simultanément aux vues de rue.
+- **`Zone < 500 m`** : les photos proviennent du même quartier (rues voisines, façades proches). Les agents recherchent les commerces, rues et repères coexistant dans un rayon de 500 mètres autour du point cible.
 
 ---
 
-## Passerelle IA Résiliente (Gemini + OpenRouter)
+## Passerelle IA Résiliente (Free Tier, OpenRouter & Option Tier 1 Neon)
 
-Pour exploiter pleinement le **Free Tier Google AI Studio (`0 €`)** sans souffrir des quotas RPM/RPD ni des pics `503 UNAVAILABLE` :
+Open-Raven combine un mode **`0 €` par défaut ultra-résilient** (streaming natif + rotation multi-projets) et une **option API Payante (Tier 1)** strictement isolée pour les enquêtes demandant **`gemini-4-neon`** sans aucun pic `503` :
 
 ```mermaid
 flowchart LR
     CALL["Appel Agent"] --> SPLIT{"Rôle ?"}
-    SPLIT -- "fast\n(Forensics · Triage · Verdict)" --> LITE["gemini-3.5-flash-lite\n(~15 RPM · ~500 RPD)"]
-    SPLIT -- "reasoning\n(Hypotheses · Venn · Verifier B)" --> H1["gemini-4-hydrogen\nRotation Horizontale\nClé #1 → #2 → ... → #N"]
-    H1 -- "429 / 3×503\n(retry poli + cooldown court)" --> F38["gemini-3.8-flash\nClé #1 → #2 → ... → #N"]
+    SPLIT -- "fast · toujours 0 € si clé Free Tier\n(Forensics · Triage · Verdict)" --> LITE["gemini-3.5-flash-lite\n(Free Tier rapide)"]
+    SPLIT -- "reasoning + Option Tier 1 ON" --> PAID["Clé Gemini Payante (Tier 1)\ngemini-4-neon ou 4-hydrogen\n(60 RPM · 0 erreur 503 Free Tier)"]
+    SPLIT -- "reasoning · Mode 0 € Free Tier\n(Hypotheses · Venn · Verifier B)" --> H1["gemini-4-hydrogen\nRotation Horizontale\nClé #1 → #2 → ... → #N"]
+    H1 -- "429 / vague 503\n(retry poli + cooldown court)" --> F38["gemini-3.8-flash\nClé #1 → #2 → ... → #N"]
     F38 -- "épuisé" --> F36["gemini-3.6-flash\nClé #1 → #2 → ... → #N"]
     F36 -- "si clé OpenRouter" --> OR["nvidia/nemotron-3.5-super-vl:free\n(OpenRouter Vision)"]
     OR -- "ultime filet" --> LITE2["gemini-3.5-flash-lite\n→ gemini-3.1-flash-lite"]
 ```
 
-- **Smart Role Split** : l'extraction forensique initiale, le pré-tri sur planche-contact et le verdict final tournent sur `gemini-3.5-flash-lite`, réservant **100 % du quota `gemini-4-hydrogen`** au raisonnement géographique complexe.
-- **Rotation Horizontale Multi-Projets** : chaque clé issue d'un projet Google Cloud distinct dispose de son propre quota (~5 RPM / ~20 RPD par modèle). Sur `429` par minute ou `503` après 1 retry poli (2–3 s), seule la clé courante passe en cooldown court (`45–55 s`) et la clé suivante du **même modèle fort** prend immédiatement le relais avec transfert automatique du contexte (*handoff*).
-- **Mode Hybride OpenRouter** : en ajoutant une clé gratuite `openrouter.ai/keys`, tu peux soit utiliser `nvidia/nemotron-3.5-super-vl:free` en modèle principal (avec bascule automatique sur la chaîne horizontale Gemini et assainissement automatique des appels d'outils `thought_signature`), soit le garder en relais anti-saturation avant `flash-lite`.
+- **Smart Role Split (`0 €` maximal)** : l'extraction forensique, le pré-tri visuel, l'audit de recherche inversée et le verdict final tournent sur `gemini-3.5-flash-lite` (Free Tier), réservant **100 % du modèle de raisonnement** aux étapes critiques (Hypothèses, Venn, Vérification haute précision).
+- **Rotation Horizontale Multi-Projets (Free Tier)** : chaque clé issue d'un projet Google Cloud distinct possède son propre quota. En cas de `429` ou de `503` après un retry poli, seule la clé courante passe en pause courte et la clé suivante du **même modèle fort** reprend la main en conservant le contexte.
+- **Option API Payante Tier 1 (`gemini-4-neon`) strictement isolée** : activable d'un clic dans *Paramètres IA* (ou via `GEMINI_PAID_API_KEY` dans `.env`). Quand l'option est **désactivée**, la clé payante n'est **jamais appelée (`0 €` garanti)**. Quand elle est **activée**, seul le raisonnement passe sur la clé Tier 1 (`gemini-4-neon` ou `gemini-4-hydrogen`), tandis que les tâches rapides continuent à tourner gratuitement sur tes clés Free Tier.
+- **Mode Hybride OpenRouter** : en ajoutant une clé gratuite `openrouter.ai/keys`, tu peux soit utiliser `nvidia/nemotron-3.5-super-vl:free` en modèle principal (avec bascule automatique sur la chaîne horizontale Gemini), soit le garder en relais anti-saturation avant `flash-lite`.
 
 ---
 
@@ -237,10 +203,10 @@ flowchart LR
 
 | Couche | Technologies & Sources | Clé API requise ? |
 | :--- | :--- | :---: |
-| **IA Multimodale** | Google Gemini API (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`, `3.5-flash-lite`) + OpenRouter Vision optionnel | Oui (gratuite) |
+| **IA Multimodale** | Google Gemini API (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`, `3.5-flash-lite`), OpenRouter Vision optionnel, **Option Tier 1 `gemini-4-neon`** | Oui (gratuite · Tier 1 opt.) |
 | **Vision Locale (Cycle 3)** | PyTorch CPU · EigenPlaces / ConvNeXt-Tiny GeM · Kornia DISK + LightGlue · OpenCV MAGSAC++ | Non (100 % local) |
 | **Globe 3D & Cartographie** | MapLibre GL JS v5 · OpenFreeMap Vector Dark · Esri World Imagery Satellite | Non |
-| **OSINT & Encyclopédie** | DuckDuckGo (`ddgs`) · Wikipedia · Wikidata SPARQL (`wikibase:around`) | Non |
+| **OSINT & Encyclopédie** | DuckDuckGo (`ddgs`) · Wikipedia · Wikidata SPARQL | Non |
 | **Géospatial & Relief 3D** | OpenStreetMap Overpass QL (validé) · Nominatim · Photon Komoot · AWS Terrarium DEM | Non |
 | **Imagerie Street-Level** | Panoramax STAC · KartaView · Wikimedia Geosearch · *(Mapillary Graph v4 optionnel)* | Non *(Mapillary opt.)* |
 
@@ -251,7 +217,7 @@ flowchart LR
 ### Prérequis
 - **Python 3.11+**
 - **Node.js 20+** & `npm`
-- Une ou plusieurs clés API gratuites **Google AI Studio** ([aistudio.google.com/apikey](https://aistudio.google.com/apikey)) — *idéalement dans des projets Google Cloud distincts pour multiplier le pool RPM/RPD* — et/ou une clé **OpenRouter** ([openrouter.ai/keys](https://openrouter.ai/keys)).
+- Une ou plusieurs clés API gratuites **Google AI Studio** ([aistudio.google.com/apikey](https://aistudio.google.com/apikey)) — *idéalement dans des projets Google Cloud distincts pour multiplier le pool de requêtes* — et/ou une clé **OpenRouter** ([openrouter.ai/keys](https://openrouter.ai/keys)).
 
 ### 1. Cloner & configurer `.env`
 ```bash
@@ -264,6 +230,8 @@ Renseigne dans `.env` :
 GEMINI_API_KEY=votre_cle_projet_1
 # Optionnel : plusieurs clés de projets Google Cloud distincts pour rotation horizontale continue
 GEMINI_API_KEYS=votre_cle_projet_2,votre_cle_projet_3
+# Optionnel : clé dédiée Tier 1 payante pour activer gemini-4-neon (jamais appelée si l'option reste OFF)
+GEMINI_PAID_API_KEY=
 # Optionnel : clé gratuite OpenRouter (https://openrouter.ai/keys)
 OPENROUTER_API_KEY=
 ```
@@ -295,7 +263,7 @@ Puis ouvre **[http://127.0.0.1:5173](http://127.0.0.1:5173)** dans ton navigateu
 # Analyse en ligne de commande
 backend/.venv/bin/python backend/cli_test.py --cycles 1 /chemin/vers/photo.jpg
 
-# Suite complète de tests unitaires & d'intégration (48 tests)
+# Suite complète de tests unitaires & d'intégration (50 tests)
 backend/.venv/bin/pytest -q
 
 # Vérification TypeScript & build production frontend
@@ -313,7 +281,7 @@ bash scripts/check_secrets.sh --all
 ### Hygiène & Protection des Secrets
 - `.env` et toutes ses variantes (`**/.env*` hors `.env.example`) sont strictement exclus dans `.gitignore`.
 - Le script [`scripts/check_secrets.sh`](scripts/check_secrets.sh) bloque automatiquement tout commit contenant une clé Google `AIza...`, un token OpenRouter `sk-...`, Mapillary ou GitHub.
-- Les clés renseignées dans *Paramètres IA* côté interface restent confinées au `localStorage` du navigateur, transitent uniquement en mémoire vive par session et **ne sont jamais écrites dans l'état ni dans les exports JSON/Markdown**.
+- Les clés renseignées dans *Paramètres IA* côté interface (Free Tier, Tier 1 Payant, OpenRouter) restent confinées au `localStorage` du navigateur, transitent uniquement en mémoire vive par session et **ne sont jamais écrites dans l'état ni dans les exports JSON/Markdown**.
 - Les images externes sont servies via un proxy interne par identifiant validé par regex (aucun paramètre `?url=` arbitraire, protection anti-SSRF).
 
 ### Usage Responsable

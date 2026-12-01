@@ -10,7 +10,9 @@ import type {
 } from "../types/geoint";
 
 export interface StoredAiSettings extends ResolvedModelConfig {
+  use_paid_api: boolean;
   api_keys: string[];
+  paid_api_key: string;
   openrouter_api_keys: string[];
 }
 
@@ -23,7 +25,9 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   max_candidates: 3,
   enable_search_grounding: false,
   time_budget_seconds: null,
+  use_paid_api: false,
   api_keys: [],
+  paid_api_key: "",
   openrouter_api_keys: [],
 };
 
@@ -55,7 +59,9 @@ export function useModelSettings() {
     return {
       ...FALLBACK_CONFIG,
       ...stored,
+      use_paid_api: Boolean(stored.use_paid_api),
       api_keys: Array.isArray(stored.api_keys) ? stored.api_keys : [],
+      paid_api_key: typeof stored.paid_api_key === "string" ? stored.paid_api_key : "",
       openrouter_api_keys: Array.isArray(stored.openrouter_api_keys) ? stored.openrouter_api_keys : [],
     };
   });
@@ -71,7 +77,9 @@ export function useModelSettings() {
       if (Object.keys(stored).length === 0) {
         const merged: StoredAiSettings = {
           ...modelsRes.defaults,
+          use_paid_api: Boolean(modelsRes.defaults.use_paid_api),
           api_keys: [],
+          paid_api_key: "",
           openrouter_api_keys: [],
         };
         setConfig(merged);
@@ -105,6 +113,7 @@ export function useModelSettings() {
 
   const providers = useMemo<ProviderStatusItem[]>(() => {
     const uiGeminiCount = config.api_keys.map((k) => k.trim()).filter(Boolean).length;
+    const hasUiPaidGemini = config.paid_api_key.trim().length > 0;
     const uiOrCount = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean).length;
     return rawProviders.map((item) => {
       if (item.id === "openrouter" && uiOrCount > 0 && !item.configured) {
@@ -115,17 +124,28 @@ export function useModelSettings() {
           detail: `Actif (${uiOrCount} clé${uiOrCount > 1 ? "s" : ""} UI · Vision :free & frontier, relais anti-503)`,
         };
       }
-      if (item.id === "gemini" && uiGeminiCount > 0 && !item.configured) {
-        return {
-          ...item,
-          status: "ready",
-          configured: true,
-          detail: `Actif (${uiGeminiCount} clé${uiGeminiCount > 1 ? "s" : ""} UI)`,
-        };
+      if (item.id === "gemini") {
+        if (!item.configured && (uiGeminiCount > 0 || hasUiPaidGemini)) {
+          const parts: string[] = [];
+          if (uiGeminiCount > 0) parts.push(`${uiGeminiCount} clé${uiGeminiCount > 1 ? "s" : ""} Free UI`);
+          if (hasUiPaidGemini) parts.push("Clé Tier 1 Payante (UI)");
+          return {
+            ...item,
+            status: "ready",
+            configured: true,
+            detail: `Actif (${parts.join(" + ")})`,
+          };
+        }
+        if (item.configured && hasUiPaidGemini && !item.detail.includes("Tier 1")) {
+          return {
+            ...item,
+            detail: `${item.detail} + Clé Tier 1 Payante (UI)`,
+          };
+        }
       }
       return item;
     });
-  }, [rawProviders, config.api_keys, config.openrouter_api_keys]);
+  }, [rawProviders, config.api_keys, config.paid_api_key, config.openrouter_api_keys]);
 
   const updateConfig = useCallback((patch: Partial<StoredAiSettings>) => {
     setConfig((prev) => {
@@ -134,7 +154,9 @@ export function useModelSettings() {
         ...patch,
         max_cycles: Math.min(3, Math.max(1, patch.max_cycles ?? prev.max_cycles)),
         thinking_level: (patch.thinking_level ?? prev.thinking_level) as ThinkingLevel,
+        use_paid_api: patch.use_paid_api !== undefined ? Boolean(patch.use_paid_api) : prev.use_paid_api,
         api_keys: patch.api_keys !== undefined ? patch.api_keys : prev.api_keys,
+        paid_api_key: patch.paid_api_key !== undefined ? patch.paid_api_key : prev.paid_api_key,
         openrouter_api_keys:
           patch.openrouter_api_keys !== undefined
             ? patch.openrouter_api_keys
@@ -147,6 +169,7 @@ export function useModelSettings() {
 
   const toOverridePayload = useCallback((): ModelConfigOverride => {
     const cleanKeys = config.api_keys.map((k) => k.trim()).filter(Boolean);
+    const cleanPaidKey = config.paid_api_key.trim();
     const cleanOrKeys = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean);
     return {
       reasoning_model: config.reasoning_model.trim() || FALLBACK_CONFIG.reasoning_model,
@@ -156,7 +179,9 @@ export function useModelSettings() {
       max_cycles: config.max_cycles,
       enable_search_grounding: config.enable_search_grounding,
       time_budget_seconds: config.time_budget_seconds,
+      use_paid_api: config.use_paid_api,
       api_keys: cleanKeys.length > 0 ? cleanKeys : undefined,
+      paid_api_key: cleanPaidKey ? cleanPaidKey : undefined,
       openrouter_api_keys: cleanOrKeys.length > 0 ? cleanOrKeys : undefined,
     };
   }, [config]);

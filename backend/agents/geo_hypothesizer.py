@@ -107,6 +107,35 @@ class _RawHypothesesOutput(BaseModel):
     planned_overpass_queries: list[_RawPlannedOverpass] = Field(default_factory=list)
 
 
+_CYCLE1_CORE_TOOLS: frozenset[str] = frozenset(
+    {
+        "web_search",
+        "wiki_lookup",
+        "geocode_place",
+        "osm_regional_brand_search",
+        "reverse_image_search",
+    }
+)
+
+
+def _select_declarations_for_stage(
+    declarations: list[types.FunctionDeclaration],
+    stage: str,
+) -> list[types.FunctionDeclaration]:
+    """
+    Filtre les déclarations d'outils selon l'étape de l'entonnoir sans aucune perte de précision :
+      - Cycle 1 (`region_city`) : garde les 5 outils macro/identification (Web, Wiki, Geocode, Enseignes régionales,
+        Reverse Image) et évite d'envoyer 6 schémas micro-locaux inutilisables avant d'avoir une zone (<= 5 km),
+        réduisant de ~60 % le payload schémas sur chaque tour !
+      - Cycles 2 (`district`) & 3 (`street`) : conserve 100 % des 11 outils (Overpass, Proximité, Topologie village,
+        Géométrie routière OSM, Horizon MNT 3D, Wikidata spatial...).
+    """
+    if stage != "region_city" or len(declarations) <= 6:
+        return declarations
+    filtered = [d for d in declarations if getattr(d, "name", "") in _CYCLE1_CORE_TOOLS]
+    return filtered or declarations
+
+
 class GeoHypothesizerAgent(BaseAgent):
     """Raffine progressivement Continent/Pays -> Région/Ville -> Quartier -> Rues/Carrefours."""
 
@@ -323,16 +352,19 @@ class GeoHypothesizerAgent(BaseAgent):
                 return result
 
             tools_deadline = ctx.sub_deadline(55.0, reserve_s=16.0, libre_max_s=140.0)
+            stage_declarations = _select_declarations_for_stage(ctx.tool_bundle.declarations, stage)
+            tool_loop_image_parts = ctx.gemini_tool_loop_image_parts()
             try:
                 tool_result = await ctx.gateway.generate_with_tools(
-                    initial_contents=[*all_image_parts, user_prompt + presweep_context],
+                    initial_contents=[*tool_loop_image_parts, user_prompt + presweep_context],
                     config=ctx.state.config,
                     system_instruction=system_instruction,
-                    function_declarations=ctx.tool_bundle.declarations,
+                    function_declarations=stage_declarations,
                     tool_executor=_dispatch_tool,
                     thinking_level=thinking,
                     max_tool_rounds=max_rounds,
                     api_keys=ctx.api_keys,
+                    paid_api_key=ctx.paid_api_key,
                     openrouter_api_keys=ctx.openrouter_api_keys,
                     timeout_override_s=ctx.call_timeout_seconds(
                         floor_s=20.0,
@@ -402,6 +434,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     system_instruction=system_instruction,
                     thinking_level=synth_thinking,
                     api_keys=ctx.api_keys,
+                    paid_api_key=ctx.paid_api_key,
                     openrouter_api_keys=ctx.openrouter_api_keys,
                     timeout_override_s=36.0 if ctx.deadline_monotonic is not None else 75.0,
                     deadline_monotonic=ctx.deadline_monotonic,
@@ -833,6 +866,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 ),
                 thinking_level=venn_thinking,
                 api_keys=ctx.api_keys,
+                paid_api_key=ctx.paid_api_key,
                 openrouter_api_keys=ctx.openrouter_api_keys,
                 timeout_override_s=32.0 if ctx.deadline_monotonic is not None else 60.0,
                 deadline_monotonic=ctx.sub_deadline(34.0, reserve_s=22.0),

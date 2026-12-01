@@ -27,7 +27,9 @@ export interface ModelConfigOverride {
   max_cycles?: number;
   enable_search_grounding?: boolean;
   time_budget_seconds?: number | null;
+  use_paid_api?: boolean;
   api_keys?: string[];
+  paid_api_key?: string;
   openrouter_api_keys?: string[];
 }
 
@@ -40,6 +42,7 @@ export interface ResolvedModelConfig {
   max_candidates: number;
   enable_search_grounding: boolean;
   time_budget_seconds: number | null;
+  use_paid_api?: boolean;
 }
 
 export interface DrilldownPayload {

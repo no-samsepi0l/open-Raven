@@ -73,7 +73,7 @@ GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=False,
         recommended_roles=["reasoning"],
-        description="Modèle avancé haute précision (optionnel avec clé API payante).",
+        description="Modèle Frontier Gemini 4 haute précision (~$3/$15 / 1M tokens · Tier 1 payant dédié, 0 erreur 503 Free Tier).",
     ),
     ModelInfo(
         id="gemini-4-carbon",
@@ -139,6 +139,12 @@ def get_model_spec(model_id: str) -> ModelInfo:
         recommended_roles=["reasoning"],
         description="ID de modèle personnalisé défini dynamiquement.",
     )
+
+
+def is_paid_only_gemini_model(model_id: str) -> bool:
+    """Retourne True uniquement pour les modèles Gemini réservés à l'API payante (ex. gemini-4-neon)."""
+    spec = get_model_spec(model_id)
+    return spec.provider == "gemini" and spec.tier == "paid"
 
 
 def clamp_thinking_level(model_id: str, desired: ThinkingLevel | None) -> ThinkingLevel | None:

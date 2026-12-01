@@ -239,6 +239,7 @@ async def verify_candidate_with_aerial_orthophoto(
         role="fast",
         thinking_level="low",
         api_keys=ctx.api_keys,
+        paid_api_key=ctx.paid_api_key,
         openrouter_api_keys=ctx.openrouter_api_keys,
         timeout_override_s=ctx.call_timeout_seconds(floor_s=15.0, ceiling_s=32.0),
         deadline_monotonic=ctx.sub_deadline(32.0, reserve_s=4.0, libre_max_s=40.0),

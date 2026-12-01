@@ -1,4 +1,16 @@
-import { Globe, KeyRound, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Timer, Trash2, X } from "lucide-react";
+import {
+  Check,
+  Globe,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Timer,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { StoredAiSettings } from "../../hooks/useModelSettings";
 import type { ModelInfo, ThinkingLevel } from "../../types/geoint";
@@ -6,10 +18,13 @@ import type { ModelInfo, ThinkingLevel } from "../../types/geoint";
 interface AiSettingsPanelProps {
   models: ModelInfo[];
   config: StoredAiSettings;
+  backendHasPaidKey?: boolean;
   refreshingOpenRouter?: boolean;
   onRefreshOpenRouter?: () => void;
   onUpdate: (patch: Partial<StoredAiSettings>) => void;
 }
+
+const PAID_ONLY_GEMINI_IDS = new Set(["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]);
 
 const THINKING_LEVELS: Array<{ value: ThinkingLevel; label: string }> = [
   { value: "low", label: "Low" },
@@ -34,6 +49,7 @@ function maskKey(k: string): string {
 export function AiSettingsPanel({
   models,
   config,
+  backendHasPaidKey = false,
   refreshingOpenRouter = false,
   onRefreshOpenRouter,
   onUpdate,
@@ -41,6 +57,7 @@ export function AiSettingsPanel({
   const [open, setOpen] = useState(false);
   const [customId, setCustomId] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
+  const [newPaidApiKey, setNewPaidApiKey] = useState("");
   const [newOpenRouterKey, setNewOpenRouterKey] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -54,10 +71,19 @@ export function AiSettingsPanel({
     return () => window.removeEventListener("mousedown", onOutside);
   }, []);
 
+  const isPaidOnlyGemini = (id: string) => {
+    if (PAID_ONLY_GEMINI_IDS.has(id)) return true;
+    const found = models.find((m) => m.id === id);
+    return Boolean(found && found.tier === "paid" && found.provider !== "openrouter");
+  };
+
   const applyCustomModel = () => {
     const trimmed = customId.trim();
     if (!trimmed) return;
-    onUpdate({ reasoning_model: trimmed });
+    onUpdate({
+      reasoning_model: trimmed,
+      ...(isPaidOnlyGemini(trimmed) ? { use_paid_api: true } : {}),
+    });
     setCustomId("");
   };
 
@@ -68,6 +94,23 @@ export function AiSettingsPanel({
     setNewApiKey("");
   };
 
+  const savePaidApiKey = () => {
+    const trimmed = newPaidApiKey.trim();
+    if (!trimmed) return;
+    onUpdate({ paid_api_key: trimmed });
+    setNewPaidApiKey("");
+  };
+
+  const togglePaidApi = () => {
+    if (!config.use_paid_api) {
+      const nextModel = isPaidOnlyGemini(config.reasoning_model) ? config.reasoning_model : "gemini-4-neon";
+      onUpdate({ use_paid_api: true, reasoning_model: nextModel });
+    } else {
+      const nextModel = isPaidOnlyGemini(config.reasoning_model) ? "gemini-4-hydrogen" : config.reasoning_model;
+      onUpdate({ use_paid_api: false, reasoning_model: nextModel });
+    }
+  };
+
   const addOpenRouterKey = () => {
     const trimmed = newOpenRouterKey.trim();
     if (!trimmed || config.openrouter_api_keys.includes(trimmed)) return;
@@ -75,7 +118,9 @@ export function AiSettingsPanel({
     setNewOpenRouterKey("");
   };
 
-  const totalExtraKeys = config.api_keys.length + config.openrouter_api_keys.length;
+  const hasSavedPaidKey = config.paid_api_key.trim().length > 0;
+  const totalExtraKeys =
+    config.api_keys.length + config.openrouter_api_keys.length + (hasSavedPaidKey ? 1 : 0);
   const openRouterFreeModels = models.filter(
     (m) => (m.provider === "openrouter" || m.id.includes("/")) && m.tier === "free"
   );
@@ -92,11 +137,18 @@ export function AiSettingsPanel({
         className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
           open
             ? "border-white/35 bg-white/15 text-white"
-            : "border-white/12 bg-white/[0.04] text-zinc-200 hover:border-white/25 hover:bg-white/[0.08]"
+            : config.use_paid_api
+              ? "border-amber-400/35 bg-amber-500/10 text-amber-100 hover:border-amber-400/50 hover:bg-amber-500/15"
+              : "border-white/12 bg-white/[0.04] text-zinc-200 hover:border-white/25 hover:bg-white/[0.08]"
         }`}
       >
-        <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-300" />
+        <SlidersHorizontal className={`h-3.5 w-3.5 ${config.use_paid_api ? "text-amber-300" : "text-zinc-300"}`} />
         <span className="hidden sm:inline">Paramètres IA</span>
+        {config.use_paid_api && (
+          <span className="rounded border border-amber-400/35 bg-amber-500/20 px-1 py-0.2 font-mono text-[9px] text-amber-200">
+            TIER 1
+          </span>
+        )}
         {totalExtraKeys > 0 && (
           <span className="rounded bg-white/12 px-1.5 py-0.2 font-mono text-[9px] text-zinc-200">
             +{totalExtraKeys}
@@ -140,7 +192,17 @@ export function AiSettingsPanel({
               </div>
               <select
                 value={models.some((m) => m.id === config.reasoning_model) ? config.reasoning_model : "__custom__"}
-                onChange={(e) => e.target.value !== "__custom__" && onUpdate({ reasoning_model: e.target.value })}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "__custom__") return;
+                  if (isPaidOnlyGemini(val)) {
+                    onUpdate({ reasoning_model: val, use_paid_api: true });
+                  } else if (val.includes("/")) {
+                    onUpdate({ reasoning_model: val, use_paid_api: false });
+                  } else {
+                    onUpdate({ reasoning_model: val });
+                  }
+                }}
                 className="w-full rounded-lg border border-white/12 bg-black/70 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-white/35 focus:outline-none"
               >
                 {openRouterFreeModels.length > 0 && (
@@ -214,6 +276,120 @@ export function AiSettingsPanel({
                   className="w-full rounded-lg border border-white/12 bg-black/60 px-2 py-1.5 font-mono text-[11px] text-zinc-200 focus:border-white/35 focus:outline-none"
                 />
               </div>
+            </div>
+
+            {/* Option dédiée API Gemini Payante (Tier 1 + Gemini 4 Neon) */}
+            <div className="rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-300 shrink-0" />
+                  <span className="text-[11px] font-semibold text-amber-100">
+                    Option API Gemini Payante (Tier 1)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={config.use_paid_api}
+                  onClick={togglePaidApi}
+                  className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border transition-colors cursor-pointer ${
+                    config.use_paid_api
+                      ? "border-amber-300/60 bg-amber-400/40"
+                      : "border-white/15 bg-zinc-900"
+                  }`}
+                  title={
+                    config.use_paid_api
+                      ? "Désactiver l'API Payante (retour 0 € Free Tier)"
+                      : "Activer l'API Payante Tier 1 avec Gemini 4 Neon"
+                  }
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 translate-y-0.5 rounded-full transition-transform ${
+                      config.use_paid_api ? "translate-x-4.5 bg-amber-200" : "translate-x-0.5 bg-zinc-500"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ use_paid_api: true, reasoning_model: "gemini-4-neon" })}
+                  className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                    config.use_paid_api && config.reasoning_model === "gemini-4-neon"
+                      ? "border-amber-300/60 bg-amber-400/18 text-amber-50"
+                      : "border-white/10 bg-black/45 text-zinc-300 hover:border-amber-400/35 hover:text-amber-100"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-semibold">
+                    <span>Gemini 4 Neon</span>
+                    {config.use_paid_api && config.reasoning_model === "gemini-4-neon" && (
+                      <Check className="h-3 w-3 text-amber-300 shrink-0" />
+                    )}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[9px] text-amber-200/80">$3/$15 · Précision max</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ use_paid_api: true, reasoning_model: "gemini-4-hydrogen" })}
+                  className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                    config.use_paid_api && config.reasoning_model === "gemini-4-hydrogen"
+                      ? "border-amber-300/60 bg-amber-400/18 text-amber-50"
+                      : "border-white/10 bg-black/45 text-zinc-300 hover:border-amber-400/35 hover:text-amber-100"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1 text-[11px] font-semibold">
+                    <span>4 Hydrogen Tier 1</span>
+                    {config.use_paid_api && config.reasoning_model === "gemini-4-hydrogen" && (
+                      <Check className="h-3 w-3 text-amber-300 shrink-0" />
+                    )}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[9px] text-zinc-400">$1.5/$7.5 · 2× éco, 0×503</div>
+                </button>
+              </div>
+
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  value={newPaidApiKey}
+                  onChange={(e) => setNewPaidApiKey(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && savePaidApiKey()}
+                  placeholder="AIzaSy... (clé projet Google Cloud Tier 1)"
+                  className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/50 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={savePaidApiKey}
+                  disabled={!newPaidApiKey.trim()}
+                  className="rounded-lg border border-amber-400/35 bg-amber-500/18 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/28 disabled:opacity-40 cursor-pointer"
+                >
+                  {hasSavedPaidKey ? "Remplacer" : "Enregistrer"}
+                </button>
+              </div>
+
+              {hasSavedPaidKey ? (
+                <div className="flex items-center justify-between rounded-lg border border-amber-400/20 bg-black/45 px-2 py-1 font-mono text-[10px]">
+                  <span className="text-amber-200">Clé Tier 1 · {maskKey(config.paid_api_key.trim())}</span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdate({ paid_api_key: "" })}
+                    className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                    title="Supprimer la clé API payante"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ) : backendHasPaidKey ? (
+                <div className="rounded-lg border border-amber-400/20 bg-black/40 px-2 py-1 font-mono text-[10px] text-amber-200/90">
+                  GEMINI_PAID_API_KEY active depuis .env
+                </div>
+              ) : null}
+
+              <p className="text-[10px] text-zinc-400 leading-snug">
+                Strictement isolée : facturée uniquement pour le raisonnement quand l&apos;option est active (ou
+                si <span className="font-mono text-amber-200">Neon</span> est choisi). Tes clés gratuites gardent
+                Forensics / Triage / Verdict à <span className="text-zinc-200 font-medium">0 €</span>.
+              </p>
             </div>
 
             {/* Pool Multi-Clés API OpenRouter */}
@@ -419,6 +595,7 @@ export function AiSettingsPanel({
                     max_cycles: 1,
                     time_budget_seconds: 60,
                     enable_search_grounding: false,
+                    use_paid_api: false,
                   })
                 }
                 className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white cursor-pointer"

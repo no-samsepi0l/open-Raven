@@ -303,7 +303,8 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
     assert switches2 == [("gemini-4-hydrogen (Clé #1)", "gemini-4-hydrogen (Clé #2)", "503_key_rotated")]
     assert gw2._is_model_overloaded("gemini-4-hydrogen") is False  # noqa: SLF001
 
-    # Cas 3 : 3 clés distinctes sur Hydrogen en 503 persistant -> pause douce 60s et relais sur gemini-3.8-flash (Clé #1)
+    # Cas 3 : 2 clés distinctes sur Hydrogen en 503 persistant -> sortie rapide (pas de 2e retry sur Clé #2,
+    # Clés #3/#4 non gaspillées) -> pause douce 60s et relais immédiat sur gemini-3.8-flash (Clé #1)
     called_case3: list[tuple[int, str]] = []
 
     def _make_case3_cli(key_num: int):
@@ -329,9 +330,129 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
     )
     assert resp3.text == '{"status": "ok_flash"}'
     assert used3 == "gemini-3.8-flash (Clé #1)"
-    # Clé #4 sur Hydrogen n'a pas été perdue car 3 clés distinctes ont suffi à confirmer la surcharge Hydrogen
-    assert (4, "gemini-4-hydrogen") not in called_case3
+    # Clé #1 (2 essais : initial + 1 retry poli) + Clé #2 (1 seul essai) -> confirme la vague 503 et passe à 3.8-flash !
+    assert called_case3 == [
+        (1, "gemini-4-hydrogen"),
+        (1, "gemini-4-hydrogen"),
+        (2, "gemini-4-hydrogen"),
+        (1, "gemini-3.8-flash"),
+    ]
     assert gw3._is_model_overloaded("gemini-4-hydrogen") is True  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536_resize() -> None:
+    """
+    Vérifie les 3 optimisations anti-503 / anti-timeout sans perte de précision :
+      1. `generate_content_stream` fusionne texte + `function_call` en préservant intégralement `thought_signature`,
+         `grounding_metadata` et transmet `HttpOptions(timeout=...)` (`X-Server-Timeout`).
+      2. `_select_declarations_for_stage` allège le Cycle 1 (5 outils macro au lieu de 11) tout en gardant 100 % des
+         11 outils aux Cycles 2 (`district`) et 3 (`street`).
+      3. `resize_jpeg_bytes_max_side` ramène les images > 1536 px à <= 1536 px pour la boucle d'outils multi-tours.
+    """
+    from google.genai import types as genai_types
+
+    from backend.agents.geo_hypothesizer import _select_declarations_for_stage
+    from backend.tools.image_utils import resize_jpeg_bytes_max_side
+    from backend.tools.tool_registry import build_default_tool_bundle
+
+    seen_http_timeouts: list[int | None] = []
+
+    class _StreamingModels:
+        async def generate_content_stream(self, *, model: str, contents, config):
+            http_opts = getattr(config, "http_options", None)
+            seen_http_timeouts.append(getattr(http_opts, "timeout", None))
+
+            async def _gen():
+                # Chunk 1 : pensée interne (doit être ignorée du texte final) + début texte
+                yield SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part(text="raisonnement interne", thought=True),
+                                    genai_types.Part.from_text(text='{"city": '),
+                                ],
+                            ),
+                            finish_reason=None,
+                            grounding_metadata=SimpleNamespace(
+                                grounding_chunks=[SimpleNamespace(web=SimpleNamespace(uri="https://example.org/clue"))]
+                            ),
+                        )
+                    ],
+                    prompt_feedback=None,
+                    usage_metadata=None,
+                )
+                # Chunk 2 : suite texte + appel d'outil portant une thought_signature Google
+                signed_fc_part = genai_types.Part(
+                    function_call=genai_types.FunctionCall(id="fc_1", name="geocode_place", args={"query": "Bled"}),
+                    thought_signature=b"signed-bytes-xyz",
+                )
+                yield SimpleNamespace(
+                    candidates=[
+                        SimpleNamespace(
+                            content=genai_types.Content(
+                                role="model",
+                                parts=[
+                                    genai_types.Part.from_text(text='"Bled"}'),
+                                    signed_fc_part,
+                                ],
+                            ),
+                            finish_reason="STOP",
+                            grounding_metadata=None,
+                        )
+                    ],
+                    prompt_feedback=None,
+                    usage_metadata=None,
+                )
+
+            return _gen()
+
+    settings = Settings(GEMINI_API_KEY="k1", _env_file=None)
+    gw = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_StreamingModels())),
+    )
+    resp, used_model, _ = await gw._invoke_raw(  # noqa: SLF001
+        contents="Analyse streamée",
+        config=settings.resolve_model_config(),
+        timeout_override_s=45.0,
+    )
+    assert used_model == "gemini-4-hydrogen"
+    assert resp.text == '{"city": "Bled"}'
+    assert seen_http_timeouts == [45000]
+    assert resp.function_calls is not None and len(resp.function_calls) == 1
+    assert resp.function_calls[0].name == "geocode_place"
+    # Vérifie que la thought_signature Google a été intégralement conservée sur la Part du candidat !
+    fc_parts = [p for p in resp.candidates[0].content.parts if getattr(p, "function_call", None) is not None]
+    assert len(fc_parts) == 1
+    assert fc_parts[0].thought_signature == b"signed-bytes-xyz"
+    assert resp.candidates[0].grounding_metadata.grounding_chunks[0].web.uri == "https://example.org/clue"
+
+    # 2. Filtrage d'outils par étape (Cycle 1 = 5 outils macro, Cycles 2 & 3 = 11 outils complets)
+    bundle = build_default_tool_bundle(settings)
+    c1_tools = _select_declarations_for_stage(bundle.declarations, "region_city")
+    c2_tools = _select_declarations_for_stage(bundle.declarations, "district")
+    c3_tools = _select_declarations_for_stage(bundle.declarations, "street")
+    assert len(c1_tools) == 5
+    assert {t.name for t in c1_tools} == {
+        "web_search",
+        "wiki_lookup",
+        "geocode_place",
+        "osm_regional_brand_search",
+        "reverse_image_search",
+    }
+    assert len(c2_tools) == len(bundle.declarations) == 11
+    assert len(c3_tools) == len(bundle.declarations) == 11
+
+    # 3. Redimensionnement <= 1536 px pour la boucle d'outils multi-tours
+    big_jpg = _make_jpeg(2048, 1536)
+    small_jpg = _make_jpeg(1024, 768)
+    resized = resize_jpeg_bytes_max_side(big_jpg, max_side=1536)
+    with Image.open(io.BytesIO(resized)) as im_res:
+        assert max(im_res.size) == 1536
+    assert resize_jpeg_bytes_max_side(small_jpg, max_side=1536) == small_jpg
 
 
 @pytest.mark.asyncio
@@ -2333,6 +2454,266 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
     assert gemini_attempts == [(1, "gemini-4-hydrogen"), (2, "gemini-4-hydrogen")]
     assert "gemini-4-hydrogen (Clé #2)" == result.model_used
     assert "Lauterbrunnen" in result.text
+
+
+@pytest.mark.asyncio
+async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak() -> None:
+    """Vérifie l'option API Gemini Payante (Tier 1) + gemini-4-neon : isolation 0 € stricte, mode hybride, paid-only, garde 400 et 0 fuite de clé."""
+    free_calls: list[tuple[str, str]] = []
+    paid_calls: list[tuple[str, str]] = []
+
+    def _build_fake_models(bucket: list[tuple[str, str]]):
+        class _FakeModels:
+            async def generate_content(self, *, model: str, contents, config):
+                schema = getattr(config, "response_schema", None)
+                schema_name = schema.__name__ if schema is not None else "text"
+                bucket.append((model, schema_name))
+
+                if schema_name == "_RawForensicOutput":
+                    data = {
+                        "summary": "Chalet bernois avec volets en bois et montagne enneigée.",
+                        "estimated_hemisphere": "north",
+                        "driving_side": "right",
+                        "detected_languages": ["allemand"],
+                        "ocr_strings": ["Grindelwald"],
+                        "initial_region_hints": ["Oberland bernois, Suisse"],
+                        "clues": [
+                            {
+                                "category": "architecture",
+                                "label": "Chalet bernois",
+                                "description": "Balcon sculpté en mélèze",
+                                "ocr_text": None,
+                                "geo_implication": "Canton de Berne, Suisse",
+                                "confidence": 0.92,
+                                "bbox_2d": [100, 100, 600, 800],
+                            }
+                        ],
+                    }
+                elif schema_name == "_RawHypothesesOutput":
+                    data = {
+                        "funnel_zones": [
+                            {
+                                "level": "city",
+                                "label": "Grindelwald, Suisse",
+                                "center_lat": 46.6242,
+                                "center_lng": 8.0414,
+                                "radius_km": 6.0,
+                            }
+                        ],
+                        "candidates": [
+                            {
+                                "name": "Grindelwald",
+                                "country": "Suisse",
+                                "region": "Canton de Berne",
+                                "city": "Grindelwald",
+                                "street_hint": "Dorfstrasse",
+                                "lat": 46.6242,
+                                "lng": 8.0414,
+                                "uncertainty_radius_m": 1500.0,
+                                "prior_confidence": 0.91,
+                                "rationale": "Ciblage haute précision via Gemini 4 Neon Tier 1.",
+                                "supporting_clues": ["clue_01"],
+                                "source": "visual_reasoning",
+                            }
+                        ],
+                        "planned_overpass_queries": [],
+                    }
+                elif schema_name == "_RawFinalVerdictOutput":
+                    data = {
+                        "best_candidate_id": "c1_cand_01",
+                        "lat": 46.6242,
+                        "lng": 8.0414,
+                        "estimated_error_m": 1500.0,
+                        "confidence_score": 91,
+                        "location_label": "Grindelwald, Suisse",
+                        "country": "Suisse",
+                        "region": "Canton de Berne",
+                        "city": "Grindelwald",
+                        "address_or_street": "Dorfstrasse",
+                        "summary": "Localisation confirmée à Grindelwald.",
+                        "key_evidence": ["Chalet bernois"],
+                        "caveats": [],
+                    }
+                else:
+                    data = {}
+                return SimpleNamespace(text=json.dumps(data), parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+
+    secret_paid_token = "paid-dummy-secret-tier1-unit-test"
+
+    # --- Scénario 1 & 2 : Free Tier + Paid Tier 1 coexistent ---
+    settings_hybrid = Settings(
+        GEMINI_API_KEY="free-dummy-k1",
+        GEMINI_PAID_API_KEY="",
+        MAX_CYCLES=1,
+        _env_file=None,
+    )
+    gw_hybrid = GeminiGateway(
+        settings=settings_hybrid,
+        clients_pool=[_build_fake_models(free_calls)],
+        paid_client=_build_fake_models(paid_calls),
+        max_retries_per_model=0,
+        base_backoff_seconds=0.01,
+    )
+    store_hybrid = SessionStore(ttl_seconds=600)
+    app_hybrid = create_app(
+        settings=settings_hybrid,
+        gateway=gw_hybrid,
+        session_store=store_hybrid,
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+        tool_bundle=ToolBundle(),
+    )
+
+    transport_hybrid = httpx.ASGITransport(app=app_hybrid)
+    async with httpx.AsyncClient(transport=transport_hybrid, base_url="http://test") as client:
+        # 1) use_paid_api=False -> ISOLATION 0 € STRICTE : paid_client ne doit JAMAIS être appelé !
+        r_free = await client.post(
+            "/api/investigate",
+            files={"image": ("free.jpg", _make_jpeg(), "image/jpeg")},
+            data={
+                "model_config": json.dumps(
+                    {
+                        "use_paid_api": False,
+                        "reasoning_model": "gemini-4-hydrogen",
+                        "paid_api_key": secret_paid_token,
+                        "max_cycles": 1,
+                    }
+                )
+            },
+        )
+        assert r_free.status_code == 202
+        s_free = store_hybrid.get(r_free.json()["investigation_id"])
+        assert s_free is not None and s_free.task is not None
+        await s_free.task
+        assert paid_calls == [], f"La clé payante ne doit jamais être appelée quand use_paid_api=False ({paid_calls})"
+        assert ("gemini-4-hydrogen", "_RawHypothesesOutput") in free_calls
+        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
+
+        # 2) use_paid_api=True (sans reasoning_model explicite -> défaut gemini-4-neon !)
+        free_calls.clear()
+        paid_calls.clear()
+        r_paid = await client.post(
+            "/api/investigate",
+            files={"image": ("paid.jpg", _make_jpeg(), "image/jpeg")},
+            data={
+                "model_config": json.dumps(
+                    {
+                        "use_paid_api": True,
+                        "paid_api_key": secret_paid_token,
+                        "max_cycles": 1,
+                    }
+                )
+            },
+        )
+        assert r_paid.status_code == 202
+        paid_start = r_paid.json()
+        assert paid_start["resolved_config"]["use_paid_api"] is True
+        assert paid_start["resolved_config"]["reasoning_model"] == "gemini-4-neon"
+        assert secret_paid_token not in json.dumps(paid_start)
+
+        inv_paid = paid_start["investigation_id"]
+        s_paid = store_hybrid.get(inv_paid)
+        assert s_paid is not None and s_paid.task is not None
+        await s_paid.task
+
+        # Le raisonnement tourne sur paid_client avec gemini-4-neon, JAMAIS sur free_client !
+        assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_calls
+        assert all(model != "gemini-4-neon" for model, _ in free_calls)
+        # Les tâches rapides (Forensics, Verdict) restent sur free_client à 0 € !
+        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
+        assert ("gemini-3.5-flash-lite", "_RawFinalVerdictOutput") in free_calls
+        assert all(schema not in ("_RawForensicOutput", "_RawFinalVerdictOutput") for _, schema in paid_calls)
+
+        st_paid = (await client.get(f"/api/investigations/{inv_paid}")).json()
+        assert st_paid["status"] == "completed"
+        assert st_paid["active_reasoning_model"] == "gemini-4-neon (Payant · Tier 1)"
+        assert secret_paid_token not in json.dumps(st_paid)
+
+        r_json_exp = await client.get(f"/api/investigations/{inv_paid}/export?format=json")
+        r_md_exp = await client.get(f"/api/investigations/{inv_paid}/export?format=markdown")
+        assert r_json_exp.status_code == 200 and secret_paid_token not in r_json_exp.text
+        assert r_md_exp.status_code == 200 and secret_paid_token not in r_md_exp.text
+
+    # --- Scénario 3 : Garde HTTP 400 si Neon / use_paid_api demandé SANS clé payante ---
+    settings_no_paid = Settings(GEMINI_API_KEY="free-only-k1", GEMINI_PAID_API_KEY="", _env_file=None)
+    gw_no_paid = GeminiGateway(
+        settings=settings_no_paid,
+        clients_pool=[_build_fake_models([])],
+        max_retries_per_model=0,
+    )
+    app_no_paid = create_app(
+        settings=settings_no_paid,
+        gateway=gw_no_paid,
+        session_store=SessionStore(ttl_seconds=600),
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+        tool_bundle=ToolBundle(),
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_no_paid), base_url="http://test") as client:
+        r_err_neon = await client.post(
+            "/api/investigate",
+            files={"image": ("no_paid.jpg", _make_jpeg(), "image/jpeg")},
+            data={"model_config": json.dumps({"reasoning_model": "gemini-4-neon"})},
+        )
+        assert r_err_neon.status_code == 400
+        assert "clé API Gemini payante" in r_err_neon.json()["detail"]
+
+        r_err_toggle = await client.post(
+            "/api/investigate",
+            files={"image": ("no_paid2.jpg", _make_jpeg(), "image/jpeg")},
+            data={"model_config": json.dumps({"use_paid_api": True})},
+        )
+        assert r_err_toggle.status_code == 400
+
+    # --- Scénario 4 : Mode 100 % clé payante (0 clé Free Tier) ---
+    paid_only_calls: list[tuple[str, str]] = []
+    settings_paid_only = Settings(
+        GEMINI_API_KEY="",
+        GEMINI_API_KEYS="",
+        GEMINI_PAID_API_KEY="paid-only-dummy-key",
+        OPENROUTER_API_KEY="",
+        MAX_CYCLES=1,
+        _env_file=None,
+    )
+    gw_paid_only = GeminiGateway(
+        settings=settings_paid_only,
+        paid_client=_build_fake_models(paid_only_calls),
+        max_retries_per_model=0,
+        base_backoff_seconds=0.01,
+    )
+    store_paid_only = SessionStore(ttl_seconds=600)
+    app_paid_only = create_app(
+        settings=settings_paid_only,
+        gateway=gw_paid_only,
+        session_store=store_paid_only,
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+        tool_bundle=ToolBundle(),
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_paid_only), base_url="http://test") as client:
+        r_health = await client.get("/api/health")
+        assert r_health.status_code == 200
+        assert r_health.json()["gemini_paid_configured"] is True
+
+        r_prov = await client.get("/api/providers/status")
+        assert r_prov.status_code == 200
+        provs = r_prov.json()["providers"]
+        assert len(provs) == 8
+        gem_prov = next(p for p in provs if p["id"] == "gemini")
+        assert gem_prov["status"] == "ready"
+        assert "Tier 1" in gem_prov["detail"]
+
+        r_run = await client.post(
+            "/api/investigate",
+            files={"image": ("paid_only.jpg", _make_jpeg(), "image/jpeg")},
+            data={"model_config": json.dumps({"use_paid_api": True, "max_cycles": 1})},
+        )
+        assert r_run.status_code == 202
+        s_only = store_paid_only.get(r_run.json()["investigation_id"])
+        assert s_only is not None and s_only.task is not None
+        await s_only.task
+        assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_only_calls
+        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in paid_only_calls
+
 
 
 

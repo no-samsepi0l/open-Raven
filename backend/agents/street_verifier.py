@@ -365,6 +365,7 @@ class StreetImageryVerifierAgent(BaseAgent):
                 system_instruction="Tu es un trieur visuel GEOINT strict. Élimine sans complaisance les rues différentes.",
                 thinking_level="low",
                 api_keys=ctx.api_keys,
+                paid_api_key=ctx.paid_api_key,
                 openrouter_api_keys=ctx.openrouter_api_keys,
                 timeout_override_s=ctx.call_timeout_seconds(floor_s=10.0, ceiling_s=28.0, reserve_s=10.0),
                 deadline_monotonic=ctx.sub_deadline(28.0, reserve_s=10.0, libre_max_s=35.0),
@@ -427,6 +428,7 @@ class StreetImageryVerifierAgent(BaseAgent):
             system_instruction=build_verifier_system_instruction(),
             thinking_level=ctx.effective_thinking(ctx.state.config.thinking_level),
             api_keys=ctx.api_keys,
+            paid_api_key=ctx.paid_api_key,
             openrouter_api_keys=ctx.openrouter_api_keys,
             timeout_override_s=ctx.call_timeout_seconds(
                 floor_s=15.0,

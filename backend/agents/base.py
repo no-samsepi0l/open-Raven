@@ -18,6 +18,7 @@ from backend.providers.aggregator import StreetImageryAggregator
 from backend.schemas.events import SSEEventType
 from backend.schemas.investigation import AdditionalPhotoItem, InvestigationState
 from backend.schemas.models import ThinkingLevel
+from backend.tools.image_utils import GEMINI_TOOL_LOOP_MAX_SIDE_PX, resize_jpeg_bytes_max_side
 
 AsyncToolFn = Callable[[dict[str, Any], "AgentContext"], Awaitable[dict[str, Any]]]
 
@@ -58,6 +59,7 @@ class AgentContext:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     http_user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)"
     api_keys: list[str] = field(default_factory=list)
+    paid_api_key: str | None = None
     openrouter_api_keys: list[str] = field(default_factory=list)
     deadline_monotonic: float | None = None
     focus_constraint: dict[str, Any] | None = None
@@ -232,10 +234,30 @@ class AgentContext:
         return "\n".join(lines) + "\n"
 
     def gemini_all_image_parts(self) -> list[types.Part]:
-        """Retourne [PHOTO #1 (principale), PHOTO #2, ...] prêts pour Gemini multimodal."""
+        """Retourne [PHOTO #1 (principale), PHOTO #2, ...] prêts pour Gemini multimodal (2048 px)."""
         parts = [types.Part.from_bytes(data=self.gemini_image_bytes, mime_type="image/jpeg")]
         for extra in self.additional_images:
             parts.append(types.Part.from_bytes(data=extra.gemini_bytes, mime_type="image/jpeg"))
+        return parts
+
+    def gemini_tool_loop_image_parts(self, max_side: int = GEMINI_TOOL_LOOP_MAX_SIDE_PX) -> list[types.Part]:
+        """
+        Retourne les images redimensionnées à <= 1536 px pour la boucle multi-tours d'outils
+        (divise presque par 2 les tokens visuels ré-envoyés à chaque round sans perte après Forensics HD).
+        """
+        parts = [
+            types.Part.from_bytes(
+                data=resize_jpeg_bytes_max_side(self.gemini_image_bytes, max_side=max_side),
+                mime_type="image/jpeg",
+            )
+        ]
+        for extra in self.additional_images:
+            parts.append(
+                types.Part.from_bytes(
+                    data=resize_jpeg_bytes_max_side(extra.gemini_bytes, max_side=max_side),
+                    mime_type="image/jpeg",
+                )
+            )
         return parts
 
     def build_additional_images_prompt_block(self, *, for_forensic: bool = False) -> str:

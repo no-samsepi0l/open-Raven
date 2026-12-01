@@ -42,7 +42,15 @@ class ModelConfigOverride(BaseModel):
     time_budget_seconds: int | None = Field(default=None, ge=15, le=900)
     api_keys: list[str] | None = Field(
         default=None,
-        description="Pool optionnel de clés API Gemini (jamais persisté dans l'état ni les exports).",
+        description="Pool optionnel de clés API Gemini Free Tier (jamais persisté dans l'état ni les exports).",
+    )
+    use_paid_api: bool | None = Field(
+        default=None,
+        description="Active le routage Tier 1 sur la clé API Gemini payante (ex. gemini-4-neon ou hydrogen payant).",
+    )
+    paid_api_key: str | None = Field(
+        default=None,
+        description="Clé API Gemini payante dédiée (jamais persistée dans l'état ni les exports).",
     )
     openrouter_api_keys: list[str] | None = Field(
         default=None,
@@ -60,6 +68,7 @@ class ResolvedModelConfig(BaseModel):
     max_cycles: int = Field(default=2, ge=1, le=3)
     max_candidates: int = Field(default=3, ge=1, le=5)
     enable_search_grounding: bool = False
+    use_paid_api: bool = False
     time_budget_seconds: int | None = Field(default=None, ge=15, le=900)
 
 

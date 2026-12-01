@@ -14,7 +14,7 @@ from backend.agents.base import AgentContext, ExtraQueryImage, ToolBundle
 from backend.agents.orchestrator import OrchestratorAgent
 from backend.core.config import Settings, get_settings
 from backend.core.gemini_client import GeminiGateway
-from backend.core.model_registry import build_models_response
+from backend.core.model_registry import build_models_response, is_paid_only_gemini_model
 from backend.core.openrouter_client import (
     DEFAULT_OPENROUTER_FREE_FALLBACKS,
     fetch_openrouter_vision_models,
@@ -199,6 +199,7 @@ def create_api_router(
             "version": "0.1.0",
             "uptime_s": round(time.monotonic() - _START_TIME, 1),
             "gemini_configured": cfg.has_gemini_key,
+            "gemini_paid_configured": cfg.has_paid_gemini_key,
             "openrouter_configured": cfg.has_openrouter_key,
         }
 
@@ -229,16 +230,28 @@ def create_api_router(
             ProviderStatusItem(
                 id="gemini",
                 name="Gemini API",
-                status="ready" if cfg.has_gemini_key else ("disabled" if cfg.has_openrouter_key else "error"),
+                status=(
+                    "ready"
+                    if (cfg.has_gemini_key or cfg.has_paid_gemini_key)
+                    else ("disabled" if cfg.has_openrouter_key else "error")
+                ),
                 requires_key=True,
-                configured=cfg.has_gemini_key,
+                configured=cfg.has_gemini_key or cfg.has_paid_gemini_key,
                 detail=(
-                    f"Actif ({key_count} clé{'s' if key_count > 1 else ''} · {cfg.gemini_reasoning_model} / fallback {cfg.gemini_fallback_model})"
+                    (
+                        f"Actif ({key_count} clé{'s' if key_count > 1 else ''} · {cfg.gemini_reasoning_model}"
+                        f"{f' + Clé Tier 1 Payante ({cfg.gemini_paid_reasoning_model})' if cfg.has_paid_gemini_key else ''}"
+                        f" / fallback {cfg.gemini_fallback_model})"
+                    )
                     if cfg.has_gemini_key
                     else (
-                        "Non configuré (OpenRouter actif comme fournisseur principal)"
-                        if cfg.has_openrouter_key
-                        else "GEMINI_API_KEY non configurée dans .env"
+                        f"Actif (Clé Tier 1 Payante · {cfg.gemini_paid_reasoning_model})"
+                        if cfg.has_paid_gemini_key
+                        else (
+                            "Non configuré (OpenRouter actif comme fournisseur principal)"
+                            if cfg.has_openrouter_key
+                            else "GEMINI_API_KEY non configurée dans .env"
+                        )
                     )
                 ),
             ),
@@ -396,17 +409,23 @@ def create_api_router(
                 ) from exc
 
         extra_keys = [k.strip() for k in (override.api_keys or []) if k and k.strip()] if override else []
+        extra_paid_key = (override.paid_api_key or "").strip() if override else ""
         extra_or_keys = (
             [k.strip() for k in (override.openrouter_api_keys or []) if k and k.strip()]
             if override
             else []
         )
         has_gemini_any = cfg.has_gemini_key or bool(extra_keys) or gw._injected_clients is not None  # noqa: SLF001
+        has_paid_any = (
+            cfg.has_paid_gemini_key
+            or bool(extra_paid_key)
+            or gw._injected_paid_client is not None  # noqa: SLF001
+        )
         has_or_any = cfg.has_openrouter_key or bool(extra_or_keys)
-        if not has_gemini_any and not has_or_any:
+        if not has_gemini_any and not has_paid_any and not has_or_any:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Aucune clé API Gemini ni OpenRouter configurée (.env ou Paramètres IA).",
+                detail="Aucune clé API Gemini (gratuite ou payante) ni OpenRouter configurée (.env ou Paramètres IA).",
             )
 
         raw_bytes = await image.read()
@@ -430,6 +449,18 @@ def create_api_router(
         if override is None or override.max_cycles is None:
             resolved_cfg.max_cycles = 1
 
+        if is_paid_only_gemini_model(resolved_cfg.reasoning_model):
+            resolved_cfg.use_paid_api = True
+        wants_paid = resolved_cfg.use_paid_api or is_paid_only_gemini_model(resolved_cfg.reasoning_model)
+        if wants_paid and not has_paid_any:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"L'option API Payante (Tier 1) / {resolved_cfg.reasoning_model} nécessite une clé API Gemini payante. "
+                    "Ajoutez votre clé dans Paramètres IA ou via GEMINI_PAID_API_KEY dans .env."
+                ),
+            )
+
         session = store.create_session(
             filename=image.filename or "upload.jpg",
             config=resolved_cfg,
@@ -439,11 +470,14 @@ def create_api_router(
             gemini_jpeg_bytes=prepared.gemini_jpeg_bytes,
         )
         session.api_keys = extra_keys
+        session.paid_api_key = extra_paid_key or None
         session.openrouter_api_keys = extra_or_keys
-        if not has_gemini_any and has_or_any and not is_openrouter_model(session.state.active_reasoning_model):
+        if not has_gemini_any and not has_paid_any and has_or_any and not is_openrouter_model(session.state.active_reasoning_model):
             session.state.active_reasoning_model = f"{DEFAULT_OPENROUTER_FREE_FALLBACKS[0]} (OpenRouter)"
         elif is_openrouter_model(session.state.active_reasoning_model):
             session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (OpenRouter)"
+        elif (wants_paid or not has_gemini_any) and has_paid_any:
+            session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (Payant · Tier 1)"
         session.state.predefined_area = predefined_area
 
         initial_focus_constraint: dict[str, object] | None = None
@@ -515,6 +549,7 @@ def create_api_router(
             cancel_event=session.cancel_event,
             http_user_agent=cfg.http_user_agent,
             api_keys=extra_keys,
+            paid_api_key=session.paid_api_key,
             openrouter_api_keys=extra_or_keys,
             focus_constraint=initial_focus_constraint,
             executed_web_queries=session.executed_web_queries,
@@ -606,11 +641,13 @@ def create_api_router(
 
         ov = payload.model_config_override or ModelConfigOverride()
         extra_keys = [k.strip() for k in (ov.api_keys or []) if k and k.strip()] or session.api_keys
+        extra_paid_key = (ov.paid_api_key or "").strip() or session.paid_api_key
         extra_or_keys = (
             [k.strip() for k in (ov.openrouter_api_keys or []) if k and k.strip()]
             or session.openrouter_api_keys
         )
         session.api_keys = extra_keys
+        session.paid_api_key = extra_paid_key
         session.openrouter_api_keys = extra_or_keys
         session.state.is_final_locked = False
 
@@ -628,14 +665,37 @@ def create_api_router(
                     )
                 )
 
+        next_reasoning = (ov.reasoning_model or session.state.config.reasoning_model).strip()
+        next_use_paid = (
+            ov.use_paid_api
+            if ov.use_paid_api is not None
+            else session.state.config.use_paid_api
+        )
+        if is_paid_only_gemini_model(next_reasoning):
+            next_use_paid = True
+        has_paid_drill = (
+            cfg.has_paid_gemini_key
+            or bool(extra_paid_key)
+            or gw._injected_paid_client is not None  # noqa: SLF001
+        )
+        if next_use_paid and not has_paid_drill:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"L'option API Payante (Tier 1) / {next_reasoning} nécessite une clé API Gemini payante. "
+                    "Ajoutez votre clé dans Paramètres IA ou via GEMINI_PAID_API_KEY dans .env."
+                ),
+            )
+
         # Met à jour la config effective avec les choix post-résultat (niveau de réflexion + temps imparti)
         updated_cfg = session.state.config.model_copy(
             update={
-                "reasoning_model": (ov.reasoning_model or session.state.config.reasoning_model).strip(),
+                "reasoning_model": next_reasoning,
                 "fast_model": (ov.fast_model or session.state.config.fast_model).strip(),
                 "fallback_model": (ov.fallback_model or session.state.config.fallback_model).strip(),
                 "thinking_level": payload.thinking_level,
                 "time_budget_seconds": payload.time_budget_seconds,
+                "use_paid_api": next_use_paid,
                 "enable_search_grounding": (
                     ov.enable_search_grounding
                     if ov.enable_search_grounding is not None
@@ -644,6 +704,12 @@ def create_api_router(
             }
         )
         session.state.config = updated_cfg
+        if is_openrouter_model(next_reasoning):
+            session.state.active_reasoning_model = f"{next_reasoning} (OpenRouter)"
+        elif next_use_paid and has_paid_drill:
+            session.state.active_reasoning_model = f"{next_reasoning} (Payant · Tier 1)"
+        else:
+            session.state.active_reasoning_model = next_reasoning
         session.cancel_event.clear()
         session.event_bus.reopen()
 
@@ -690,6 +756,7 @@ def create_api_router(
             cancel_event=session.cancel_event,
             http_user_agent=cfg.http_user_agent,
             api_keys=extra_keys,
+            paid_api_key=session.paid_api_key,
             openrouter_api_keys=extra_or_keys,
             focus_constraint=focus_constraint,
             executed_web_queries=session.executed_web_queries,

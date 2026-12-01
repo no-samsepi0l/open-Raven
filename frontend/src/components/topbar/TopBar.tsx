@@ -43,6 +43,20 @@ export function TopBar({
   const hasOpenRouterKey =
     config.openrouter_api_keys.some((k) => k.trim().length > 0) ||
     providers.some((p) => p.id === "openrouter" && p.configured);
+  const backendHasPaidKey = providers.some((p) => p.id === "gemini" && p.detail.includes("Tier 1"));
+  const hasPaidGeminiKey = config.paid_api_key.trim().length > 0 || backendHasPaidKey;
+
+  const handleQuickSelectModel = (modelId: string) => {
+    const info = models.find((m) => m.id === modelId);
+    const isOR = info?.provider === "openrouter" || modelId.includes("/");
+    if (isOR) {
+      onUpdateConfig({ reasoning_model: modelId, use_paid_api: false });
+    } else if (info?.tier === "paid") {
+      onUpdateConfig({ reasoning_model: modelId, use_paid_api: true });
+    } else {
+      onUpdateConfig({ reasoning_model: modelId });
+    }
+  };
 
   return (
     <header className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-black/80 px-3.5 backdrop-blur-2xl">
@@ -73,10 +87,12 @@ export function TopBar({
           models={models}
           selectedModel={config.reasoning_model}
           runtimeActiveModel={runtimeActiveModel}
+          usePaidApi={config.use_paid_api}
+          hasPaidGeminiKey={hasPaidGeminiKey}
           hasOpenRouterKey={hasOpenRouterKey}
           refreshingOpenRouter={refreshingOpenRouter}
           onRefreshOpenRouter={onRefreshOpenRouter}
-          onSelect={(modelId) => onUpdateConfig({ reasoning_model: modelId })}
+          onSelect={handleQuickSelectModel}
         />
       </div>
 
@@ -108,6 +124,7 @@ export function TopBar({
         <AiSettingsPanel
           models={models}
           config={config}
+          backendHasPaidKey={backendHasPaidKey}
           refreshingOpenRouter={refreshingOpenRouter}
           onRefreshOpenRouter={onRefreshOpenRouter}
           onUpdate={onUpdateConfig}

@@ -40,6 +40,7 @@ class InvestigationSession:
     task: asyncio.Task[None] | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     api_keys: list[str] = field(default_factory=list)
+    paid_api_key: str | None = None
     openrouter_api_keys: list[str] = field(default_factory=list)
     executed_web_queries: set[str] = field(default_factory=set)
     created_monotonic: float = field(default_factory=time.monotonic)

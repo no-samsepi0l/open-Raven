@@ -24,9 +24,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    # API Gemini (Free Tier 0 € par défaut + pool multi-clés optionnel)
+    # API Gemini (Free Tier 0 € par défaut + pool multi-clés optionnel + clé Tier 1 payante dédiée)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_api_keys: str = Field(default="", alias="GEMINI_API_KEYS")
+    gemini_paid_api_key: str = Field(default="", alias="GEMINI_PAID_API_KEY")
+    gemini_paid_reasoning_model: str = Field(default="gemini-4-neon", alias="GEMINI_PAID_REASONING_MODEL")
     gemini_reasoning_model: str = Field(default="gemini-4-hydrogen", alias="GEMINI_REASONING_MODEL")
     gemini_fast_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_FAST_MODEL")
     gemini_fallback_model: str = Field(default="gemini-3.8-flash", alias="GEMINI_FALLBACK_MODEL")
@@ -81,6 +83,18 @@ class Settings(BaseSettings):
         return bool(self.all_gemini_api_keys)
 
     @property
+    def paid_gemini_api_key(self) -> str:
+        """Retourne la clé API Gemini payante (Tier 1) si configurée dans .env."""
+        k = self.gemini_paid_api_key.strip()
+        if not k or k == "your_gemini_paid_api_key_here":
+            return ""
+        return k
+
+    @property
+    def has_paid_gemini_key(self) -> bool:
+        return bool(self.paid_gemini_api_key)
+
+    @property
     def all_openrouter_api_keys(self) -> list[str]:
         """Retourne toutes les clés API OpenRouter configurées (OPENROUTER_API_KEY + OPENROUTER_API_KEYS), dédupliquées."""
         keys: list[str] = []
@@ -102,8 +116,10 @@ class Settings(BaseSettings):
     def resolve_model_config(self, override: ModelConfigOverride | None = None) -> ResolvedModelConfig:
         """Fusionne les valeurs par défaut .env avec les surcharges dynamiques d'une requête."""
         ov = override or ModelConfigOverride()
+        use_paid = bool(ov.use_paid_api)
+        default_reasoning = self.gemini_paid_reasoning_model if use_paid else self.gemini_reasoning_model
         return ResolvedModelConfig(
-            reasoning_model=(ov.reasoning_model or self.gemini_reasoning_model).strip(),
+            reasoning_model=(ov.reasoning_model or default_reasoning).strip(),
             fast_model=(ov.fast_model or self.gemini_fast_model).strip(),
             fallback_model=(ov.fallback_model or self.gemini_fallback_model).strip(),
             thinking_level=ov.thinking_level or self.default_thinking_level,
@@ -114,6 +130,7 @@ class Settings(BaseSettings):
                 if ov.enable_search_grounding is not None
                 else self.enable_search_grounding
             ),
+            use_paid_api=use_paid,
             time_budget_seconds=ov.time_budget_seconds,
         )
 

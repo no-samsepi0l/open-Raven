@@ -12,7 +12,34 @@ from backend.schemas.investigation import ExifMetadata
 from backend.tools.exif_extractor import extract_exif_from_raw_bytes, inspect_raw_image_header
 
 GEMINI_MAX_SIDE_PX = 2048
+GEMINI_TOOL_LOOP_MAX_SIDE_PX = 1536
 ALLOWED_IMAGE_FORMATS = {"JPEG", "JPG", "PNG", "WEBP", "TIFF", "BMP"}
+
+
+def resize_jpeg_bytes_max_side(
+    jpeg_bytes: bytes,
+    *,
+    max_side: int = GEMINI_TOOL_LOOP_MAX_SIDE_PX,
+    quality: int = 90,
+) -> bytes:
+    """
+    Allège une copie JPEG déjà normalisée si son grand côté dépasse `max_side` (ex. 1536 px
+    pour la boucle multi-tours d'outils, où les micro-détails OCR ont déjà été extraits en 2 passes 2048 px).
+    Ne fait aucun ré-encodage si l'image est déjà <= `max_side`.
+    """
+    if not jpeg_bytes:
+        return jpeg_bytes
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+            if max(img.width, img.height) <= max_side:
+                return jpeg_bytes
+            resized = img.convert("RGB")
+            resized.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="JPEG", quality=quality, optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return jpeg_bytes
 
 
 @dataclass
