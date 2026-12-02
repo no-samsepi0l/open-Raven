@@ -1,4 +1,4 @@
-"""Connecteurs OpenStreetMap gratuits : Overpass QL (validé + miroirs) et géocodage Nominatim / Photon."""
+"""Free OpenStreetMap connectors: Overpass QL (validated + mirrors) and Nominatim / Photon geocoding."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 _SAFE_TAG_KEY = re.compile(r"^[A-Za-z0-9_:]{1,40}$")
 _SAFE_TAG_VAL = re.compile(r"^[^\"'\\;\n\r]{1,60}$")
-_SAFE_BRAND_RE = re.compile(r"^[\w\s\-\.&'’]{3,60}$", re.UNICODE)
+_SAFE_BRAND_RE = re.compile(r"^[\w\s\-\.&'’]{2,60}$", re.UNICODE)
 
 OVERPASS_MIRRORS: tuple[str, ...] = (
     "https://overpass-api.de/api/interpreter",
@@ -25,10 +25,88 @@ OVERPASS_MIRRORS: tuple[str, ...] = (
     "https://overpass.kumi.systems/api/interpreter",
 )
 
+# In-memory TTL cache to avoid re-running the same Overpass query across cycles or agents
+_OVERPASS_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any], str]] = {}
+_OVERPASS_CACHE_TTL_S = 300.0
+_OVERPASS_CACHE_MAX = 96
+
+
+async def post_overpass_hedged(
+    query_ql: str,
+    *,
+    user_agent: str,
+    mirrors: tuple[str, ...] = OVERPASS_MIRRORS,
+    timeout_s: float = 16.0,
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """
+    Queries Overpass mirrors in parallel pairs (hedged race) with an in-memory TTL cache.
+    Returns `(json_payload | None, endpoint_used, error_or_none)`.
+    """
+    cache_key = (query_ql, mirrors)
+    now = time.monotonic()
+    cached = _OVERPASS_CACHE.get(cache_key)
+    if cached is not None:
+        exp_ts, cached_payload, cached_ep = cached
+        if now < exp_ts:
+            return cached_payload, cached_ep, None
+        _OVERPASS_CACHE.pop(cache_key, None)
+
+    headers = {
+        "User-Agent": user_agent,
+        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+    }
+    last_error = "No reachable Overpass mirror"
+    if not mirrors:
+        return None, "", last_error
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=5.0), headers=headers) as client:
+        async def _query_one(ep: str) -> tuple[dict[str, Any] | None, str, str | None]:
+            try:
+                resp = await client.post(ep, data={"data": query_ql})
+                if resp.status_code in (429, 502, 503, 504):
+                    return None, ep, f"HTTP {resp.status_code} on {ep}"
+                resp.raise_for_status()
+                return resp.json() or {}, ep, None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return None, ep, f"{type(exc).__name__} on {ep}: {exc}"
+
+        for i in range(0, len(mirrors), 2):
+            batch = mirrors[i : i + 2]
+            tasks = [asyncio.create_task(_query_one(ep)) for ep in batch]
+            pending = set(tasks)
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        payload, ep, err = t.result()
+                        if payload is not None and err is None:
+                            for p in pending:
+                                p.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            if len(_OVERPASS_CACHE) >= _OVERPASS_CACHE_MAX:
+                                oldest = min(_OVERPASS_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                                _OVERPASS_CACHE.pop(oldest, None)
+                            _OVERPASS_CACHE[cache_key] = (time.monotonic() + _OVERPASS_CACHE_TTL_S, payload, ep)
+                            return payload, ep, None
+                        if err:
+                            last_error = err
+                            logger.warning("Overpass mirror failed (%s)", err)
+            finally:
+                for p in pending:
+                    if not p.done():
+                        p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    return None, mirrors[0], last_error
+
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
 
-# Respect de la politique Nominatim (<= 1 req / seconde)
+# Respect Nominatim usage policy (<= 1 req/sec)
 _NOMINATIM_LOCK = asyncio.Lock()
 _LAST_NOMINATIM_TS = 0.0
 
@@ -51,8 +129,8 @@ async def geocode_osm(
     user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)",
 ) -> tuple[list[dict[str, Any]], str, int]:
     """
-    Géocode une adresse, rue, commerce ou lieu via Nominatim (OSM) avec fallback automatique sur Photon.
-    Retourne (places, provider_used, duration_ms).
+    Geocodes an address, street, business, or place via Nominatim (OSM) with automatic fallback to Photon.
+    Returns (places, provider_used, duration_ms).
     """
     t0 = time.monotonic()
     cleaned = query.strip()
@@ -60,10 +138,10 @@ async def geocode_osm(
         return [], "none", 0
 
     clamped_limit = max(1, min(8, int(limit)))
-    headers = {"User-Agent": user_agent, "Accept-Language": "fr,en"}
+    headers = {"User-Agent": user_agent, "Accept-Language": "en"}
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=6.0), headers=headers) as client:
-        # 1. Nominatim (primaire)
+        # 1. Nominatim (primary)
         try:
             await _acquire_nominatim_slot()
             params: dict[str, Any] = {
@@ -110,9 +188,9 @@ async def geocode_osm(
                         )
                     return places, "nominatim", int((time.monotonic() - t0) * 1000)
         except Exception as exc:
-            logger.warning("Nominatim échec pour %r (%s) — fallback Photon", cleaned, exc)
+            logger.warning("Nominatim failed for %r (%s) — falling back to Photon", cleaned, exc)
 
-        # 2. Photon (fallback gratuit Komoot)
+        # 2. Photon (free Komoot fallback)
         try:
             resp = await client.get(
                 PHOTON_SEARCH_URL,
@@ -151,7 +229,7 @@ async def geocode_osm(
                     )
                 return places, "photon", int((time.monotonic() - t0) * 1000)
         except Exception as exc:
-            logger.warning("Photon fallback échec pour %r : %s", cleaned, exc)
+            logger.warning("Photon fallback failed for %r: %s", cleaned, exc)
 
     return [], "none", int((time.monotonic() - t0) * 1000)
 
@@ -163,8 +241,8 @@ async def execute_overpass_ql(
     mirrors: tuple[str, ...] = OVERPASS_MIRRORS,
 ) -> dict[str, Any]:
     """
-    Valide strictement la requête Overpass QL (`[timeout:15]`, bbox/around borné, `out center 25;`)
-    puis l'exécute sur Overpass API avec bascule automatique sur miroirs en cas de 429/504.
+    Strictly validates the Overpass QL query (`[timeout:15]`, bounded bbox/around, `out center 25;`)
+    and executes it against the Overpass API with automatic mirror failover on 429/504.
     """
     t0 = time.monotonic()
     try:
@@ -180,93 +258,78 @@ async def execute_overpass_ql(
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    headers = {
-        "User-Agent": user_agent,
-        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-    }
-    last_error = "Aucun miroir Overpass joignable"
-
-    async with httpx.AsyncClient(timeout=httpx.Timeout(17.0, connect=5.0), headers=headers) as client:
-        for endpoint in mirrors:
-            try:
-                resp = await client.post(endpoint, data={"data": validated_ql})
-                if resp.status_code in (429, 502, 503, 504):
-                    last_error = f"HTTP {resp.status_code} sur {endpoint}"
-                    logger.warning("Miroir Overpass saturé (%s) — essai miroir suivant", last_error)
-                    continue
-                resp.raise_for_status()
-                payload = resp.json()
-                raw_elements = payload.get("elements") or []
-                extracted: list[dict[str, Any]] = []
-                for elem in raw_elements[:25]:
-                    lat = elem.get("lat")
-                    lng = elem.get("lon")
-                    if (lat is None or lng is None) and isinstance(elem.get("center"), dict):
-                        lat = elem["center"].get("lat")
-                        lng = elem["center"].get("lon")
-                    if lat is None or lng is None:
-                        continue
-                    tags = elem.get("tags") or {}
-                    label_parts = [
-                        tags.get("name"),
-                        tags.get("brand"),
-                        tags.get("shop") or tags.get("amenity") or tags.get("highway"),
-                        f"{tags.get('addr:street', '')} {tags.get('addr:housenumber', '')}".strip() or None,
-                        tags.get("addr:city"),
-                    ]
-                    label = " | ".join(str(p) for p in label_parts if p) or f"osm:{elem.get('type')}/{elem.get('id')}"
-                    extracted.append(
-                        {
-                            "lat": round(float(lat), 6),
-                            "lng": round(float(lng), 6),
-                            "label": label[:180],
-                            "osm_id": f"{elem.get('type', 'node')}/{elem.get('id', '')}",
-                            "street": str(tags.get("addr:street") or ""),
-                            "housenumber": str(tags.get("addr:housenumber") or ""),
-                        }
-                    )
-
-                return {
-                    "validated": True,
-                    "query_ql": validated_ql,
-                    "endpoint_used": endpoint,
-                    "elements_found": len(extracted),
-                    "extracted_points": extracted,
-                    "error": None,
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_error = f"{type(exc).__name__} sur {endpoint}: {exc}"
-                logger.warning("Échec Overpass sur %s : %s", endpoint, exc)
+    payload, endpoint, err = await post_overpass_hedged(
+        validated_ql,
+        user_agent=user_agent,
+        mirrors=mirrors,
+        timeout_s=17.0,
+    )
+    if payload is not None and err is None:
+        raw_elements = payload.get("elements") or []
+        extracted: list[dict[str, Any]] = []
+        for elem in raw_elements[:25]:
+            lat = elem.get("lat")
+            lng = elem.get("lon")
+            if (lat is None or lng is None) and isinstance(elem.get("center"), dict):
+                lat = elem["center"].get("lat")
+                lng = elem["center"].get("lon")
+            if lat is None or lng is None:
                 continue
+            tags = elem.get("tags") or {}
+            label_parts = [
+                tags.get("name"),
+                tags.get("brand"),
+                tags.get("shop") or tags.get("amenity") or tags.get("highway"),
+                f"{tags.get('addr:street', '')} {tags.get('addr:housenumber', '')}".strip() or None,
+                tags.get("addr:city"),
+            ]
+            label = " | ".join(str(p) for p in label_parts if p) or f"osm:{elem.get('type')}/{elem.get('id')}"
+            extracted.append(
+                {
+                    "lat": round(float(lat), 6),
+                    "lng": round(float(lng), 6),
+                    "label": label[:180],
+                    "osm_id": f"{elem.get('type', 'node')}/{elem.get('id', '')}",
+                    "street": str(tags.get("addr:street") or ""),
+                    "housenumber": str(tags.get("addr:housenumber") or ""),
+                }
+            )
+
+        return {
+            "validated": True,
+            "query_ql": validated_ql,
+            "endpoint_used": endpoint,
+            "elements_found": len(extracted),
+            "extracted_points": extracted,
+            "error": None,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     return {
         "validated": True,
         "query_ql": validated_ql,
-        "endpoint_used": mirrors[0] if mirrors else "",
+        "endpoint_used": endpoint or (mirrors[0] if mirrors else ""),
         "elements_found": 0,
         "extracted_points": [],
-        "error": last_error,
+        "error": err or "No reachable Overpass mirror",
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }
 
 
 def _parse_osm_tag_filter(expr: str) -> str:
-    """Convertit 'shop=sports', 'addr:housenumber~45' ou 'amenity' en filtre Overpass sécurisé."""
+    """Converts 'shop=sports', 'addr:housenumber~45', or 'amenity' into a safe Overpass filter."""
     cleaned = expr.strip()
     for op in ("~", "="):
         if op in cleaned:
             k, v = cleaned.split(op, 1)
             k, v = k.strip(), v.strip()
             if not _SAFE_TAG_KEY.match(k) or not _SAFE_TAG_VAL.match(v):
-                raise ValueError(f"Filtre OSM invalide : {expr}")
+                raise ValueError(f"Invalid OSM filter: {expr}")
             if op == "~":
                 return f'["{k}"~"{v}",i]'
             return f'["{k}"="{v}"]'
     if not _SAFE_TAG_KEY.match(cleaned):
-        raise ValueError(f"Clé OSM invalide : {expr}")
+        raise ValueError(f"Invalid OSM key: {expr}")
     return f'["{cleaned}"]'
 
 
@@ -280,8 +343,8 @@ def build_bellingcat_proximity_ql(
     proximity_m: float = 90.0,
 ) -> str:
     """
-    Compile un graphe d'intersection spatiale multi-critères inspiré de `bellingcat/osm-search`
-    en Overpass QL 100 % valide (`[out:json][timeout:15]; ... out center 25;`).
+    Compiles a multi-criteria spatial intersection graph inspired by `bellingcat/osm-search`
+    into 100% valid Overpass QL (`[out:json][timeout:15]; ... out center 25;`).
     """
     radius = int(max(80, min(5000, round(search_radius_m))))
     prox = int(max(15, min(400, round(proximity_m))))
@@ -299,9 +362,9 @@ def build_bellingcat_proximity_ql(
     for idx, tag_filter in enumerate(extras, start=1):
         prev_set = current_set
         next_set = f"f{idx}"
-        # Filtre les éléments de `prev_set` situés à moins de `prox` mètres d'un élément `tag_filter`
+        # Filter elements in `prev_set` located within `prox` meters of a `tag_filter` element
         lines.append(f"nwr{tag_filter}(around.{prev_set}:{prox})->.near{idx};")
-        lines.append(f"nwr.{prev_set}(around.near{idx}:{prox})->{next_set};")
+        lines.append(f"nwr.{prev_set}(around.near{idx}:{prox})->.{next_set};")
         current_set = next_set
 
     lines.append(f"nwr.{current_set};")
@@ -319,9 +382,9 @@ def build_village_or_road_topology_ql(
     proximity_m: float = 350.0,
 ) -> str:
     """
-    Construit une requête Overpass QL ciblant les villages, bourgs ou routes numérotées situés
-    dans la zone d'intersection des indices et possédant une topologie locale précise
-    (ex. village + église + cours d'eau / voie ferrée / rond-point à <= 350 m).
+    Builds an Overpass QL query targeting villages, towns, or numbered roads located inside
+    the clue convergence area that match a specific local topology
+    (e.g., village + church + waterway / railway / roundabout within <= 350 m).
     """
     allowed_places = {"village", "town", "hamlet", "suburb"}
     clean_place = place_type.strip().lower()
@@ -346,19 +409,20 @@ async def search_brand_across_region_osm(
     mirrors: tuple[str, ...] = OVERPASS_MIRRORS,
 ) -> dict[str, Any]:
     """
-    Énumère TOUTES les succursales d'une enseigne / franchise (ex. 'TK Laser') dans toute une macro-région
-    (jusqu'à 6° x 6° ~ 550 km, couvrant toutes les villes moyennes comme Ternopil, Ivano-Frankivsk, Rivne...)
-    afin de briser le biais SEO des capitales et grandes métropoles !
+    Enumerates ALL branches of a retail chain / franchise (e.g., 'TK Laser') across an entire macro-region
+    (up to 6° x 6° ~ 550 km, covering all mid-sized cities such as Ternopil, Ivano-Frankivsk, Rivne, etc.)
+    to break the SEO bias toward capitals and major metropolises.
     """
     t0 = time.monotonic()
     cleaned_brand = " ".join(brand_name.strip().split())
-    if len(cleaned_brand) < 3 or not _SAFE_BRAND_RE.match(cleaned_brand):
+    has_non_ascii = any(ord(ch) > 127 for ch in cleaned_brand)
+    if (len(cleaned_brand) < 3 and not has_non_ascii) or len(cleaned_brand) < 2 or not _SAFE_BRAND_RE.match(cleaned_brand):
         return {
             "validated": False,
             "query_ql": "",
             "elements_found": 0,
             "branches": [],
-            "error": f"Nom d'enseigne invalide ou trop court : {brand_name!r}",
+            "error": f"Invalid or too-short brand name: {brand_name!r}",
             "duration_ms": 0,
         }
 
@@ -374,65 +438,56 @@ async def search_brand_across_region_osm(
         f'(nwr["name"~"{escaped_brand}",i];nwr["brand"~"{escaped_brand}",i];);'
         f'out center 50;'
     )
-    headers = {
-        "User-Agent": user_agent,
-        "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-    }
-    last_err = "Aucun miroir Overpass joignable"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(16.0, connect=5.0), headers=headers) as client:
-        for endpoint in mirrors:
-            try:
-                resp = await client.post(endpoint, data={"data": query_ql})
-                if resp.status_code in (429, 502, 503, 504):
-                    last_err = f"HTTP {resp.status_code}"
-                    continue
-                resp.raise_for_status()
-                raw_elements = (resp.json() or {}).get("elements") or []
-                branches: list[dict[str, Any]] = []
-                for elem in raw_elements[:50]:
-                    lat = elem.get("lat") or (elem.get("center") or {}).get("lat")
-                    lng = elem.get("lon") or (elem.get("center") or {}).get("lon")
-                    if lat is None or lng is None:
-                        continue
-                    tags = elem.get("tags") or {}
-                    city = str(tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:suburb") or "")
-                    street = str(tags.get("addr:street") or "")
-                    num = str(tags.get("addr:housenumber") or "")
-                    name = str(tags.get("name") or tags.get("brand") or cleaned_brand)
-                    label = " | ".join(x for x in (name, city, f"{street} {num}".strip()) if x)
-                    branches.append(
-                        {
-                            "lat": round(float(lat), 6),
-                            "lng": round(float(lng), 6),
-                            "name": name,
-                            "city": city,
-                            "street": street,
-                            "housenumber": num,
-                            "label": label,
-                            "osm_id": f"{elem.get('type', 'node')}/{elem.get('id', '')}",
-                        }
-                    )
-                return {
-                    "validated": True,
-                    "query_ql": query_ql,
-                    "endpoint_used": endpoint,
-                    "elements_found": len(branches),
-                    "extracted_points": branches,
-                    "branches": branches,
-                    "error": None,
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                }
-            except Exception as exc:
-                last_err = str(exc)
+    payload, endpoint, err = await post_overpass_hedged(
+        query_ql,
+        user_agent=user_agent,
+        mirrors=mirrors,
+        timeout_s=16.0,
+    )
+    if payload is not None and err is None:
+        raw_elements = payload.get("elements") or []
+        branches: list[dict[str, Any]] = []
+        for elem in raw_elements[:50]:
+            lat = elem.get("lat") or (elem.get("center") or {}).get("lat")
+            lng = elem.get("lon") or (elem.get("center") or {}).get("lon")
+            if lat is None or lng is None:
                 continue
+            tags = elem.get("tags") or {}
+            city = str(tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:suburb") or "")
+            street = str(tags.get("addr:street") or "")
+            num = str(tags.get("addr:housenumber") or "")
+            name = str(tags.get("name") or tags.get("brand") or cleaned_brand)
+            label = " | ".join(x for x in (name, city, f"{street} {num}".strip()) if x)
+            branches.append(
+                {
+                    "lat": round(float(lat), 6),
+                    "lng": round(float(lng), 6),
+                    "name": name,
+                    "city": city,
+                    "street": street,
+                    "housenumber": num,
+                    "label": label,
+                    "osm_id": f"{elem.get('type', 'node')}/{elem.get('id', '')}",
+                }
+            )
+        return {
+            "validated": True,
+            "query_ql": query_ql,
+            "endpoint_used": endpoint,
+            "elements_found": len(branches),
+            "extracted_points": branches,
+            "branches": branches,
+            "error": None,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     return {
         "validated": True,
         "query_ql": query_ql,
-        "endpoint_used": mirrors[0] if mirrors else "",
+        "endpoint_used": endpoint or (mirrors[0] if mirrors else ""),
         "elements_found": 0,
         "extracted_points": [],
         "branches": [],
-        "error": last_err,
+        "error": err or "No reachable Overpass mirror",
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }

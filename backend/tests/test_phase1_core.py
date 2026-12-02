@@ -1,4 +1,4 @@
-"""Tests de validation Phase 1 : image/EXIF, BBoxes, Overpass QL, GeminiGateway, API REST/SSE et annulation."""
+"""Phase 1 validation tests: image/EXIF, bounding boxes, Overpass QL, GeminiGateway, REST/SSE API, and cancellation."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def _make_jpeg_bytes(width: int, height: int, orientation: int | None = None) ->
 
 
 def test_image_normalization_exif_transpose_and_2048px_resize() -> None:
-    # Image 3000x1500 avec EXIF Orientation=6 (rotation 90°) -> après exif_transpose: 1500x3000
+    # 3000x1500 image with EXIF Orientation=6 (90° rotation) -> after exif_transpose: 1500x3000
     raw = _make_jpeg_bytes(3000, 1500, orientation=6)
     prepared = prepare_investigation_image(raw)
 
@@ -44,11 +44,11 @@ def test_image_normalization_exif_transpose_and_2048px_resize() -> None:
     assert prepared.width == 1500
     assert prepared.height == 3000
 
-    # L'originale transposée UI garde la pleine résolution 1500x3000
+    # The transposed UI original preserves full 1500x3000 resolution
     with Image.open(io.BytesIO(prepared.original_bytes)) as ui_img:
         assert ui_img.size == (1500, 3000)
 
-    # La copie Gemini est bornée à 2048px sur le grand côté tout en gardant le ratio exact (1024x2048)
+    # The Gemini copy is capped at 2048px on the longest edge while preserving exact aspect ratio (1024x2048)
     assert max(prepared.gemini_width, prepared.gemini_height) == 2048
     assert prepared.gemini_width == 1024
     assert prepared.gemini_height == 2048
@@ -92,19 +92,19 @@ def test_overpass_validator_security_guards() -> None:
     )
     assert validate_overpass_ql(valid_around) == valid_around
 
-    # Timeout > 15 interdit
+    # Timeout > 15 is forbidden
     with pytest.raises(OverpassValidationError):
         validate_overpass_ql("[out:json][timeout:30];node(around:100,48.85,2.35);out center 25;")
 
-    # Absence de filtre spatial interdit
+    # Missing spatial filter is forbidden
     with pytest.raises(OverpassValidationError):
         validate_overpass_ql("[out:json][timeout:15];node['amenity'='pharmacy'];out center 25;")
 
-    # Bbox trop large interdite
+    # Overly wide bbox is forbidden
     with pytest.raises(OverpassValidationError):
         validate_overpass_ql("[out:json][timeout:15];node(40.0,0.0,50.0,10.0);out center 25;")
 
-    # out body; ou limite > 25 interdits
+    # out body; or limit > 25 are forbidden
     with pytest.raises(OverpassValidationError):
         validate_overpass_ql("[out:json][timeout:15];node(around:100,48.85,2.35);out body;")
     with pytest.raises(OverpassValidationError):
@@ -140,7 +140,7 @@ async def test_gemini_gateway_hydrogen_rules_and_429_fallback() -> None:
         config=resolved,
         role="reasoning",
         thinking_level="high",
-        temperature=0.7,  # doit être ignoré sur gemini-4-hydrogen !
+        temperature=0.7,  # must be ignored on gemini-4-hydrogen!
         on_model_switch=_on_switch,
     )
 
@@ -151,7 +151,7 @@ async def test_gemini_gateway_hydrogen_rules_and_429_fallback() -> None:
     assert switches[0][1] == "gemini-3.8-flash"
     assert switches[0][2] == "429_daily_quota_exhausted"
 
-    # Vérifie que temperature/top_p n'ont JAMAIS été envoyés à gemini-4-hydrogen
+    # Verify that temperature/top_p were NEVER sent to gemini-4-hydrogen
     hydrogen_call_cfg = recorded_calls[0][1]
     assert getattr(hydrogen_call_cfg, "temperature", None) is None
     assert getattr(hydrogen_call_cfg, "top_p", None) is None
@@ -169,7 +169,7 @@ async def test_sse_replay_buffer_no_race_condition() -> None:
     assert [e.type for e in received] == ["agent_started", "clue_detected", "final_report"]
     assert [e.event_id for e in received] == [1, 2, 3]
 
-    # Reconnexion partielle avec last_event_id=1
+    # Partial reconnection with last_event_id=1
     resumed = [ev async for ev in bus.subscribe(last_event_id=1)]
     assert [e.event_id for e in resumed] == [2, 3]
 
@@ -178,7 +178,7 @@ def test_api_models_proxy_security_and_cancel() -> None:
     settings = Settings(GEMINI_API_KEY="test-key")
     store = SessionStore(ttl_seconds=600)
 
-    # Crée une session manuellement pour vérifier /photos/{photo_id} et /cancel
+    # Manually create a session to verify /photos/{photo_id} and /cancel
     raw = _make_jpeg_bytes(400, 300)
     prepared = prepare_investigation_image(raw)
     session = store.create_session(
@@ -219,7 +219,7 @@ def test_api_models_proxy_security_and_cancel() -> None:
         assert len(providers_payload) == 8
         assert any(p["id"] == "openrouter" for p in providers_payload)
 
-        # Proxy sécurisé : ID valide OK, ID inexistant ou path traversal -> 404
+        # Secure proxy: valid ID succeeds, nonexistent ID or path traversal -> 404
         r_photo = client.get(photo_url)
         assert r_photo.status_code == 200
         assert r_photo.headers["content-type"] == "image/jpeg"
@@ -271,13 +271,13 @@ def test_post_investigate_accepts_model_config_override_and_cancels_active_task(
         assert body["resolved_config"]["thinking_level"] == "high"
         assert body["resolved_config"]["max_cycles"] == 1
 
-        # L'image transposée servie à l'UI doit être 800x1200 (après exif_transpose)
+        # The transposed image served to the UI must be 800x1200 (after exif_transpose)
         r_img = client.get(body["image_url"])
         assert r_img.status_code == 200
         with Image.open(io.BytesIO(r_img.content)) as served_img:
             assert served_img.size == (800, 1200)
 
-        # Annule immédiatement la tâche asyncio en cours (préserve le quota Gemini)
+        # Immediately cancel the running asyncio task (preserves Gemini quota)
         r_cancel = client.post(body["cancel_url"])
         assert r_cancel.status_code == 200
         assert r_cancel.json()["status"] == "cancelled"
@@ -288,7 +288,7 @@ def test_post_investigate_accepts_model_config_override_and_cancels_active_task(
 
 
 def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
-    """Vérifie que chaque schéma Pydantic envoyé en response_schema passe t_schema() du SDK google-genai."""
+    """Verify that every Pydantic schema passed as response_schema succeeds in google-genai SDK t_schema()."""
     from google.genai import _transformers as genai_transformers
 
     from backend.agents.forensic_extractor import (

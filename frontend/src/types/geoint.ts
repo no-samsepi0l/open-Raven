@@ -7,7 +7,7 @@ export interface ModelInfo {
   id: string;
   display_name: string;
   tier: ModelTier;
-  badge_label: "Gratuit" | "Payant" | "Personnalisé";
+  badge_label: "Free" | "Paid" | "Custom";
   provider?: ModelProvider;
   supports_thinking_level: boolean;
   allowed_thinking_levels: ThinkingLevel[];
@@ -186,7 +186,7 @@ export interface VisualClue {
 export interface WebSearchRecord {
   id: string;
   cycle: number;
-  source: "duckduckgo" | "wikipedia" | "wikidata" | "google_grounding" | "reverse_image" | "dem_horizon";
+  source: "duckduckgo" | "wikipedia" | "wikidata" | "google_grounding" | "reverse_image" | "dem_horizon" | "zoom_inspect";
   query: string;
   result_count: number;
   snippets: Array<{ title?: string; url?: string; snippet?: string }>;

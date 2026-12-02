@@ -34,7 +34,7 @@ export function ProviderStatusBar({ providers, backendOnline }: ProviderStatusBa
     return (
       <div className="hidden xl:flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1 text-[11px] font-mono text-zinc-400">
         <span className="h-1.5 w-1.5 rounded-full bg-orange-400 animate-pulse" />
-        <span>BACKEND HORS LIGNE</span>
+        <span>BACKEND OFFLINE</span>
       </div>
     );
   }

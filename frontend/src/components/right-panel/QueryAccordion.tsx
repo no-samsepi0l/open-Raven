@@ -23,14 +23,14 @@ export function WebSearchAccordion({ record }: { record: WebSearchRecord }) {
           <span className="font-mono text-[11px] text-zinc-200 truncate">{record.query}</span>
         </div>
         <span className="font-mono text-[10px] text-zinc-500 shrink-0">
-          {record.result_count} rés · {record.duration_ms}ms
+          {record.result_count} res · {record.duration_ms}ms
         </span>
       </button>
 
       {open && (
         <div className="border-t border-white/6 px-2.5 py-2 space-y-1.5 max-h-48 overflow-y-auto">
           {record.snippets.length === 0 ? (
-            <div className="font-mono text-[10px] text-zinc-500">Aucun résultat retourné.</div>
+            <div className="font-mono text-[10px] text-zinc-500">No results returned.</div>
           ) : (
             record.snippets.map((s, idx) => (
               <div key={idx} className="rounded bg-[#08080a] p-1.5 border border-white/5">
@@ -80,7 +80,7 @@ export function OverpassAccordion({ record }: { record: OverpassQueryRecord }) {
             record.validated ? "bg-emerald-500/15 text-emerald-400" : "bg-red-500/15 text-red-400"
           }`}
         >
-          {record.validated ? `${record.elements_found} pts` : "REJETÉE"}
+          {record.validated ? `${record.elements_found} pts` : "REJECTED"}
         </span>
       </button>
 
@@ -89,7 +89,7 @@ export function OverpassAccordion({ record }: { record: OverpassQueryRecord }) {
           <pre className="overflow-x-auto rounded bg-[#050507] p-2 font-mono text-[10px] text-emerald-300 leading-relaxed">
             {record.query_ql}
           </pre>
-          {record.error && <div className="font-mono text-[10px] text-red-400">Note : {record.error}</div>}
+          {record.error && <div className="font-mono text-[10px] text-red-400">Note: {record.error}</div>}
           {record.extracted_points.length > 0 && (
             <div className="space-y-1 max-h-36 overflow-y-auto">
               {record.extracted_points.slice(0, 10).map((pt, i) => (

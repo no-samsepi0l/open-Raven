@@ -83,7 +83,7 @@ export function FeedAndComparePanel({
           }`}
         >
           <Columns2 className="h-3.5 w-3.5" />
-          <span>Visuel</span>
+          <span>Visual</span>
           {candidates.length > 0 && (
             <span className="rounded bg-white/12 px-1.5 py-0.2 font-mono text-[9px] text-zinc-200">
               C{Math.max(...candidates.map((c) => c.cycle))}

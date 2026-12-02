@@ -1,4 +1,4 @@
-"""Agent 2 : GeoHypothesizerAgent — Entonnoir Macro -> Micro, Tool Calling & Overpass QL validé."""
+"""Agent 2: GeoHypothesizerAgent — Macro -> Micro Funnel, Tool Calling & Validated Overpass QL."""
 
 from __future__ import annotations
 
@@ -114,6 +114,7 @@ _CYCLE1_CORE_TOOLS: frozenset[str] = frozenset(
         "geocode_place",
         "osm_regional_brand_search",
         "reverse_image_search",
+        "zoom_inspect_image",
     }
 )
 
@@ -121,23 +122,31 @@ _CYCLE1_CORE_TOOLS: frozenset[str] = frozenset(
 def _select_declarations_for_stage(
     declarations: list[types.FunctionDeclaration],
     stage: str,
+    *,
+    has_mountain_horizon: bool = False,
+    has_landmark_or_predefined: bool = False,
 ) -> list[types.FunctionDeclaration]:
     """
-    Filtre les déclarations d'outils selon l'étape de l'entonnoir sans aucune perte de précision :
-      - Cycle 1 (`region_city`) : garde les 5 outils macro/identification (Web, Wiki, Geocode, Enseignes régionales,
-        Reverse Image) et évite d'envoyer 6 schémas micro-locaux inutilisables avant d'avoir une zone (<= 5 km),
-        réduisant de ~60 % le payload schémas sur chaque tour !
-      - Cycles 2 (`district`) & 3 (`street`) : conserve 100 % des 11 outils (Overpass, Proximité, Topologie village,
-        Géométrie routière OSM, Horizon MNT 3D, Wikidata spatial...).
+    Filter tool declarations based on the funnel stage with zero precision loss:
+      - Cycle 1 (`region_city`): keeps the 6 macro/identification tools (Web, Wiki, Geocode, Regional Brands,
+        Reverse Image, Active HD Zoom) + enables `dem_horizon_search` if terrain/mountains are visible and
+        `wikidata_spatial_search` if a landmark/predefined area is present — avoiding bloating the prompt with
+        unused micro-street schemas.
+      - Cycles 2 (`district`) & 3 (`street`): keeps 100% of tools (12 tools including Active HD Zoom).
     """
     if stage != "region_city" or len(declarations) <= 6:
         return declarations
-    filtered = [d for d in declarations if getattr(d, "name", "") in _CYCLE1_CORE_TOOLS]
+    allowed = set(_CYCLE1_CORE_TOOLS)
+    if has_mountain_horizon:
+        allowed.add("dem_horizon_search")
+    if has_landmark_or_predefined:
+        allowed.add("wikidata_spatial_search")
+    filtered = [d for d in declarations if getattr(d, "name", "") in allowed]
     return filtered or declarations
 
 
 class GeoHypothesizerAgent(BaseAgent):
-    """Raffine progressivement Continent/Pays -> Région/Ville -> Quartier -> Rues/Carrefours."""
+    """Progressively refine Continent/Country -> Region/City -> District -> Streets/Intersections."""
 
     name = "GeoHypothesizerAgent"
 
@@ -147,26 +156,26 @@ class GeoHypothesizerAgent(BaseAgent):
 
         cycle = ctx.state.current_cycle
         stage = ctx.resolve_cycle_stage()
-        # Adapte la réflexion au budget temps restant (évite les dépassements sur Free Tier)
+        # Adapt thinking depth to remaining time budget (avoids timeouts on Free Tier)
         thinking = ctx.effective_thinking(ctx.state.config.thinking_level, minimum="medium")
         has_live_tools = ctx.tool_bundle.has_tools
 
         stage_titles = {
-            "region_city": "Cycle 1 · Identification Région / Ville",
-            "district": "Cycle 2 · Ciblage Quartier / Sous-zone",
-            "street": "Cycle 3 · Localisation Route / Rue exacte",
+            "region_city": "Cycle 1 · Region / City Identification",
+            "district": "Cycle 2 · District / Sub-zone Targeting",
+            "street": "Cycle 3 · Exact Road / Street Localization",
         }
         ctx.emit(
             "agent_started",
             {
                 "agent": self.name,
-                "step": stage_titles.get(stage, f"Entonnoir géographique (Cycle {cycle})"),
+                "step": stage_titles.get(stage, f"Geographic funnel (Cycle {cycle})"),
                 "model": ctx.state.active_reasoning_model,
                 "thinking_level": thinking,
                 "message": (
-                    f"{stage_titles.get(stage, 'Triangulation spatiale')} avec outils OSINT/OSM temps réel."
+                    f"{stage_titles.get(stage, 'Spatial triangulation')} with live OSINT/OSM tools."
                     if has_live_tools
-                    else f"{stage_titles.get(stage, 'Triangulation spatiale')} à partir des indices forensiques."
+                    else f"{stage_titles.get(stage, 'Spatial triangulation')} from forensic clues."
                 ),
             },
             agent=self.name,
@@ -198,34 +207,34 @@ class GeoHypothesizerAgent(BaseAgent):
             user_prompt += multi_photo_block
         if ctx.state.excluded_locations:
             excl_lines = [
-                f"- INTERDIT : {ex.label} autour de ({ex.lat:.5f}, {ex.lng:.5f}) dans un rayon de {ex.exclusion_radius_m:.0f} m"
+                f"- FORBIDDEN: {ex.label} around ({ex.lat:.5f}, {ex.lng:.5f}) within a {ex.exclusion_radius_m:.0f} m radius"
                 for ex in ctx.state.excluded_locations
             ]
             user_prompt += (
-                "\n=== FAUX RÉSULTATS REJETÉS PAR L'UTILISATEUR (À EXCLURE STRICTEMENT) ===\n"
+                "\n=== FALSE RESULTS REJECTED BY USER (STRICTLY EXCLUDE) ===\n"
                 + "\n".join(excl_lines)
-                + "\nExplore impérativement d'autres quartiers, rues ou villes qui n'entrent dans aucune de ces zones exclues.\n"
+                + "\nYou must explore other districts, streets, or cities that do not fall inside any of these excluded zones.\n"
             )
 
-        # Injection des échantillons de recherche d'image inversée confirmés ou rejetés par l'utilisateur humain
+        # Inject reverse image search samples confirmed or rejected by the human analyst
         confirmed_rev = [s for s in ctx.state.reverse_image_samples if s.user_decision == "confirmed"]
         rejected_rev = [s for s in ctx.state.reverse_image_samples if s.user_decision == "rejected"]
         if confirmed_rev:
             conf_lines = [
-                f"- IDENTIQUE CONFIRMÉ ({s.similarity_score}%) : {s.extracted_location or s.title} "
+                f"- CONFIRMED IDENTICAL ({s.similarity_score}%): {s.extracted_location or s.title} "
                 f"| URL: {s.page_url}"
                 + (f" | Coords: ({s.lat:.6f}, {s.lng:.6f})" if s.lat is not None and s.lng is not None else "")
                 for s in confirmed_rev
             ]
             user_prompt += (
-                "\n=== RECHERCHE INVERSÉE CONFIRMÉE PAR L'ANALYSTE HUMAIN (PRIORITÉ ABSOLUE 100 %) ===\n"
+                "\n=== REVERSE IMAGE SEARCH CONFIRMED BY HUMAN ANALYST (100% TOP PRIORITY) ===\n"
                 + "\n".join(conf_lines)
-                + "\nAncre obligatoirement ton candidat #1 sur ce lieu exact (via geocode_place si les coordonnées manquent).\n"
+                + "\nYou MUST anchor your #1 candidate on this exact location (using geocode_place if coordinates are missing).\n"
             )
         if rejected_rev:
-            rej_lines = [f"- FAUX SOSIE REJETÉ : {s.extracted_location or s.title}" for s in rejected_rev[:5]]
+            rej_lines = [f"- REJECTED LOOKALIKE: {s.extracted_location or s.title}" for s in rejected_rev[:5]]
             user_prompt += (
-                "\n=== ÉCHANTILLONS INVERSÉS REJETÉS PAR L'ANALYSTE (NE PAS PRENDRE EN COMPTE) ===\n"
+                "\n=== REVERSE IMAGE SAMPLES REJECTED BY ANALYST (DISREGARD) ===\n"
                 + "\n".join(rej_lines)
                 + "\n"
             )
@@ -234,26 +243,26 @@ class GeoHypothesizerAgent(BaseAgent):
             fc = ctx.focus_constraint
             if fc.get("target_stage") == "city":
                 stage_goal = (
-                    "TROUVER LA VILLE, COMMUNE OU SOUS-SECTEUR PRÉCIS strictement à l'intérieur de cette région prédéfinie, "
-                    "avec 3 à 5 candidats distincts situés exclusivement dans ce périmètre."
+                    "FIND THE EXACT CITY, TOWN, OR SUB-SECTOR strictly inside this predefined region, "
+                    "with 3 to 5 distinct candidates located exclusively within this perimeter."
                 )
             elif fc.get("target_stage") == "district":
                 stage_goal = (
-                    "TROUVER LE QUARTIER OU LA SOUS-ZONE PRÉCISE à l'intérieur de cette ville/région, avec 3 à 5 candidats "
-                    "distincts (rayon d'incertitude honnête entre 800 m et 4 500 m en ville, 2 à 12 km en zone rurale)."
+                    "FIND THE EXACT DISTRICT OR SUB-ZONE inside this city/region, with 3 to 5 distinct candidates "
+                    "(honest uncertainty radius between 800 m and 4,500 m in urban areas, 2 to 12 km in rural areas)."
                 )
             else:
                 stage_goal = (
-                    "TROUVER LA ROUTE, LA RUE OU L'EMPLACEMENT EXACT à l'intérieur de ce quartier ! Utilise Overpass QL "
-                    "(filtre addr:housenumber + commerces/rues/carrefours autour du point), `osm_road_geometry_search` et "
-                    "`geocode_place` pour produire 3 à 5 candidats précis (rayon 20 m à 350 m) prêts pour vérification visuelle."
+                    "FIND THE EXACT ROAD, STREET, OR SPOT inside this district! Use Overpass QL "
+                    "(filter addr:housenumber + shops/streets/intersections around the point), `osm_road_geometry_search`, and "
+                    "`geocode_place` to produce 3 to 5 precise candidates (20 m to 350 m radius) ready for visual verification."
                 )
             user_prompt += (
-                "\n=== CONTRAINTE DE ZONE VERROUILLÉE PAR L'UTILISATEUR (OBLIGATOIRE) ===\n"
-                f"- Zone cible : {fc.get('focus_label')}\n"
-                f"- Centre : lat={fc.get('focus_lat')}, lng={fc.get('focus_lng')} | Rayon max : {fc.get('focus_radius_m')} m\n"
-                f"- Objectif prioritaire : {stage_goal}\n"
-                "Ne propose AUCUN candidat hors de cette zone.\n"
+                "\n=== USER-LOCKED ZONE CONSTRAINT (MANDATORY) ===\n"
+                f"- Target zone: {fc.get('focus_label')}\n"
+                f"- Center: lat={fc.get('focus_lat')}, lng={fc.get('focus_lng')} | Max radius: {fc.get('focus_radius_m')} m\n"
+                f"- Primary goal: {stage_goal}\n"
+                "Do NOT propose ANY candidate outside this zone.\n"
             )
         system_instruction = build_hypothesizer_system_instruction(has_live_tools=has_live_tools)
 
@@ -261,10 +270,10 @@ class GeoHypothesizerAgent(BaseAgent):
         tool_traces: list[dict[str, Any]] = []
         inline_hypotheses: _RawHypothesesOutput | None = None
 
-        # ÉTAPE CYCLE 2 (DIAGRAMME DE VENN SPATIAL) :
-        # Trace la zone géographique de CHAQUE élément de la photo à l'intérieur du cercle du Cycle 1,
-        # calcule mathématiquement l'intersection exacte (grille dense 61x61 -> noyau rouge),
-        # diffuse le GeoJSON sur la carte 3D et ancre le raisonnement Cycle 2 sur le noyau rouge !
+        # CYCLE 2 STEP (SPATIAL VENN DIAGRAM):
+        # Maps the geographic footprint of EACH visual element inside the Cycle 1 circle,
+        # mathematically computes the exact intersection (dense 61x61 grid -> red core),
+        # broadcasts the GeoJSON to the 3D map, and anchors Cycle 2 reasoning on the red core!
         cycle2_intersection_prompt = ""
         if (
             stage == "district"
@@ -282,9 +291,9 @@ class GeoHypothesizerAgent(BaseAgent):
             if cycle2_intersection_prompt:
                 user_prompt += cycle2_intersection_prompt
 
-        # ÉTAPE CYCLE 3 (CHASSEUR DE RUE LOCAL PYTORCH — VPR + DISK/LIGHTGLUE + CROSS-VIEW SATELLITE) :
-        # Balaie Panoramax / Mapillary / KartaView sur TOUT le quartier du Cycle 2, classe localement en PyTorch
-        # (0 appel API Gemini) puis transmet le Top vérifié par LightGlue/MAGSAC à Gemini !
+        # CYCLE 3 STEP (LOCAL PYTORCH STREET HUNTER — VPR + DISK/LIGHTGLUE + CROSS-VIEW SATELLITE):
+        # Sweeps Panoramax / Mapillary / KartaView across the ENTIRE Cycle 2 district, ranks locally in PyTorch
+        # (0 Gemini API calls), then passes the LightGlue/MAGSAC-verified top hits to Gemini!
         ctx.cycle3_local_hunt = None
         if (
             stage == "street"
@@ -299,7 +308,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     focus_lat=float(ctx.focus_constraint["focus_lat"]),
                     focus_lng=float(ctx.focus_constraint["focus_lng"]),
                     focus_radius_m=float(ctx.focus_constraint.get("focus_radius_m") or 1200.0),
-                    focus_label=str(ctx.focus_constraint.get("focus_label") or "Quartier Cycle 2"),
+                    focus_label=str(ctx.focus_constraint.get("focus_label") or "Cycle 2 District"),
                 )
                 ctx.check_cancelled()
                 if hunt_res is not None:
@@ -310,9 +319,9 @@ class GeoHypothesizerAgent(BaseAgent):
             except asyncio.CancelledError:
                 raise
             except Exception as hunt_exc:
-                logger.warning("Chasseur local PyTorch Cycle 3 ignoré suite à erreur non bloquante : %s", hunt_exc)
+                logger.warning("Cycle 3 local PyTorch hunter skipped after non-blocking error: %s", hunt_exc)
 
-        # Pré-balayage déterministe sur le cycle initial (Cycle 1 mondial OU Cycle 2 en Recherche Spécifique)
+        # Deterministic pre-sweep on the initial cycle (global Cycle 1 OR Cycle 2 in Targeted Search)
         is_initial_cycle = (cycle == 1) or (
             cycle == 2 and ctx.state.predefined_area is not None and not ctx.state.candidates
         )
@@ -332,27 +341,44 @@ class GeoHypothesizerAgent(BaseAgent):
             if (rem_before_tools is not None and rem_before_tools <= 95.0)
             else 3
         )
-        # Passe 1 : boucle Tool Calling bornée strictement par la deadline du cycle
+        # Pass 1: Tool Calling loop strictly bounded by the cycle deadline
         if (has_live_tools or ctx.state.config.enable_search_grounding) and not ctx.is_time_budget_low(reserve_s=14.0):
             presweep_context = ""
             if tool_traces:
                 presweep_context = (
-                    "\n=== PRÉ-BALAYAGE AUTOMATIQUE VILLES SECONDAIRES & RECHERCHE INVERSÉE ===\n"
+                    "\n=== AUTOMATIC SECONDARY-CITY & REVERSE IMAGE PRE-SWEEP ===\n"
                     f"{json.dumps(tool_traces, ensure_ascii=False, indent=2)[:8000]}\n"
-                    "Analyse attentivement TOUTES les adresses de villes secondaires ci-dessus "
-                    "et vérifie avec `geocode_place` / `osm_proximity_search` laquelle correspond exactement !\n"
+                    "Carefully analyze ALL secondary-city addresses above "
+                    "and verify with `geocode_place` / `osm_proximity_search` which one matches exactly!\n"
                 )
             async def _dispatch_tool(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
                 ctx.check_cancelled()
                 handler = ctx.tool_bundle.handlers.get(tool_name)
                 if handler is None:
-                    return {"error": f"Outil inconnu : {tool_name}"}
+                    return {"error": f"Unknown tool: {tool_name}"}
                 result = await handler(tool_args, ctx)
                 tool_traces.append({"tool": tool_name, "args": tool_args, "result": result})
                 return result
 
             tools_deadline = ctx.sub_deadline(55.0, reserve_s=16.0, libre_max_s=140.0)
-            stage_declarations = _select_declarations_for_stage(ctx.tool_bundle.declarations, stage)
+            fr = ctx.state.forensic_report
+            has_mountain = bool(
+                fr is not None
+                and (
+                    (fr.horizon_profile_shape or "unknown") not in ("unknown", "flat")
+                    or (fr.horizon_max_angle_deg is not None and fr.horizon_max_angle_deg >= 3.0)
+                )
+            )
+            has_landmark = bool(
+                ctx.state.predefined_area is not None
+                or (fr is not None and any(c.category == "landmark" for c in fr.clues))
+            )
+            stage_declarations = _select_declarations_for_stage(
+                ctx.tool_bundle.declarations,
+                stage,
+                has_mountain_horizon=has_mountain,
+                has_landmark_or_predefined=has_landmark,
+            )
             tool_loop_image_parts = ctx.gemini_tool_loop_image_parts()
             try:
                 tool_result = await ctx.gateway.generate_with_tools(
@@ -392,16 +418,16 @@ class GeoHypothesizerAgent(BaseAgent):
                         id=f"ws_{uuid.uuid4().hex[:8]}",
                         cycle=cycle,
                         source="google_grounding",
-                        query="Google Search Grounding (natif Gemini)",
+                        query="Google Search Grounding (native Gemini)",
                         result_count=len(tool_result.grounding_urls),
                         snippets=[{"title": u, "url": u, "snippet": ""} for u in tool_result.grounding_urls[:8]],
                     )
                     ctx.state.web_searches.append(ws_rec)
                     ctx.emit("web_search", ws_rec.model_dump(mode="json"), agent=self.name)
             except (GeminiBudgetExceededError, GeminiExhaustedError) as tool_err:
-                logger.warning("Passe Tool Calling abrégée (%s) -> passage direct en synthèse structurée.", tool_err)
+                logger.warning("Tool Calling pass cut short (%s) -> proceeding directly to structured synthesis.", tool_err)
 
-        # Passe structurée uniquement si la passe Tool Calling n'a pas déjà livré un JSON complet valide
+        # Structured pass only if the Tool Calling pass did not already deliver complete valid JSON
         if inline_hypotheses is not None:
             raw_hypotheses = inline_hypotheses
         else:
@@ -409,13 +435,13 @@ class GeoHypothesizerAgent(BaseAgent):
             if tool_traces or research_notes:
                 trace_block = json.dumps(tool_traces, ensure_ascii=False, indent=2)[:10000] if tool_traces else ""
                 structured_prompt += (
-                    "\n=== TRACES FACTUELLES DES OUTILS OSINT / OSM EXÉCUTÉS ===\n"
+                    "\n=== FACTUAL TRACES OF EXECUTED OSINT / OSM TOOLS ===\n"
                     f"{trace_block}\n\n"
-                    "=== SYNTHÈSE INTERMÉDIAIRE DE L'ANALYSTE ===\n"
+                    "=== ANALYST INTERMEDIATE SYNTHESIS ===\n"
                     f"{research_notes}\n\n"
-                    "Synthétise maintenant strictement le JSON final (`funnel_zones`, `candidates`, `planned_overpass_queries`). "
-                    "Privilégie les coordonnées exactes issues de `geocode_place`, `run_overpass_ql` et `web_search` "
-                    "(avec `street_hint` précis et `uncertainty_radius_m` calibré pour l'étape du cycle)."
+                    "Now synthesize strictly the final JSON (`funnel_zones`, `candidates`, `planned_overpass_queries`). "
+                    "Prefer exact coordinates obtained from `geocode_place`, `run_overpass_ql`, and `web_search` "
+                    "(with precise `street_hint` and `uncertainty_radius_m` calibrated for the current cycle stage)."
                 )
 
             rem_synth = ctx.remaining_seconds()
@@ -447,7 +473,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 raw_hypotheses = self._build_budget_fallback_hypotheses(ctx, stage)
             ctx.check_cancelled()
 
-        # Validation (et exécution si non encore jouée) des requêtes Overpass QL planifiées
+        # Validation (and recording if not already executed) of planned Overpass QL queries
         already_ran_overpass = any(t["tool"] == "run_overpass_ql" for t in tool_traces)
         if not already_ran_overpass:
             for planned in raw_hypotheses.planned_overpass_queries[:2]:
@@ -476,7 +502,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 ctx.state.overpass_queries.append(record)
                 ctx.emit("overpass_query", record.model_dump(mode="json"), agent=self.name)
 
-        # Construction des candidats du cycle courant (avec filtrage déterministe des lieux exclus par l'utilisateur)
+        # Build candidates for the current cycle (with deterministic filtering of user-excluded locations)
         cycle_candidates: list[GeoCandidate] = []
         filtered_raw = []
         for raw_cand in raw_hypotheses.candidates:
@@ -488,7 +514,7 @@ class GeoHypothesizerAgent(BaseAgent):
             if not is_excluded:
                 filtered_raw.append(raw_cand)
 
-        # Fallback de sécurité si tous les candidats tombaient pile dans le rayon exclu
+        # Safety fallback if all candidates fell inside an excluded radius
         effective_raw = filtered_raw if filtered_raw else raw_hypotheses.candidates[:3]
 
         for idx, raw_cand in enumerate(effective_raw[:5], start=1):
@@ -521,7 +547,7 @@ class GeoHypothesizerAgent(BaseAgent):
             )
             cycle_candidates.append(cand)
 
-        # Cycle 2 (méthode Venn) : garantit que le candidat #1 pointe bien À L'INTÉRIEUR du noyau d'intersection exact
+        # Cycle 2 (Venn method): ensure candidate #1 points strictly INSIDE the exact intersection core
         overlay_c2 = ctx.state.intersection_overlay
         if (
             stage == "district"
@@ -539,60 +565,71 @@ class GeoHypothesizerAgent(BaseAgent):
                 for ex in ctx.state.excluded_locations
             )
             c0 = cycle_candidates[0]
+            # NEVER overwrite a candidate anchored by a factual tool (Overpass, Nominatim, Web, OSM Road, DEM, Reverse 95%, EXIF)
+            # with a peak from LLM-drawn freehand Venn ellipses!
+            grounded_sources = {
+                "exif_gps",
+                "reverse_image_95",
+                "overpass",
+                "nominatim",
+                "web_search",
+                "road_geometry",
+                "dem_horizon",
+            }
             if (
                 not peak1_excluded
-                and c0.source not in ("exif_gps", "reverse_image_95", "overpass")
                 and haversine_m(c0.lat, c0.lng, peak1.center_lat, peak1.center_lng) > core_tol_m
             ):
-                inside_idx = next(
-                    (
-                        i
-                        for i, cand in enumerate(cycle_candidates[1:], start=1)
-                        if haversine_m(cand.lat, cand.lng, peak1.center_lat, peak1.center_lng) <= core_tol_m
-                    ),
-                    None,
-                )
-                if inside_idx is not None:
-                    promoted = cycle_candidates.pop(inside_idx)
-                    cycle_candidates.insert(0, promoted)
-                else:
-                    core_radius_m = self._calibrate_stage_radius(
-                        raw_radius_m=peak1.effective_radius_km * 1000.0,
-                        stage=stage,
-                        source="zone_intersection",
-                        has_city=bool(c0.city),
-                        prior_confidence=peak1.convergence_score,
-                        urban_scale=ctx.state.forensic_report.urban_scale,
-                        has_live_tools=has_live_tools,
-                        focus_radius_m=(ctx.focus_constraint or {}).get("focus_radius_m"),
-                    )
-                    core_cand = GeoCandidate(
-                        id=f"c{cycle}_cand_core",
-                        rank=1,
-                        cycle=cycle,
-                        name=peak1.label,
-                        country=c0.country,
-                        region=c0.region or overlay_c2.parent_label,
-                        city=c0.city,
-                        lat=round(peak1.center_lat, 6),
-                        lng=round(peak1.center_lng, 6),
-                        uncertainty_radius_m=core_radius_m,
-                        prior_confidence=round(max(c0.prior_confidence, peak1.convergence_score), 3),
-                        rationale=(
-                            f"Centroïde exact du noyau d'intersection réunissant "
-                            f"{peak1.matched_clues_count}/{peak1.total_zoned_clues} éléments "
-                            f"({', '.join(peak1.matching_clue_labels[:4])})."
+                if c0.source not in grounded_sources:
+                    inside_idx = next(
+                        (
+                            i
+                            for i, cand in enumerate(cycle_candidates[1:], start=1)
+                            if haversine_m(cand.lat, cand.lng, peak1.center_lat, peak1.center_lng) <= core_tol_m
                         ),
-                        supporting_clues=list(peak1.matching_clue_ids[:6]) or list(c0.supporting_clues[:4]),
-                        source="zone_intersection",
+                        None,
                     )
-                    cycle_candidates.insert(0, core_cand)
-                    cycle_candidates = cycle_candidates[:5]
-                for rank_i, cand in enumerate(cycle_candidates, start=1):
-                    cand.rank = rank_i
+                    if inside_idx is not None:
+                        promoted = cycle_candidates.pop(inside_idx)
+                        cycle_candidates.insert(0, promoted)
+                    else:
+                        core_radius_m = self._calibrate_stage_radius(
+                            raw_radius_m=peak1.effective_radius_km * 1000.0,
+                            stage=stage,
+                            source="zone_intersection",
+                            has_city=bool(c0.city),
+                            prior_confidence=peak1.convergence_score,
+                            urban_scale=ctx.state.forensic_report.urban_scale,
+                            has_live_tools=has_live_tools,
+                            focus_radius_m=(ctx.focus_constraint or {}).get("focus_radius_m"),
+                        )
+                        core_cand = GeoCandidate(
+                            id=f"c{cycle}_cand_core",
+                            rank=1,
+                            cycle=cycle,
+                            name=peak1.label,
+                            country=c0.country,
+                            region=c0.region or overlay_c2.parent_label,
+                            city=c0.city,
+                            lat=round(peak1.center_lat, 6),
+                            lng=round(peak1.center_lng, 6),
+                            uncertainty_radius_m=core_radius_m,
+                            prior_confidence=round(max(c0.prior_confidence, peak1.convergence_score), 3),
+                            rationale=(
+                                f"Exact centroid of the intersection core combining "
+                                f"{peak1.matched_clues_count}/{peak1.total_zoned_clues} features "
+                                f"({', '.join(peak1.matching_clue_labels[:4])})."
+                            ),
+                            supporting_clues=list(peak1.matching_clue_ids[:6]) or list(c0.supporting_clues[:4]),
+                            source="zone_intersection",
+                        )
+                        cycle_candidates.insert(0, core_cand)
+                        cycle_candidates = cycle_candidates[:5]
+                    for rank_i, cand in enumerate(cycle_candidates, start=1):
+                        cand.rank = rank_i
 
-        # Cycle 3 (Chasseur PyTorch) : si DISK + LightGlue + MAGSAC a trouvé un verrou géométrique fort (>= 28 inliers),
-        # garantit que le Candidat #1 est ancré sur ces coordonnées street-level exactes (±20 m) !
+        # Cycle 3 (PyTorch Hunter): if DISK + LightGlue + MAGSAC found a strong geometric lock (>= 28 inliers),
+        # guarantee Candidate #1 is anchored on these exact street-level coordinates (±20 m)!
         hunt_c3 = ctx.cycle3_local_hunt
         if (
             stage == "street"
@@ -618,7 +655,7 @@ class GeoHypothesizerAgent(BaseAgent):
                         id=f"c{cycle}_cand_vpr",
                         rank=1,
                         cycle=cycle,
-                        name=f"Rue verrouillée PyTorch ({top_hit.photo.provider} · {top_hit.inliers} inliers)",
+                        name=f"PyTorch-locked street ({top_hit.photo.provider} · {top_hit.inliers} inliers)",
                         country=c0.country,
                         region=c0.region,
                         city=c0.city,
@@ -628,9 +665,9 @@ class GeoHypothesizerAgent(BaseAgent):
                         uncertainty_radius_m=20.0,
                         prior_confidence=round(min(0.97, max(0.84, top_hit.composite_score / 100.0)), 3),
                         rationale=(
-                            f"Correspondance géométrique locale vérifiée par {top_hit.vpr_backend} + "
-                            f"{top_hit.matcher_backend} : {top_hit.inliers} inliers MAGSAC "
-                            f"(VPR={top_hit.vpr_cosine:.3f}, dispersion={top_hit.spatial_spread:.2f})."
+                            f"Local geometric match verified by {top_hit.vpr_backend} + "
+                            f"{top_hit.matcher_backend}: {top_hit.inliers} MAGSAC inliers "
+                            f"(VPR={top_hit.vpr_cosine:.3f}, spread={top_hit.spatial_spread:.2f})."
                         ),
                         supporting_clues=list(c0.supporting_clues[:5]),
                         source="local_vpr_lightglue",
@@ -640,7 +677,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     for rank_i, cand in enumerate(cycle_candidates, start=1):
                         cand.rank = rank_i
 
-        # Si EXIF GPS présent (photo principale ou photo supplémentaire) et non déjà couvert, l'ajoute comme candidat prioritaire
+        # If EXIF GPS is present (primary or additional photo) and not already covered, add it as top candidate
         exif = ctx.state.exif
         gps_anchor: tuple[float, float, float, str, str] | None = None
         if is_initial_cycle and exif.gps_lat is not None and exif.gps_lng is not None:
@@ -648,11 +685,11 @@ class GeoHypothesizerAgent(BaseAgent):
                 exif.gps_lat,
                 exif.gps_lng,
                 30.0,
-                "Coordonnées GPS EXIF brutes (à vérifier visuellement)",
-                "Coordonnées GPS présentes dans l'en-tête EXIF brut de la photo principale.",
+                "Raw EXIF GPS coordinates (pending visual verification)",
+                "GPS coordinates present in the raw EXIF header of the primary photo.",
             )
         else:
-            # Cherche d'abord une photo supplémentaire « exact_spot » avec EXIF GPS, sinon « within_500m »
+            # First look for an 'exact_spot' additional photo with EXIF GPS, otherwise 'within_500m'
             extra_with_gps = sorted(
                 [
                     img.item
@@ -672,16 +709,16 @@ class GeoHypothesizerAgent(BaseAgent):
                     float(best_extra.exif.gps_lng),
                     35.0 if is_exact else 500.0,
                     (
-                        f"EXIF GPS Photo supplémentaire ({best_extra.filename} · même endroit)"
+                        f"Additional photo EXIF GPS ({best_extra.filename} · same spot)"
                         if is_exact
-                        else f"Zone < 500 m autour de l'EXIF GPS ({best_extra.filename})"
+                        else f"Area < 500 m around EXIF GPS ({best_extra.filename})"
                     ),
                     (
-                        f"Coordonnées GPS EXIF extraites de la photo supplémentaire '{best_extra.filename}' "
+                        f"EXIF GPS coordinates extracted from additional photo '{best_extra.filename}' "
                         + (
-                            "déclarée au MÊME ENDROIT PILE (<= 30 m)."
+                            "marked at the EXACT SAME SPOT (<= 30 m)."
                             if is_exact
-                            else "déclarée à MOINS DE 500 m de la photo principale."
+                            else "marked WITHIN 500 m of the primary photo."
                         )
                     ),
                 )
@@ -701,7 +738,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     rank=1,
                     cycle=cycle,
                     name=g_name,
-                    country=cycle_candidates[0].country if cycle_candidates else "Inconnu",
+                    country=cycle_candidates[0].country if cycle_candidates else "Unknown",
                     lat=round(g_lat, 6),
                     lng=round(g_lng, 6),
                     uncertainty_radius_m=g_rad,
@@ -716,7 +753,7 @@ class GeoHypothesizerAgent(BaseAgent):
 
         ctx.state.candidates.extend(cycle_candidates)
 
-        # Émission progressive de l'entonnoir de contraction sur la carte
+        # Progressive emission of the contraction funnel on the map
         zones = [
             GeoZone(
                 level=z.level,
@@ -762,18 +799,18 @@ class GeoHypothesizerAgent(BaseAgent):
         focus_radius_m: float | None,
     ) -> float:
         """
-        Calibre honnêtement le rayon d'incertitude selon l'étape 3 cycles :
-          - Cycle 1 (`region_city`) : encadre la ville (6–30 km) ou la sous-région (25–130 km)
-            au lieu d'un point artificiellement trop petit de quelques centaines de mètres.
-          - Cycle 2 (`district`) : encadre le quartier ou secteur précis (800 m – 5 km en ville, 2–12 km en rural).
-          - Cycle 3+ (`street`) : autorise la précision rue / carrefour exact (15 m – 450 m).
+        Honestly calibrate uncertainty radius for the 3-cycle stage:
+          - Cycle 1 (`region_city`): frames the city (6–30 km) or sub-region (25–130 km)
+            instead of an artificially tiny point a few hundred meters wide.
+          - Cycle 2 (`district`): frames the exact district or sector (800 m – 5 km urban, 2–12 km rural).
+          - Cycle 3+ (`street`): allows exact street / intersection precision (15 m – 450 m).
         """
         r = max(5.0, raw_radius_m)
         if source in ("exif_gps", "reverse_image_95", "local_vpr_lightglue"):
             return round(r, 1)
 
         if stage == "region_city":
-            # Préserve les tests unitaires sans outils live qui injectent une adresse synthétique (<300 m)
+            # Preserve unit tests without live tools that inject a synthetic address (<300 m)
             if not has_live_tools and r < 300.0:
                 return round(r, 1)
             is_regional = (
@@ -793,7 +830,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 upper = min(upper, max(min_r, float(focus_radius_m) * 0.72))
             return round(max(min_r, min(upper, r)), 1)
 
-        # Étape 'street' (Cycle 3+) : précision fine sur la route / rue / intersection
+        # 'street' stage (Cycle 3+): fine precision on road / street / intersection
         return round(max(15.0, min(600.0, r)), 1)
 
     async def _run_cycle2_venn_intersection(
@@ -805,16 +842,16 @@ class GeoHypothesizerAgent(BaseAgent):
         thinking: Literal["low", "medium", "high", "xhigh"],
     ) -> str:
         """
-        Cycle 2 (méthode Venn multi-éléments) :
-        1. Demande à Gemini de tracer la zone géographique (ellipses orientées) de chaque élément visible
-           strictement à l'intérieur du cercle du Cycle 1.
-        2. Calcule sur une grille dense 61x61 les recouvrements partiels (vert) et le noyau exact (rouge)
-           où tous les éléments coexistent.
-        3. Émet `intersection_ready` vers la carte 3D et renvoie le bloc d'ancrage pour les candidats du Cycle 2.
+        Cycle 2 (multi-feature Venn method):
+        1. Ask Gemini to outline the geographic footprint (oriented ellipses) of each visible feature
+           strictly inside the Cycle 1 circle.
+        2. Compute partial overlaps (green) and the exact core (red) on a dense 61x61 grid
+           where all features coexist.
+        3. Emit `intersection_ready` to the 3D map and return the anchoring block for Cycle 2 candidates.
         """
         assert ctx.focus_constraint is not None and ctx.state.forensic_report is not None
         fc = ctx.focus_constraint
-        focus_label = str(fc.get("focus_label") or "Zone Cycle 1")
+        focus_label = str(fc.get("focus_label") or "Cycle 1 Zone")
         focus_lat = float(fc["focus_lat"])
         focus_lng = float(fc["focus_lng"])
         focus_radius_m = max(1500.0, float(fc.get("focus_radius_m") or 12000.0))
@@ -824,12 +861,12 @@ class GeoHypothesizerAgent(BaseAgent):
             "agent_started",
             {
                 "agent": self.name,
-                "step": f"Intersection spatiale multi-éléments dans {focus_label}",
+                "step": f"Multi-feature spatial intersection in {focus_label}",
                 "model": ctx.state.active_reasoning_model,
                 "thinking_level": "low" if thinking == "low" else "medium",
                 "message": (
-                    "Délimitation des sous-zones géographiques pour chaque indice visible et calcul "
-                    "mathématique de leur intersection exacte (grille 61×61)."
+                    "Delimiting geographic sub-zones for each visible clue and mathematically "
+                    "computing their exact intersection (61×61 grid)."
                 ),
             },
             agent=self.name,
@@ -846,9 +883,9 @@ class GeoHypothesizerAgent(BaseAgent):
         if multi_block:
             venn_prompt += (
                 multi_block
-                + "IMPORTANT VENN MULTI-PHOTOS : cartographie aussi des ellipses pour les éléments discriminants "
-                "visibles sur les photos supplémentaires (toutes situées au même endroit ou à < 500 m) afin de "
-                "resserrer encore plus le noyau d'intersection !\n"
+                + "IMPORTANT MULTI-PHOTO VENN: also map ellipses for discriminating features "
+                "visible in the additional photos (all taken at the same spot or within < 500 m) to "
+                "tighten the intersection core even further!\n"
             )
         venn_thinking: Literal["low", "medium", "high", "xhigh"] = (
             "low" if ctx.is_time_budget_low(reserve_s=55.0) or thinking == "low" else "medium"
@@ -860,9 +897,10 @@ class GeoHypothesizerAgent(BaseAgent):
                 config=ctx.state.config,
                 role="reasoning",
                 system_instruction=(
-                    "Tu es un géographe OSINT expert en cartographie multi-critères. "
-                    "Délimite la répartition géographique réelle de chaque élément distinct de la photo "
-                    "strictement à l'intérieur de la zone du Cycle 1 sous forme d'ellipses orientées."
+                    "You are an expert OSINT geographer specializing in multi-criteria cartography. "
+                    "Map the true geographic distribution of each distinct feature in the photo "
+                    "strictly inside the Cycle 1 zone as oriented ellipses. "
+                    "Write all labels and rationales in clear, concise English."
                 ),
                 thinking_level=venn_thinking,
                 api_keys=ctx.api_keys,
@@ -884,7 +922,7 @@ class GeoHypothesizerAgent(BaseAgent):
             clamped_lobes: list[ElementEllipseLobe] = []
             for lobe in raw_el.lobes[:3]:
                 dist_km = haversine_m(focus_lat, focus_lng, float(lobe.center_lat), float(lobe.center_lng)) / 1000.0
-                # Ramène gentiment un centre légèrement débordant à l'intérieur du cercle du Cycle 1
+                # Gently pull back a slightly overflowing center inside the Cycle 1 circle
                 clat = float(lobe.center_lat)
                 clng = float(lobe.center_lng)
                 if dist_km > radius_km * 0.95 and dist_km > 0.1:
@@ -915,7 +953,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     )
                 )
 
-        # Injecte aussi tout point réel OSM / recherche inversée confirmée tombant dans le cercle du Cycle 1
+        # Also inject any real OSM / confirmed reverse-image point falling inside the Cycle 1 circle
         osm_lobes: list[ElementEllipseLobe] = []
         for ovp in ctx.state.overpass_queries:
             for pt in ovp.extracted_points[:12]:
@@ -939,10 +977,10 @@ class GeoHypothesizerAgent(BaseAgent):
                 ElementSpatialFootprint(
                     index=len(footprints) + 1,
                     clue_id="osm_anchor",
-                    label="Points OSM / Enseignes réels",
+                    label="Verified OSM points / business signs",
                     category="business_sign",
                     specificity_weight=1.0,
-                    rationale="Points OpenStreetMap vérifiés dans la zone du Cycle 1.",
+                    rationale="Verified OpenStreetMap points inside the Cycle 1 zone.",
                     lobes=osm_lobes[:3],
                 )
             )
@@ -968,40 +1006,40 @@ class GeoHypothesizerAgent(BaseAgent):
 
         peaks_json = json.dumps([p.model_dump() for p in overlay.peaks], ensure_ascii=False, indent=2)
         return (
-            "\n=== INTERSECTION MATHÉMATIQUE EXACTE DES ÉLÉMENTS DANS LA ZONE DU CYCLE 1 (NOYAU EXACT — PRIORITÉ ABSOLUE) ===\n"
-            f"Éléments cartographiés : {overlay.element_count} | Recouvrement maximal simultané : "
-            f"{overlay.max_overlap_count}/{overlay.element_count} éléments.\n"
-            f"Pics d'intersection analytiques (découpage exact des ellipses) :\n{peaks_json}\n"
-            "INSTRUCTION STRICTE CYCLE 2 :\n"
-            "- Ancre OBLIGATOIREMENT ton candidat #1 STRICTEMENT À L'INTÉRIEUR du Pic #1 (centroïde exact du noyau où "
-            "le maximum d'éléments se recoupent), en identifiant le nom exact du quartier / bourg / secteur correspondant "
-            "(via `geocode_place` ou ta connaissance locale). Ne décale PAS le candidat #1 hors du noyau d'intersection.\n"
-            "- Utilise les Pics #2 et #3 pour tes candidats #2 et #3 si présents, avec le rayon mesuré `effective_radius_km`.\n"
+            "\n=== EXACT MATHEMATICAL INTERSECTION OF FEATURES IN CYCLE 1 ZONE (EXACT CORE — TOP PRIORITY) ===\n"
+            f"Mapped features: {overlay.element_count} | Maximum simultaneous overlap: "
+            f"{overlay.max_overlap_count}/{overlay.element_count} features.\n"
+            f"Analytical intersection peaks (exact ellipse clipping):\n{peaks_json}\n"
+            "STRICT CYCLE 2 INSTRUCTION:\n"
+            "- You MUST anchor your #1 candidate STRICTLY INSIDE Peak #1 (exact centroid of the core where "
+            "the maximum number of features overlap), identifying the exact district / town / sector name "
+            "(via `geocode_place` or local knowledge). Do NOT shift candidate #1 outside the intersection core.\n"
+            "- Use Peaks #2 and #3 for candidates #2 and #3 if present, with the measured `effective_radius_km` radius.\n"
         )
 
     @staticmethod
     def _build_budget_fallback_hypotheses(ctx: AgentContext, stage: str) -> _RawHypothesesOutput:
-        """Construit un candidat propre à partir du noyau d'intersection ou de la convergence si le temps expire."""
+        """Build a clean fallback candidate from the intersection core or convergence zone if time expires."""
         forensic = ctx.state.forensic_report
         cands: list[_RawCandidate] = []
         zones: list[_RawFunnelZone] = []
 
-        # Priorité 1 en Cycle 3 : les rues ou tronçons déjà scorés localement par PyTorch !
+        # Priority 1 in Cycle 3: streets or road segments already scored locally by PyTorch!
         hunt = ctx.cycle3_local_hunt
         if stage == "street" and hunt is not None:
             if hunt.mode == "street_vpr_lightglue" and hunt.street_hits:
                 for idx_h, hit in enumerate(hunt.street_hits[:3], start=1):
                     cands.append(
                         _RawCandidate(
-                            name=f"Rue candidate PyTorch #{idx_h} ({hit.photo.provider})",
-                            country=(ctx.focus_constraint or {}).get("focus_label", "Zone ciblée"),
+                            name=f"PyTorch Candidate Street #{idx_h} ({hit.photo.provider})",
+                            country=(ctx.focus_constraint or {}).get("focus_label", "Target zone"),
                             lat=hit.photo.lat,
                             lng=hit.photo.lng,
                             uncertainty_radius_m=25.0 if hit.inliers >= 25 else 80.0,
                             prior_confidence=max(0.45, min(0.95, hit.composite_score / 100.0)),
                             rationale=(
-                                f"Classée localement par {hit.vpr_backend} + {hit.matcher_backend} : "
-                                f"{hit.inliers} inliers MAGSAC, VPR={hit.vpr_cosine:.3f}."
+                                f"Locally ranked by {hit.vpr_backend} + {hit.matcher_backend}: "
+                                f"{hit.inliers} MAGSAC inliers, VPR={hit.vpr_cosine:.3f}."
                             ),
                             supporting_clues=[c.id for c in (forensic.clues[:4] if forensic else [])],
                             source="local_vpr_lightglue",
@@ -1012,14 +1050,14 @@ class GeoHypothesizerAgent(BaseAgent):
                 for idx_a, ah in enumerate(hunt.aerial_hits[:3], start=1):
                     cands.append(
                         _RawCandidate(
-                            name=ah.label or f"Tronçon routier Cross-View #{idx_a}",
-                            country=(ctx.focus_constraint or {}).get("focus_label", "Zone ciblée"),
+                            name=ah.label or f"Cross-View Road Segment #{idx_a}",
+                            country=(ctx.focus_constraint or {}).get("focus_label", "Target zone"),
                             lat=ah.lat,
                             lng=ah.lng,
                             uncertainty_radius_m=120.0,
                             prior_confidence=max(0.4, min(0.85, ah.composite_score / 100.0)),
                             rationale=(
-                                f"Tronçon OSM re-classé localement sur orthophoto Esri HD "
+                                f"OSM road segment locally re-ranked on Esri HD orthophoto "
                                 f"(score {ah.composite_score}/85, OSM={ah.osm_geometry_score}/100)."
                             ),
                             supporting_clues=[c.id for c in (forensic.clues[:4] if forensic else [])],
@@ -1028,7 +1066,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     )
                 return _RawHypothesesOutput(funnel_zones=zones, candidates=cands, planned_overpass_queries=[])
 
-        # Priorité 1 en Cycle 2 : le noyau rouge d'intersection mathématique déjà calculé !
+        # Priority 1 in Cycle 2: the already-computed mathematical intersection red core!
         if stage == "district" and ctx.state.intersection_overlay and ctx.state.intersection_overlay.peaks:
             for pk in ctx.state.intersection_overlay.peaks[:3]:
                 r_m = max(800.0, min(12000.0, pk.effective_radius_km * 1000.0))
@@ -1042,8 +1080,8 @@ class GeoHypothesizerAgent(BaseAgent):
                         uncertainty_radius_m=r_m,
                         prior_confidence=max(0.45, min(0.92, pk.convergence_score)),
                         rationale=(
-                            f"Noyau d'intersection mathématique réunissant {pk.matched_clues_count}/{pk.total_zoned_clues} "
-                            f"éléments ({', '.join(pk.matching_clue_labels[:4])})."
+                            f"Mathematical intersection core combining {pk.matched_clues_count}/{pk.total_zoned_clues} "
+                            f"features ({', '.join(pk.matching_clue_labels[:4])})."
                         ),
                         supporting_clues=list(pk.matching_clue_ids[:5]),
                         source="zone_intersection",
@@ -1053,19 +1091,19 @@ class GeoHypothesizerAgent(BaseAgent):
 
         if ctx.focus_constraint and ctx.focus_constraint.get("focus_lat") is not None:
             fc = ctx.focus_constraint
-            flbl = str(fc.get("focus_label") or "Zone ciblée")
+            flbl = str(fc.get("focus_label") or "Target zone")
             flat = float(fc["focus_lat"])
             flng = float(fc["focus_lng"])
             frad = float(fc.get("focus_radius_m") or (2500.0 if stage == "district" else 350.0))
             cands.append(
                 _RawCandidate(
                     name=flbl,
-                    country="Zone en cours d'affinage",
+                    country="Zone under refinement",
                     lat=flat,
                     lng=flng,
                     uncertainty_radius_m=frad,
                     prior_confidence=0.6,
-                    rationale="Budget temps atteint — position consolidée sur le centre de la zone sélectionnée.",
+                    rationale="Time budget reached — position consolidated on the center of the selected zone.",
                     supporting_clues=[c.id for c in (forensic.clues[:4] if forensic else [])],
                     source="zone_intersection",
                 )
@@ -1083,8 +1121,8 @@ class GeoHypothesizerAgent(BaseAgent):
                         uncertainty_radius_m=r_m,
                         prior_confidence=max(0.35, min(0.88, cz.convergence_score)),
                         rationale=(
-                            f"Zone consolidée dans le délai imparti par intersection de "
-                            f"{cz.matched_clues_count}/{cz.total_zoned_clues} indices forensiques."
+                            f"Zone consolidated within time budget via intersection of "
+                            f"{cz.matched_clues_count}/{cz.total_zoned_clues} forensic clues."
                         ),
                         supporting_clues=list(cz.matching_clue_ids[:5]),
                         source="zone_intersection",
@@ -1099,8 +1137,37 @@ class GeoHypothesizerAgent(BaseAgent):
                         radius_km=round(r_m / 1000.0, 2),
                     )
                 )
+        elif forensic and forensic.neural_geo_clusters:
+            for nc in forensic.neural_geo_clusters[:3]:
+                r_m = max(15000.0, min(180000.0, nc.radius_km * 1000.0))
+                cands.append(
+                    _RawCandidate(
+                        name=nc.label,
+                        country=nc.label.split(",")[-1].strip() if "," in nc.label else nc.label,
+                        region=nc.label,
+                        lat=nc.lat,
+                        lng=nc.lng,
+                        uncertainty_radius_m=r_m,
+                        prior_confidence=max(0.35, min(0.86, nc.probability_mass)),
+                        rationale=(
+                            f"Zone consolidated within time budget via local neural prior "
+                            f"({' + '.join(nc.consensus_models) or 'PLONK/GeoCLIP'}, mass {int(round(nc.probability_mass * 100))}%)."
+                        ),
+                        supporting_clues=[],
+                        source="zone_intersection",
+                    )
+                )
+                zones.append(
+                    _RawFunnelZone(
+                        level="region" if r_m > 20000 else "city",
+                        label=nc.label,
+                        center_lat=nc.lat,
+                        center_lng=nc.lng,
+                        radius_km=round(r_m / 1000.0, 2),
+                    )
+                )
         elif forensic:
-            # Ultime filet : récupère directement les empreintes régionales des indices forensiques les plus confiants
+            # Last resort: pull regional footprints directly from the highest-confidence forensic clues
             for clue in sorted(forensic.clues, key=lambda c: c.confidence, reverse=True):
                 if not clue.regional_zones:
                     continue
@@ -1115,7 +1182,7 @@ class GeoHypothesizerAgent(BaseAgent):
                         lng=z0.center_lng,
                         uncertainty_radius_m=r_m,
                         prior_confidence=max(0.35, min(0.8, clue.confidence)),
-                        rationale=f"Zone consolidée dans le délai imparti à partir de l'indice : {clue.label}.",
+                        rationale=f"Zone consolidated within time budget from forensic clue: {clue.label}.",
                         supporting_clues=[clue.id],
                         source="zone_intersection",
                     )
@@ -1131,15 +1198,15 @@ class GeoHypothesizerAgent(BaseAgent):
         tool_traces: list[dict[str, Any]],
     ) -> None:
         """
-        Exécute en parallèle au Cycle 1 :
-        1) Le balayage d'enseigne sur les villes secondaires plausibles (anti-biais SEO des grandes villes)
-        2) L'extraction et le tri IA des échantillons de recherche d'image inversée pour validation utilisateur
+        Execute in parallel during Cycle 1:
+        1) Brand sweep across plausible secondary cities (counteracting major-city SEO bias)
+        2) Extraction and AI triage of reverse image search samples for user confirmation
         """
         forensic = ctx.state.forensic_report
         if forensic is None:
             return
 
-        # 1. Balayage multi-villes secondaires & commerces uniques pour les enseignes détectées
+        # 1. Multi-secondary-city & unique-shop sweep for detected business signs
         brands = list(forensic.franchise_or_chain_brands)
         for c in forensic.clues:
             if c.category in ("business_sign", "reflection_interior") and c.ocr_text:
@@ -1150,13 +1217,26 @@ class GeoHypothesizerAgent(BaseAgent):
         sec_cities = list(forensic.plausible_secondary_cities)[:5]
         predef = ctx.state.predefined_area
         top_cz = forensic.convergence_zones[0] if forensic.convergence_zones else None
+        top_nc = forensic.neural_geo_clusters[0] if forensic.neural_geo_clusters else None
+        prefer_neural_anchor = (
+            predef is None
+            and top_nc is not None
+            and (
+                top_cz is None
+                or (top_nc.probability_mass >= 0.45 and len(top_nc.consensus_models) >= 2)
+            )
+        )
         region_context = (
             predef.label
             if predef is not None
             else (
-                top_cz.label
-                if top_cz is not None
-                else (forensic.initial_region_hints[0] if forensic.initial_region_hints else "")
+                top_nc.label
+                if (prefer_neural_anchor and top_nc is not None and not top_nc.label.startswith(("Neural zone", "Zone neuronale")))
+                else (
+                    top_cz.label
+                    if top_cz is not None
+                    else (forensic.initial_region_hints[0] if forensic.initial_region_hints else "")
+                )
             )
         )
         if region_context.startswith("[reverse_query]"):
@@ -1164,8 +1244,22 @@ class GeoHypothesizerAgent(BaseAgent):
 
         if brands:
             primary_brand = brands[0]
-            osm_center_lat = predef.lat if predef is not None else (top_cz.center_lat if top_cz is not None else None)
-            osm_center_lng = predef.lng if predef is not None else (top_cz.center_lng if top_cz is not None else None)
+            if predef is not None:
+                osm_center_lat: float | None = predef.lat
+                osm_center_lng: float | None = predef.lng
+            elif prefer_neural_anchor and top_nc is not None:
+                osm_center_lat = top_nc.lat
+                osm_center_lng = top_nc.lng
+            elif top_cz is not None:
+                osm_center_lat = top_cz.center_lat
+                osm_center_lng = top_cz.center_lng
+            elif top_nc is not None:
+                osm_center_lat = top_nc.lat
+                osm_center_lng = top_nc.lng
+            else:
+                osm_center_lat = None
+                osm_center_lng = None
+
             osm_span_deg = (
                 max(0.18, min(5.2, (predef.radius_m / 55_000.0) * 1.15))
                 if predef is not None
@@ -1179,11 +1273,25 @@ class GeoHypothesizerAgent(BaseAgent):
                     span_deg=osm_span_deg,
                     user_agent=ctx.http_user_agent,
                 )
+                # If the first anchor (e.g. flash-lite Venn) finds nothing while the neural prior points elsewhere, try the neural prior!
+                if (
+                    osm_branches.get("elements_found", 0) == 0
+                    and predef is None
+                    and top_nc is not None
+                    and (abs(top_nc.lat - osm_center_lat) > 2.5 or abs(top_nc.lng - osm_center_lng) > 2.5)
+                ):
+                    osm_branches = await search_brand_across_region_osm(
+                        primary_brand,
+                        center_lat=top_nc.lat,
+                        center_lng=top_nc.lng,
+                        span_deg=osm_span_deg,
+                        user_agent=ctx.http_user_agent,
+                    )
                 if osm_branches.get("elements_found", 0) > 0:
                     rec = OverpassQueryRecord(
                         id=f"ovp_{uuid.uuid4().hex[:8]}",
                         cycle=1,
-                        purpose=f"[Succursales Régionales Auto] {primary_brand}",
+                        purpose=f"[Auto Regional Branches] {primary_brand}",
                         query_ql=str(osm_branches.get("query_ql") or ""),
                         endpoint_used=str(osm_branches.get("endpoint_used") or ""),
                         validated=True,
@@ -1195,7 +1303,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     ctx.emit("overpass_query", rec.model_dump(mode="json"), agent=self.name)
                     tool_traces.append({"tool": "osm_regional_brand_search", "brand": primary_brand, "result": osm_branches})
 
-            # Recherche Web directe sur jusqu'à 2 enseignes distinctives (idéal pour un commerce unique ex. "元益蔘藥行")
+            # Direct web search on up to 2 distinctive signs (ideal for a unique shop e.g. "元益蔘藥行")
             direct_queries: list[str] = []
             for b_name in brands[:2]:
                 dq = f'"{b_name}" {region_context}'.strip() if region_context else f'"{b_name}"'
@@ -1237,7 +1345,7 @@ class GeoHypothesizerAgent(BaseAgent):
                         }
                     )
 
-        # 2. Génération automatique des échantillons d'image inversée triés par IA (affichés à l'utilisateur)
+        # 2. Automatic generation of AI-triaged reverse image search samples (shown to the user)
         if not ctx.state.reverse_image_samples and not ctx.is_time_budget_low(reserve_s=18.0):
             rev_queries = [
                 h.replace("[reverse_query]", "").strip()
@@ -1278,7 +1386,7 @@ class GeoHypothesizerAgent(BaseAgent):
                         id=f"rev_{uuid.uuid4().hex[:8]}",
                         cycle=1,
                         source="reverse_image",
-                        query=f"[Échantillons IA] {primary_vq}",
+                        query=f"[AI Samples] {primary_vq}",
                         result_count=len(ctx.state.reverse_image_samples),
                         snippets=[
                             {
@@ -1292,7 +1400,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     )
                     ctx.state.web_searches.append(ws_rev)
                     ctx.emit("web_search", ws_rev.model_dump(mode="json"), agent=self.name)
-                    # Ne transmet à l'IA comme preuve automatique QUE si >= 95 % !
+                    # Only pass to the AI as automatic evidence if >= 95%!
                     tool_traces.append({"tool": "reverse_image_search", "result": rev_outcome})
                 except Exception:
                     pass

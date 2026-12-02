@@ -1,4 +1,4 @@
-"""Moteur déterministe d'intersection spatiale multi-indices (méthode d'élimination par convergence type GeoSpy)."""
+"""Deterministic multi-clue spatial intersection engine (GeoSpy-style convergence elimination)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _interpolate_geodesic_approx(
     lng2: float,
     t: float,
 ) -> tuple[float, float]:
-    """Interpolation sphérique rapide sur [0, 1] gérant proprement le passage ±180°."""
+    """Fast spherical interpolation over [0, 1] properly handling antimeridian ±180° wrap-around."""
     lat = lat1 + (lat2 - lat1) * t
     dlng = ((lng2 - lng1 + 540.0) % 360.0) - 180.0
     lng = ((lng1 + dlng * t + 540.0) % 360.0) - 180.0
@@ -39,9 +39,9 @@ def compute_clue_zone_intersections(
     top_k: int = 3,
 ) -> list[ClueConvergenceZone]:
     """
-    Calcule les zones géographiques où le maximum d'éléments indépendants (flore, sol, poteaux,
-    marquages, architecture, climat...) se recoupent simultanément, en pénalisant les capitales
-    ou villes qui contredisent les indices physiques locaux.
+    Computes geographic zones where the maximum number of independent clues (flora, soil, utility poles,
+    road markings, architecture, climate, etc.) overlap simultaneously, penalizing capitals
+    or cities that contradict local physical clues.
     """
     zoned_clues = [c for c in clues if c.regional_zones]
     total_zoned = len(zoned_clues)
@@ -52,7 +52,7 @@ def compute_clue_zone_intersections(
         (clue, z) for clue in zoned_clues for z in clue.regional_zones
     ]
 
-    # 1. Construction des points candidats : centres de toutes les zones + intersections deux-à-deux
+    # 1. Build candidate seed points: all zone centers + pairwise intersections
     seed_points: list[tuple[float, float, str]] = [
         (z.center_lat, z.center_lng, z.label) for _, z in all_zones
     ]
@@ -64,10 +64,10 @@ def compute_clue_zone_intersections(
             d = _dist_km(za.center_lat, za.center_lng, zb.center_lat, zb.center_lng)
             if d <= 0.5 or d > (za.radius_km + zb.radius_km) * 1.15:
                 continue
-            # Le point d'intersection optimal est attiré vers le cercle le plus précis (plus petit rayon)
+            # The optimal intersection point shifts toward the more precise circle (smaller radius)
             t = za.radius_km / max(1.0, za.radius_km + zb.radius_km)
-            # Si le petit cercle est inclus dans le grand, son propre centre est déjà dans seed_points ;
-            # sinon on ajoute le point de recouvrement pondéré
+            # If the smaller circle lies inside the larger one, its center is already in seed_points;
+            # otherwise add the radius-weighted overlap point
             ilat, ilng = _interpolate_geodesic_approx(
                 za.center_lat, za.center_lng, zb.center_lat, zb.center_lng, t
             )
@@ -83,7 +83,7 @@ def compute_clue_zone_intersections(
         tightest_r = float("inf")
 
         for clue in zoned_clues:
-            # Pour un indice multi-zones (ex. espèce présente dans 2 régions), on retient la zone la plus proche
+            # For a multi-zone clue (e.g., species present in 2 regions), pick the closest zone
             best_z = min(
                 clue.regional_zones,
                 key=lambda z: _dist_km(lat, lng, z.center_lat, z.center_lng) / max(1.0, z.radius_km),
@@ -98,7 +98,7 @@ def compute_clue_zone_intersections(
                     tightest_r = best_z.radius_km
                     tightest_label = best_z.label
 
-                # Noyau gaussien doux + prime aux zones régionales précises (évite la domination d'un continent flou)
+                # Soft Gaussian kernel + boost for precise regional zones (prevents vague continents from dominating)
                 gaussian = math.exp(-0.42 * (ratio**2))
                 precision_boost = 1.0 + 0.35 / math.log10(max(12.0, best_z.radius_km))
                 raw_score += clue.confidence * best_z.specificity_weight * gaussian * precision_boost
@@ -108,7 +108,7 @@ def compute_clue_zone_intersections(
 
         return raw_score, matched, contradicted_labels, matched_radii, tightest_label
 
-    # 2. Raffinement par micro-grille locale autour des meilleurs germes initiaux
+    # 2. Local micro-grid refinement around the best initial seeds
     scored_seeds = [
         (lat, lng, lbl, *_evaluate_point(lat, lng)) for (lat, lng, lbl) in seed_points
     ]
@@ -130,7 +130,7 @@ def compute_clue_zone_intersections(
 
     refined_candidates.sort(key=lambda item: (item[3], len(item[4])), reverse=True)
 
-    # Borne théorique max pour normaliser le score sur [0, 1]
+    # Theoretical upper bound to normalize the score onto [0, 1]
     max_possible = sum(
         c.confidence
         * max(z.specificity_weight for z in c.regional_zones)
@@ -139,7 +139,7 @@ def compute_clue_zone_intersections(
     )
     max_possible = max(0.5, max_possible)
 
-    # 3. Extraction des K pics de convergence géographiquement distincts
+    # 3. Extract K geographically distinct convergence peaks
     results: list[ClueConvergenceZone] = []
     for item in refined_candidates:
         lat, lng, fallback_lbl, raw_sc, matched, contradicted, radii, tight_lbl = item
@@ -147,8 +147,10 @@ def compute_clue_zone_intersections(
             continue
 
         min_r = min(radii) if radii else 100.0
-        # Resserrement par recoupement d'indices indépendants
-        effective_r = max(5.0, round(min_r / math.sqrt(max(1.0, len(matched) * 0.65)), 1))
+        # Conservative shrinking: multiple clues from the same forensic pass are correlated
+        # (capped at /1.85 to avoid artificial overconfidence from an initial guess)
+        shrink_factor = min(1.85, math.sqrt(max(1.0, len(matched) * 0.35)))
+        effective_r = max(12.0, round(min_r / shrink_factor, 1))
 
         too_close = any(
             _dist_km(lat, lng, existing.center_lat, existing.center_lng)
@@ -162,7 +164,7 @@ def compute_clue_zone_intersections(
         results.append(
             ClueConvergenceZone(
                 rank=len(results) + 1,
-                label=tight_lbl or fallback_lbl or "Zone de convergence",
+                label=tight_lbl or fallback_lbl or "Convergence zone",
                 center_lat=round(lat, 5),
                 center_lng=round(lng, 5),
                 effective_radius_km=effective_r,
@@ -184,7 +186,7 @@ Point2D = tuple[float, float]
 
 
 def _ensure_ccw_ring(ring: list[list[float]]) -> list[list[float]]:
-    """Garantit une orientation strictement anti-horaire (CCW) requise par MapLibre Globe 3D."""
+    """Guarantees strict counter-clockwise (CCW) winding required by MapLibre 3D Globe."""
     if len(ring) < 4:
         return ring
     area2 = 0.0
@@ -204,7 +206,7 @@ def _cross_2d(a: Point2D, b: Point2D, p: Point2D) -> float:
 
 
 def _line_intersection_2d(s: Point2D, e: Point2D, a: Point2D, b: Point2D) -> Point2D:
-    """Intersection exacte entre le segment S->E et la droite orientée A->B."""
+    """Exact intersection between segment S->E and directed line A->B."""
     sx, sy = s
     ex, ey = e
     ax, ay = a
@@ -223,7 +225,7 @@ def _clip_polygon_by_convex_ccw_2d(
     subject: list[Point2D],
     clip: list[Point2D],
 ) -> list[Point2D]:
-    """Algorithme de Sutherland-Hodgman : intersection analytique exacte de deux polygones convexes CCW."""
+    """Sutherland-Hodgman algorithm: exact analytical intersection of two CCW convex polygons."""
     if len(subject) < 3 or len(clip) < 3:
         return []
     output = list(subject)
@@ -259,7 +261,7 @@ def _clip_polygon_by_convex_ccw_2d(
 
 
 def _intersect_convex_polygons_2d(polygons: list[list[Point2D]]) -> list[Point2D]:
-    """Calcule l'intersection exacte P_0 ∩ P_1 ∩ ... ∩ P_k de polygones convexes CCW."""
+    """Computes the exact intersection P_0 ∩ P_1 ∩ ... ∩ P_k of CCW convex polygons."""
     if not polygons:
         return []
     current = list(polygons[0])
@@ -271,7 +273,7 @@ def _intersect_convex_polygons_2d(polygons: list[list[Point2D]]) -> list[Point2D
 
 
 def _polygon_area_and_centroid_2d(poly: list[Point2D]) -> tuple[float, float, float]:
-    """Retourne (aire_km2 >= 0, cx_km, cy_km) exacts par la formule du lacet (shoelace)."""
+    """Returns exact (area_km2 >= 0, cx_km, cy_km) using the shoelace formula."""
     n = len(poly)
     if n < 3:
         return 0.0, 0.0, 0.0
@@ -298,7 +300,7 @@ def _ellipse_poly_2d(
     azimuth_deg: float = 0.0,
     steps: int = 128,
 ) -> list[Point2D]:
-    """Construit un polygone convexe strictement CCW en kilomètres locaux (dx_km, dy_km)."""
+    """Constructs a strictly CCW convex polygon in local kilometers (dx_km, dy_km)."""
     az_rad = math.radians(azimuth_deg)
     sin_az = math.sin(az_rad)
     cos_az = math.cos(az_rad)
@@ -309,7 +311,7 @@ def _ellipse_poly_2d(
         theta = (i / steps) * 2.0 * math.pi
         u = a * math.cos(theta)
         v = b * math.sin(theta)
-        # Base orthonormée directe (dét = +1) -> orientation strictement CCW
+        # Right-handed orthonormal basis (det = +1) -> strictly CCW orientation
         dx_km = u * sin_az - v * cos_az
         dy_km = u * cos_az + v * sin_az
         pts.append((cx_km + dx_km, cy_km + dy_km))
@@ -337,14 +339,14 @@ def _poly_2d_to_geojson_ring(
 
 
 def _make_raven_short_label(label: str, category: str) -> str:
-    """Produit une étiquette courte et épurée façon GeoSpy Raven (majuscules, <= 22 car.)."""
+    """Produces a short, clean GeoSpy Raven-style label (uppercase, <= 22 chars)."""
     cleaned = label.strip()
     for sep in ("(", "—", "–", ":", "/"):
         if sep in cleaned:
             head = cleaned.split(sep, 1)[0].strip()
             if len(head) >= 4:
                 cleaned = head
-    # Supprime les préfixes génériques verbeux tout en gardant le mot-clé discriminant
+    # Strip verbose generic prefixes while keeping the discriminating keyword
     words = cleaned.split()
     if len(words) > 2 and words[0].lower() in ("primary", "secondary", "small", "large", "typical", "general"):
         words = words[1:]
@@ -371,7 +373,7 @@ def build_oriented_ellipse_ring(
     steps: int = 128,
     ref_lat: float | None = None,
 ) -> list[list[float]]:
-    """Construit un anneau GeoJSON CCW [lng, lat] haute résolution pour une ellipse géographique orientée."""
+    """Builds a high-resolution CCW GeoJSON ring [lng, lat] for an oriented geographic ellipse."""
     km_per_deg_lat = 111.32
     lat_for_cos = center_lat if ref_lat is None else ref_lat
     km_per_deg_lng = max(12.0, 111.32 * math.cos(math.radians(max(-80.0, min(80.0, lat_for_cos)))))
@@ -386,7 +388,7 @@ def _ellipse_norm_dist(
     km_per_deg_lat: float,
     km_per_deg_lng: float,
 ) -> float:
-    """Distance normalisée d'un point (lat, lng) à une ellipse orientée (<= 1.0 = strictement dedans)."""
+    """Normalized distance from a point (lat, lng) to an oriented ellipse (<= 1.0 = strictly inside)."""
     dx_km = (lng - lobe.center_lng) * km_per_deg_lng
     dy_km = (lat - lobe.center_lat) * km_per_deg_lat
     az_rad = math.radians(lobe.azimuth_deg)
@@ -411,16 +413,15 @@ def compute_cycle2_grid_intersection(
     top_k: int = 3,
 ) -> IntersectionOverlay:
     """
-    Moteur d'intersection spatiale analytique multi-éléments (style GeoSpy Raven — Cycle 2) :
-      1. Évalue chaque élément (ses ellipses orientées #1..#K) dans un plan tangent métrique unifié
-         sur une grille dense à l'intérieur du cercle du Cycle 1 afin d'identifier les combinaisons
-         exactes de lobes qui se superposent.
-      2. Découpe analytiquement les ellipses convexes haute résolution (128 sommets) par l'algorithme
-         de Sutherland-Hodgman (`Cercle_Cycle1 ∩ E_1 ∩ E_2 ∩ ... ∩ E_k`) :
-         -> ZÉRO polygone en escalier ou enveloppe grossière : chaque bord du remplissage épouse
-            au pixel près les courbes elliptiques réelles !
-      3. Calcule le centroïde exact (formule du lacet) et le rayon géométrique réel du noyau d'intersection,
-         ainsi que des ancres de labels réparties sur le périmètre extérieur de chaque ellipse.
+    Analytical multi-element spatial intersection engine (GeoSpy Raven style — Cycle 2):
+      1. Evaluates each element (its oriented ellipses #1..#K) in a unified metric tangent plane
+         on a dense grid inside the Cycle 1 circle to identify the exact overlapping lobe combinations.
+      2. Analytically clips high-resolution convex ellipses (128 vertices) with the Sutherland-Hodgman
+         algorithm (`Cycle1_Circle ∩ E_1 ∩ E_2 ∩ ... ∩ E_k`):
+         -> ZERO stair-step polygons or coarse hulls: every fill edge hugs the true elliptical curves
+            down to the pixel.
+      3. Computes the exact centroid (shoelace formula) and true geometric radius of the intersection core,
+         along with label anchors spread around each ellipse's outer perimeter.
     """
     radius_km = max(1.0, min(250.0, parent_radius_m / 1000.0))
     km_per_deg_lat = 111.32
@@ -430,7 +431,7 @@ def compute_cycle2_grid_intersection(
     valid_elements = [el for el in elements if el.lobes]
     n_el = len(valid_elements)
 
-    # 1. Géométrie exacte partagée dans le plan tangent local (dx_km, dy_km) autour du centre Cycle 1
+    # 1. Shared exact geometry in the local tangent plane (dx_km, dy_km) around the Cycle 1 center
     parent_poly_2d = _ellipse_poly_2d(0.0, 0.0, radius_km, radius_km, 0.0, steps=ellipse_steps)
     lobe_polys_2d: dict[tuple[int, int], list[Point2D]] = {}
     for e_idx, el in enumerate(valid_elements):
@@ -446,7 +447,7 @@ def compute_cycle2_grid_intersection(
                 steps=ellipse_steps,
             )
 
-    # 2. Grille dense pour détecter exactement quelles combinaisons (élément, lobe) se superposent
+    # 2. Dense grid to detect exactly which (element, lobe) combinations overlap
     half_span_lat = radius_km / km_per_deg_lat
     half_span_lng = radius_km / km_per_deg_lng
     cell_step_km = (2.0 * radius_km) / max(1, grid_size - 1)
@@ -507,7 +508,7 @@ def compute_cycle2_grid_intersection(
                     stat[0] += 1.0
                     stat[1] += cell_score
 
-    # 3. Extraction analytique exacte des noyaux d'intersection par découpage convexe Sutherland-Hodgman
+    # 3. Exact analytical extraction of intersection cores via Sutherland-Hodgman convex clipping
     def _clip_combo(combo: tuple[tuple[int, int], ...]) -> tuple[list[Point2D], float, float, float]:
         polys = [parent_poly_2d] + [lobe_polys_2d[pair] for pair in combo]
         clipped = _intersect_convex_polygons_2d(polys)
@@ -525,7 +526,7 @@ def compute_cycle2_grid_intersection(
             key=lambda kv: (len(kv[0]), kv[1][1], kv[1][0]),
             reverse=True,
         )
-        # Tente d'abord le recouvrement maximal strict, puis autorise max_count - 1 si l'aire est infinitésimale
+        # First try the strict maximum overlap, then allow max_count - 1 if the area is infinitesimal
         thresholds_to_try = [max_count]
         if max_count >= 4:
             thresholds_to_try.append(max_count - 1)
@@ -538,7 +539,7 @@ def compute_cycle2_grid_intersection(
                 clipped, area_km2, cx_km, cy_km = _clip_combo(combo)
                 if len(clipped) < 3 or area_km2 < 1e-4:
                     continue
-                # Évite deux noyaux quasi-identiques issus de deux lobes chevauchants du même élément
+                # Avoid two near-identical cores produced by overlapping lobes of the same element
                 is_dup = any(
                     math.hypot(cx_km - ex_cx, cy_km - ex_cy) < max(0.35, math.sqrt(min(area_km2, ex_area) / math.pi) * 0.55)
                     for _, _, ex_area, ex_cx, ex_cy in candidates_at_thresh
@@ -549,7 +550,7 @@ def compute_cycle2_grid_intersection(
                 if len(candidates_at_thresh) >= top_k:
                     break
             if candidates_at_thresh:
-                # Si la surface totale du noyau strict max_count est microscopique (< 0.02 km²), on garde max_count - 1 si disponible
+                # If the total area of the strict max_count core is microscopic (< 0.02 km²), fall back to max_count - 1 if available
                 total_area = sum(item[2] for item in candidates_at_thresh)
                 if thresh == max_count and max_count >= 4 and total_area < 0.02:
                     continue
@@ -557,11 +558,11 @@ def compute_cycle2_grid_intersection(
                 core_threshold = thresh
                 break
 
-    # 4. Extraction analytique exacte des recouvrements partiels (toutes les lentilles courbes exactes !)
+    # 4. Exact analytical extraction of partial overlaps (all exact curved lenses)
     partial_entries: list[tuple[tuple[tuple[int, int], ...], list[Point2D], float, float, float]] = []
     if core_threshold >= 3 and combo_stats:
         core_combo_sets = [set(combo) for combo, _, _, _, _ in core_entries]
-        # Privilégie la couronne immédiatement inférieure (K-1 éléments) pour un rendu Raven épuré et lisible
+        # Prefer the immediately lower tier (K-1 elements) for a clean, legible Raven visualization
         for min_partial in range(core_threshold - 1, 1, -1):
             ranked_partials = sorted(
                 (
@@ -573,7 +574,7 @@ def compute_cycle2_grid_intersection(
                 reverse=True,
             )
             for combo, _stat in ranked_partials:
-                # Ne duplique pas un sous-ensemble exact d'un autre partiel déjà retenu de même taille
+                # Do not duplicate an exact subset of an already retained combination
                 combo_set = set(combo)
                 if any(combo_set == existing for existing in core_combo_sets):
                     continue
@@ -586,7 +587,7 @@ def compute_cycle2_grid_intersection(
             if partial_entries:
                 break
 
-    # 5. Construction des pics géographiques exacts à partir des centroïdes analytiques des noyaux découpés
+    # 5. Build exact geographic peaks from the analytical centroids of clipped cores
     peaks: list[ClueConvergenceZone] = []
     peak_sources = [(item, True) for item in core_entries[:top_k]] + [
         (item, False) for item in partial_entries[: max(0, top_k - len(core_entries))]
@@ -596,7 +597,7 @@ def compute_cycle2_grid_intersection(
         clat = max(-84.0, min(84.0, parent_lat + cy_km / km_per_deg_lat))
         clng = parent_lng + cx_km / km_per_deg_lng
 
-        # Rayon géométrique réel mesuré directement sur le polygone courbe découpé
+        # True geometric radius measured directly on the clipped curved polygon
         max_r_km = max(math.hypot(px - cx_km, py - cy_km) for px, py in clipped_2d)
         eq_r_km = math.sqrt(max(1e-4, area_km2) / math.pi)
         eff_r_km = max(0.55, min(radius_km * 0.72, round(0.55 * max_r_km + 0.45 * eq_r_km, 2)))
@@ -637,9 +638,9 @@ def compute_cycle2_grid_intersection(
             ClueConvergenceZone(
                 rank=len(peaks) + 1,
                 label=(
-                    f"Intersection exacte ({len(matched_labels)}/{n_el} éléments) · {parent_label}"
+                    f"Exact intersection ({len(matched_labels)}/{n_el} elements) · {parent_label}"
                     if is_core
-                    else f"Recouvrement partiel ({len(matched_labels)}/{n_el} éléments) · {parent_label}"
+                    else f"Partial overlap ({len(matched_labels)}/{n_el} elements) · {parent_label}"
                 ),
                 center_lat=round(clat, 6),
                 center_lng=round(clng, 6),
@@ -655,12 +656,12 @@ def compute_cycle2_grid_intersection(
         if len(peaks) >= top_k:
             break
 
-    # Ultime filet si aucune paire d'ellipses ne se touchait : renvoie le meilleur point de proximité
+    # Final safety net if no pair of ellipses overlapped: return the highest-proximity grid point
     if not peaks and n_el > 0 and best_grid_score > 0.0:
         peaks.append(
             ClueConvergenceZone(
                 rank=1,
-                label=f"Zone de proximité maximale · {parent_label}",
+                label=f"Maximum proximity zone · {parent_label}",
                 center_lat=round(best_grid_lat, 6),
                 center_lng=round(best_grid_lng, 6),
                 effective_radius_km=max(1.0, round(max(cell_step_km * 2.0, radius_km * 0.25), 2)),
@@ -673,10 +674,10 @@ def compute_cycle2_grid_intersection(
             )
         )
 
-    # 6. Construction du GeoJSON haute précision (100 % exactitude courbe façon GeoSpy Raven)
+    # 6. Build high-precision GeoJSON (100% exact curves, GeoSpy Raven style)
     features: list[dict[str, object]] = []
 
-    # 6a. Cercle de référence du Cycle 1 (même plan tangent 128 sommets)
+    # 6a. Cycle 1 reference circle (same 128-vertex tangent plane)
     parent_ring = _poly_2d_to_geojson_ring(parent_poly_2d, parent_lat, parent_lng, km_per_deg_lat, km_per_deg_lng)
     features.append(
         {
@@ -686,13 +687,13 @@ def compute_cycle2_grid_intersection(
         }
     )
 
-    # Point de référence du noyau #1 pour écarter proprement les étiquettes sur le périmètre extérieur
+    # Reference point of core #1 to cleanly spread labels along the outer perimeter
     core_ref_x = core_entries[0][3] if core_entries else 0.0
     core_ref_y = core_entries[0][4] if core_entries else 0.0
     core_lobe_by_el: dict[int, int] = dict(core_entries[0][0]) if core_entries else {}
     placed_label_pts: list[Point2D] = []
 
-    # 6b. Ellipses fines par élément + point d'ancrage périmétrique (style LIGHT / VEGETATION / MATERIALS)
+    # 6b. Thin ellipses per element + perimeter anchor point (LIGHT / VEGETATION / MATERIALS style)
     for e_idx, el in enumerate(valid_elements):
         label_lobe_idx = core_lobe_by_el.get(e_idx, 0)
         for l_idx, _lobe in enumerate(el.lobes[:3]):
@@ -713,13 +714,13 @@ def compute_cycle2_grid_intersection(
                 }
             )
             if l_idx == label_lobe_idx:
-                # Sélectionne le sommet du périmètre le plus dégagé du noyau central et des autres étiquettes
+                # Pick the perimeter vertex farthest from the central core and from already-placed labels
                 best_pt = poly_2d[0]
                 best_anchor_score = -1e9
                 for vx, vy in poly_2d[::2]:
                     dist_core = math.hypot(vx - core_ref_x, vy - core_ref_y)
                     dist_origin = math.hypot(vx, vy)
-                    # Légère pénalité si le point dépasse très loin hors du cercle Cycle 1
+                    # Slight penalty if the vertex extends far outside the Cycle 1 circle
                     outside_pen = max(0.0, dist_origin - radius_km * 1.12) * 1.6
                     if placed_label_pts:
                         min_other = min(math.hypot(vx - lx, vy - ly) for lx, ly in placed_label_pts)
@@ -751,7 +752,7 @@ def compute_cycle2_grid_intersection(
                     }
                 )
 
-    # 6c. Lentilles exactes de recouvrement partiel (découpées analytiquement par Sutherland-Hodgman)
+    # 6c. Exact partial-overlap lenses (analytically clipped via Sutherland-Hodgman)
     for p_idx, (combo, clipped_2d, _area, _cx, _cy) in enumerate(partial_entries):
         ring = _poly_2d_to_geojson_ring(clipped_2d, parent_lat, parent_lng, km_per_deg_lat, km_per_deg_lng)
         if ring:
@@ -767,7 +768,7 @@ def compute_cycle2_grid_intersection(
                 }
             )
 
-    # 6d. Noyau(x) d'intersection maximale exact(s) (épouse au pixel près les courbes elliptiques)
+    # 6d. Exact maximum-intersection core(s) (hugging the elliptical curves to the pixel)
     for c_idx, (combo, clipped_2d, _area, _cx, _cy) in enumerate(core_entries):
         ring = _poly_2d_to_geojson_ring(clipped_2d, parent_lat, parent_lng, km_per_deg_lat, km_per_deg_lng)
         if ring:

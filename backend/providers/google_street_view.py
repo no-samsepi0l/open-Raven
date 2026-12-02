@@ -1,4 +1,4 @@
-"""Squelette extensible GoogleStreetViewProvider (non activé par défaut — Free Tier 0 €)."""
+"""Extensible GoogleStreetViewProvider stub (disabled by default — Free Tier $0)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from backend.schemas.investigation import StreetPhoto
 
 class GoogleStreetViewProvider(StreetImageryProvider):
     """
-    Emplacement prévu pour un futur provider Google Street View Static API (payant).
-    Désactivé par défaut afin de maintenir le fonctionnement 100 % gratuit.
+    Placeholder for a future Google Street View Static API (paid) provider.
+    Disabled by default to maintain 100% free operation.
     """
 
     name = "google_street_view"

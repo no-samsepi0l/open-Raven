@@ -34,7 +34,7 @@ export function MapHudOverlay({
 
   return (
     <>
-      {/* HUD Haut-Gauche : Coordonnées argentées sobres façon OceanIR */}
+      {/* Top-Left HUD: Minimalist OceanIR-style silver coordinates */}
       <div className="pointer-events-none absolute left-3 top-3 z-20 flex flex-col gap-1.5">
         <div className="pointer-events-auto flex items-center gap-2 rounded-xl ocean-glass-subtle px-3 py-1.5">
           <Compass className="h-3.5 w-3.5 text-zinc-300" />
@@ -54,7 +54,7 @@ export function MapHudOverlay({
                 type="button"
                 onClick={() => setLegendExpanded((e) => !e)}
                 className="flex items-center gap-1.5 font-mono text-zinc-200 hover:text-white cursor-pointer"
-                title="Afficher la liste des zones par élément"
+                title="Show list of zones per element"
               >
                 <span className="flex items-center gap-1">
                   <span className="h-2 w-2 rounded-full border border-dashed border-zinc-300" />
@@ -62,14 +62,14 @@ export function MapHudOverlay({
                   <span className="h-2 w-2 rounded-full bg-emerald-400 ring-1 ring-emerald-300/60" />
                 </span>
                 <span>
-                  Intersection {intersectionOverlay.max_overlap_count}/{intersectionOverlay.element_count} élém.
+                  Intersection {intersectionOverlay.max_overlap_count}/{intersectionOverlay.element_count} elem.
                 </span>
               </button>
               <button
                 type="button"
                 onClick={onToggleVennZones}
                 className="rounded border border-white/12 bg-white/[0.05] p-1 text-zinc-300 hover:bg-white/12 cursor-pointer"
-                title={showVennZones ? "Masquer les zones sur la carte" : "Afficher les zones sur la carte"}
+                title={showVennZones ? "Hide zones on map" : "Show zones on map"}
               >
                 {showVennZones ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
               </button>
@@ -78,9 +78,9 @@ export function MapHudOverlay({
             {legendExpanded && (
               <div className="mt-2 space-y-1 border-t border-white/10 pt-1.5 max-h-40 overflow-y-auto">
                 <div className="flex items-center gap-3 font-mono text-[9px] text-zinc-400 pb-0.5">
-                  <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full border border-dashed border-zinc-300" />Élément</span>
-                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500/45" />Partiel</span>
-                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />Intersection exacte</span>
+                  <span className="flex items-center gap-1"><span className="h-2 w-2 rounded-full border border-dashed border-zinc-300" />Element</span>
+                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500/45" />Partial</span>
+                  <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />Exact intersection</span>
                 </div>
                 {intersectionOverlay.elements.map((el) => (
                   <div key={el.index} className="flex items-center gap-1.5 text-[10px] text-zinc-300">
@@ -102,7 +102,7 @@ export function MapHudOverlay({
                   {verdict.location_label}
                 </div>
                 <div className="font-mono text-[10px] text-zinc-400">
-                  {verdict.lat.toFixed(5)}, {verdict.lng.toFixed(5)} · Confiance {verdict.confidence_score}%
+                  {verdict.lat.toFixed(5)}, {verdict.lng.toFixed(5)} · Confidence {verdict.confidence_score}%
                 </div>
               </div>
             </div>
@@ -110,7 +110,7 @@ export function MapHudOverlay({
         )}
       </div>
 
-      {/* HUD Haut-Droite : Switch OceanIR / Satellite + 3D / 2D */}
+      {/* Top-Right HUD: OceanIR / Satellite + 3D / 2D Switch */}
       <div className="absolute right-3 top-3 z-20 flex flex-col items-end gap-1.5">
         <div className="flex items-center gap-1 rounded-xl ocean-glass-subtle p-1">
           <button
@@ -157,12 +157,12 @@ export function MapHudOverlay({
             className="flex items-center gap-1.5 rounded-xl ocean-glass-subtle px-2.5 py-1.5 font-mono text-[10px] text-zinc-200 hover:bg-white/10 transition-colors cursor-pointer"
           >
             <RotateCw className="h-3 w-3" />
-            <span>Rejouer Zoom</span>
+            <span>Replay Zoom</span>
           </button>
         )}
       </div>
 
-      {/* Barre Basse de liens externes affichée une fois le résultat final verrouillé */}
+      {/* Bottom bar of external links displayed once the final result is locked */}
       {isFinalLocked && verdict && (
         <div className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 rounded-2xl ocean-glass px-3 py-1.5">
           {[

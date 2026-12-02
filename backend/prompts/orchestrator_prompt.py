@@ -1,4 +1,4 @@
-"""Prompts pour OrchestratorAgent (critique de raffinement et arbitrage final)."""
+"""Prompts for OrchestratorAgent (refinement critique and final arbitration)."""
 
 from __future__ import annotations
 
@@ -13,13 +13,14 @@ from backend.schemas.investigation import (
 
 def build_critique_system_instruction() -> str:
     return (
-        "Tu es OrchestratorAgent en mode arbitrage critique.\n"
-        "Le meilleur score de vérification visuelle du cycle actuel est inférieur au seuil de 80 % "
-        "(ou la confiance reste insuffisante).\n"
-        "Compile de façon chirurgicale les raisons d'échec des candidats rejetés et formule des directives "
-        "concrètes et actionnables pour que le prochain cycle de GeoHypothesizerAgent explore une piste "
-        "meilleure (nouveaux mots-clés OCR, autre quartier/ville, contrainte Overpass différente).\n"
-        "Réponds en français strictement au format JSON demandé."
+        "You are OrchestratorAgent operating in critical arbitration mode.\n"
+        "The best visual verification score in the current cycle is below the 80% threshold "
+        "(or overall confidence remains insufficient).\n"
+        "Surgically compile the failure reasons for the rejected candidates and formulate concrete, "
+        "actionable refinement directives so the next GeoHypothesizerAgent cycle explores a stronger "
+        "lead (new OCR keywords, a different district/city, or a different Overpass constraint).\n"
+        "Write all failure reasons and refinement directives in clear, concise English "
+        "(preserving original native OCR/sign text verbatim), strictly in the requested JSON format."
     )
 
 
@@ -49,24 +50,25 @@ def build_critique_user_prompt(
         ],
     }
     return (
-        "Analyse l'échec ou l'insuffisance de ce cycle et produis les directives de raffinement :\n"
+        "Analyze the failure or insufficiency of this cycle and produce actionable refinement directives:\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
 
 
 def build_verdict_system_instruction() -> str:
     return (
-        "Tu es OrchestratorAgent en phase de verdict final GEOINT.\n"
-        "À partir du rapport forensique, de l'ensemble des candidats générés et des résultats de vérification "
-        "visuelle (Panoramax / Mapillary / Wikimedia ou fallback satellite), sélectionne la meilleure estimation "
-        "géographique honnête et calibrée.\n"
-        "RÈGLES DE CALIBRATION :\n"
-        "- Si une preuve street-level a un `visual_match_score >= 80`, aligne les coordonnées sur ce point "
-        "avec une `estimated_error_m` faible (10 à 50 m) et une confiance élevée.\n"
-        "- Si aucune couverture street-level n'était disponible, mentionne-le EXPLICITEMENT dans `caveats` et "
-        "calibre `estimated_error_m` et `confidence_score` honnêtement (sans surestimer).\n"
-        "- Ne jamais inventer de preuve visuelle absente.\n"
-        "- Réponds en français strictement au format JSON demandé."
+        "You are OrchestratorAgent in the final GEOINT verdict phase.\n"
+        "Using the forensic report, all generated candidates, and visual verification results "
+        "(Panoramax / Mapillary / Wikimedia or satellite fallback), select the best honest, "
+        "well-calibrated geographic estimate.\n"
+        "CALIBRATION RULES:\n"
+        "- If street-level evidence has a `visual_match_score >= 80`, align the coordinates on that point "
+        "with a tight `estimated_error_m` (10 to 50 m) and high confidence.\n"
+        "- If no street-level coverage was available, state this EXPLICITLY in `caveats` and "
+        "calibrate `estimated_error_m` and `confidence_score` honestly (never overstate).\n"
+        "- Never fabricate missing visual evidence.\n"
+        "- Write all labels, summaries, key evidence, and caveats in clear, concise English "
+        "(preserving original native place/street names and OCR text verbatim), strictly in the requested JSON format."
     )
 
 
@@ -84,6 +86,6 @@ def build_verdict_user_prompt(
         "verifications": [v.model_dump() for v in verifications],
     }
     return (
-        "Synthétise le verdict GEOINT final à partir de toutes les données consolidées de l'enquête :\n"
+        "Synthesize the final GEOINT verdict from all consolidated investigation data:\n"
         f"{json.dumps(data, ensure_ascii=False, indent=2)}"
     )

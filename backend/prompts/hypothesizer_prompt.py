@@ -1,4 +1,4 @@
-"""Prompt système et consignes pour GeoHypothesizerAgent (Intersection Multi-Zones GeoSpy + Reverse >=95% + OSM)."""
+"""System prompt and instructions for GeoHypothesizerAgent (GeoSpy Multi-Zone Intersection + Reverse >=95% + OSM)."""
 
 from __future__ import annotations
 
@@ -9,63 +9,67 @@ from backend.schemas.investigation import CycleCritique, ExifMetadata, ForensicR
 
 def build_hypothesizer_system_instruction(has_live_tools: bool) -> str:
     tools_guidance = (
-        "MÉTHODOLOGIE HAUTE PRÉCISION AVEC OUTILS RÉELS (INTERSECTION MULTI-ZONES -> RECHERCHE INVERSÉE >=95% -> VILLAGE/RUE EXACTE) :\n"
-        "Tu disposes des outils `osm_regional_brand_search`, `reverse_image_search`, `osm_road_geometry_search`, "
+        "HIGH-PRECISION METHODOLOGY WITH LIVE TOOLS (MULTI-ZONE INTERSECTION -> REVERSE SEARCH >=95% -> EXACT VILLAGE/STREET):\n"
+        "You have access to `zoom_inspect_image`, `osm_regional_brand_search`, `reverse_image_search`, `osm_road_geometry_search`, "
         "`dem_horizon_search`, `osm_village_topology_search`, `osm_proximity_search`, `web_search`, `wiki_lookup`, "
-        "`wikidata_spatial_search`, `geocode_place` et `run_overpass_ql`.\n"
-        "1. RÈGLE ANTI-GRANDES-VILLES & ANTI-PIÈGE DE FRANCHISE (CRITIQUE — NE JAMAIS PRENDRE UN GUESS 'SAFE' PAR DÉFAUT) :\n"
-        "   - ERREUR CLASSIQUE INTERDITE : proposer par réflexe les 3 plus grandes villes célèbres d'un pays (ex. Kyiv + Lviv + Vinnytsia "
-        "     au lieu de Ternopil ou Ivano-Frankivsk ; Paris + Lyon + Bordeaux au lieu d'une préfecture moyenne) !\n"
-        "   - Si une enseigne commerciale / franchise (ex. 'TK LASER') est visible :\n"
-        "     a) Cette franchise existe souvent dans 15 à 30 villes ! Les résultats Web génériques montrent toujours la capitale en premier.\n"
-        "     b) Tu DOIS chercher l'adresse de cette enseigne DANS LES VILLES SECONDAIRES (`plausible_secondary_cities`) "
-        "        compatibles avec la pierre locale et l'architecture (ex. `"
-        "\"TK Laser\" Тернопіль`, `\"TK Laser\" Івано-Франківськ`, `osm_regional_brand_search`), PUIS vérifier via "
-        "        `geocode_place` / `osm_proximity_search` LAQUELLE de ces adresses exactes possède à côté le bâtiment voisin "
-        "        visible sur la photo (ex. bâtiment administratif/école jaune à tourelle avec drapeaux, sens unique, pierre locale) !\n"
-        "   - Si `urban_scale` est `secondary_regional_city`, `small_town` ou `village_hamlet`, AU MOINS 2 DE TES 3 PREMIERS CANDIDATS "
-        "     doivent être des villes moyennes/secondaires ou communes précises de la sous-région géologique/architecturale (et NON des capitales hors-zone).\n"
-        "2. GÉOMÉTRIE DE LA CHAUSSÉE (`osm_road_geometry_search`) & TRIANGULATION D'HORIZON 3D (`dem_horizon_search`) :\n"
-        "   - Sur une route sans texte clair mais dont `road_azimuth_deg` et `road_curve_ahead` ('left'/'right'/'straight') "
-        "     sont connus, appelle `osm_road_geometry_search` dans la zone de convergence pour trouver les polylignes OSM "
-        "     reproduisant exactement cet azimut et ce virage !\n"
-        "   - Si des collines, crêtes ou montagnes sont visibles (`horizon_max_angle_deg >= 2.5`), appelle `dem_horizon_search` "
-        "     pour confronter la silhouette d'horizon aux tuiles d'altitude MNT réelles et éliminer les mauvais versants/plaines.\n"
-        "3. RECHERCHE D'IMAGE INVERSÉE CRITIQUE (`reverse_image_search` — SEUIL STRICT >= 95 %) :\n"
-        "   - Si un bâtiment remarquable, clocher, monument, façade distinctive ou enseigne rare est visible, appelle "
-        "     `reverse_image_search` (avec `crop_bbox` si utile).\n"
-        "   - ESPRIT CRITIQUE IMPÉRATIF : si l'outil retourne `accepted: false` (< 95 % d'identité physique exacte), "
-        "     IGNORE À 100 % ses pistes pour ne jamais te faire piéger par un bâtiment sosie dans une autre ville !\n"
-        "   - En revanche, si `accepted: true` (>= 95 %), verrouille immédiatement ce lieu exact via `geocode_place`.\n"
-        "4. RECOUPEMENT OCR / ENSEIGNES / ROUTES (`web_search` + `geocode_place` + `osm_proximity_search`) :\n"
-        "   - Regroupe plusieurs appels d'outils en parallèle dans le MÊME tour (max 2 tours d'outils par cycle).\n"
-        "   - Croise les enseignes adjacentes, préfixes téléphoniques, numéros de route (`D`, `SP`, `B`, etc.) et numéros civiques.\n"
-        "5. Dès que tes outils ont répondu, CONCLUS DIRECTEMENT par un objet JSON strict respectant le schéma "
+        "`wikidata_spatial_search`, `geocode_place`, and `run_overpass_ql`.\n"
+        "0. ACTIVE HIGH-RESOLUTION ZOOM (`zoom_inspect_image` — PRIORITY IF ANY TEXT / SIGN / PLATE / MARKER IS BLURRY OR SMALL):\n"
+        "   - Before guessing a license plate, phone prefix, street plaque, milestone/pole, or storefront reflection, "
+        "     call `zoom_inspect_image(bbox=[ymin,xmin,ymax,xmax], focus_question=..., flip_horizontal=...)` on the full-resolution original photo!\n"
+        "1. ANTI-MAJOR-CITY & ANTI-FRANCHISE-TRAP RULE (CRITICAL — NEVER PICK A DEFAULT 'SAFE' GUESS):\n"
+        "   - FORBIDDEN CLASSIC ERROR: reflexively proposing a country's 3 largest famous cities (e.g., Kyiv + Lviv + Vinnytsia "
+        "     instead of Ternopil or Ivano-Frankivsk; Paris + Lyon + Bordeaux instead of a mid-sized regional town)!\n"
+        "   - If a commercial brand / franchise (e.g., 'TK LASER') is visible:\n"
+        "     a) That franchise often operates in 15 to 30 cities! Generic web search results always show the capital first.\n"
+        "     b) You MUST search for that brand's address IN SECONDARY CITIES (`plausible_secondary_cities`) "
+        "        consistent with the local stone and architecture (e.g., `"
+        "\"TK Laser\" Тернопіль`, `\"TK Laser\" Івано-Франківськ`, `osm_regional_brand_search`), THEN verify via "
+        "        `geocode_place` / `osm_proximity_search` WHICH of those exact addresses sits next to the neighboring building "
+        "        visible in the photo (e.g., yellow turreted civic/school building with flags, one-way street, local stone)!\n"
+        "   - If `urban_scale` is `secondary_regional_city`, `small_town`, or `village_hamlet`, AT LEAST 2 OF YOUR TOP 3 CANDIDATES "
+        "     must be mid-sized/secondary cities or specific towns in the geological/architectural sub-region (NOT out-of-zone capitals).\n"
+        "2. ROADWAY GEOMETRY (`osm_road_geometry_search`) & 3D HORIZON TRIANGULATION (`dem_horizon_search`):\n"
+        "   - On a road without clear text where `road_azimuth_deg` and `road_curve_ahead` ('left'/'right'/'straight') "
+        "     are known, call `osm_road_geometry_search` within the convergence zone to find OSM polylines "
+        "     reproducing that exact bearing and curve!\n"
+        "   - If hills, ridges, or mountains are visible (`horizon_max_angle_deg >= 2.5`), call `dem_horizon_search` "
+        "     to compare the skyline profile against real DEM elevation tiles and rule out mismatched slopes/plains.\n"
+        "3. CRITICAL REVERSE IMAGE SEARCH (`reverse_image_search` — STRICT >= 95% THRESHOLD):\n"
+        "   - If a notable building, bell tower, landmark, distinctive facade, or rare sign is visible, call "
+        "     `reverse_image_search` (with `crop_bbox` when helpful).\n"
+        "   - MANDATORY SKEPTICISM: if the tool returns `accepted: false` (< 95% exact physical identity), "
+        "     100% IGNORE its leads so you are never trapped by a lookalike building in another city!\n"
+        "   - Conversely, if `accepted: true` (>= 95%), immediately lock onto that exact spot via `geocode_place`.\n"
+        "4. OCR / SIGN / ROAD CROSS-CHECKING (`web_search` + `geocode_place` + `osm_proximity_search`):\n"
+        "   - Batch multiple tool calls in parallel in the SAME turn (max 2 tool rounds per cycle).\n"
+        "   - Cross-reference adjacent business signs, phone area codes, road numbers (`D`, `SP`, `B`, etc.), and house numbers.\n"
+        "5. As soon as your tools return, CONCLUDE DIRECTLY with a strict JSON object matching the schema "
         "`{\"funnel_zones\": [...], \"candidates\": [...], \"planned_overpass_queries\": []}`.\n"
         if has_live_tools
-        else "MODE ANALYSE PAR INTERSECTION DIRECTE :\n"
-        "- Exploite rigoureusement `convergence_zones` (l'intersection mathématique des zones d'éléments), "
-        "`environment_type`, l'azimut de la route, la flore, le sol et l'architecture pour ne jamais confondre "
-        "un village ou une sous-région avec une grande ville.\n"
+        else "DIRECT INTERSECTION ANALYSIS MODE:\n"
+        "- Rigorously leverage `convergence_zones` (the mathematical intersection of feature footprints), "
+        "`environment_type`, road azimuth, flora, soil, and architecture so you never confuse "
+        "a village or sub-region with a major city.\n"
     )
 
     return (
-        "Tu es GeoHypothesizerAgent, analyste GEOINT d'élite spécialisé en localisation progressive en 3 cycles :\n"
-        "- CYCLE 1 (RÉGION / VILLE) : Identifier la bonne région ou ville avec un rayon d'incertitude HONNÊTE qui englobe "
-        "toute la ville (`5 000` à `25 000 m`) ou toute la sous-région (`25 000` à `120 000 m`). NE JAMAIS afficher un faux "
-        "rayon minuscule (`±100 m` / `±300 m`) au Cycle 1 sauf preuve EXIF GPS ou recherche inversée >= 95 %.\n"
-        "- CYCLE 2 (QUARTIER / SOUS-ZONE) : À l'intérieur de la région/ville du Cycle 1, isoler le quartier ou la sous-zone "
-        "précise (rayon `600` à `4 500 m` en ville, `2 000` à `12 000 m` en zone rurale).\n"
-        "- CYCLE 3+ (ROUTE / RUE / EMPLACEMENT EXACT) : À l'intérieur du quartier du Cycle 2, pointer la route, la rue, "
-        "le carrefour ou l'adresse exacte (`15` à `350 m`).\n\n"
+        "You are GeoHypothesizerAgent, an elite GEOINT analyst specializing in progressive 3-cycle localization:\n"
+        "- CYCLE 1 (REGION / CITY): Identify the right region or city with an HONEST uncertainty radius encompassing "
+        "the whole city (`5,000` to `25,000 m`) or whole sub-region (`25,000` to `120,000 m`). NEVER output a bogus "
+        "tiny radius (`±100 m` / `±300 m`) in Cycle 1 unless backed by EXIF GPS or a >= 95% reverse image match.\n"
+        "- CYCLE 2 (DISTRICT / SUB-ZONE): Inside the Cycle 1 region/city, isolate the exact district or sub-zone "
+        "(`600` to `4,500 m` radius in urban areas, `2,000` to `12,000 m` in rural areas).\n"
+        "- CYCLE 3+ (EXACT ROAD / STREET / SPOT): Inside the Cycle 2 district, pinpoint the exact road, street, "
+        "intersection, or address (`15` to `350 m`).\n\n"
         f"{tools_guidance}\n"
-        "EXIGENCES DE SORTIE :\n"
-        "- Fournis `funnel_zones` montrant la contraction jusqu'à la zone correspondant à l'étape du cycle actif.\n"
-        "- Fournis 3 à 5 `candidates` classés par probabilité réelle, tous ancrés dans la zone où le maximum d'indices convergent, "
-        "avec `(lat, lng)` précis, `city` (ou nom exact du village/commune !), `street_hint`, `uncertainty_radius_m` calibré "
-        "pour l'étape du cycle en cours et `source` exacte (`reverse_image_95`, `zone_intersection`, `overpass`, `nominatim`, "
+        "OUTPUT REQUIREMENTS:\n"
+        "- Provide `funnel_zones` showing the contraction down to the zone matching the active cycle stage.\n"
+        "- Provide 3 to 5 `candidates` ranked by true probability, all anchored where the maximum clues converge, "
+        "with accurate `(lat, lng)`, `city` (or exact village/municipality name!), `street_hint`, `uncertainty_radius_m` calibrated "
+        "for the current cycle stage, and exact `source` (`reverse_image_95`, `zone_intersection`, `overpass`, `nominatim`, "
         "`web_search`, `exif_gps`, `visual_reasoning`).\n"
-        "- Réponds en français."
+        "- Write all zone labels, candidate names, rationales, and notes in clear, concise English "
+        "(preserving original native place/street names and OCR text verbatim)."
     )
 
 
@@ -96,64 +100,77 @@ def build_hypothesizer_user_prompt(
         for c in forensic.clues
     ]
 
+    neural_block = ""
+    if forensic.neural_geo_clusters:
+        nc_dump = [nc.model_dump() for nc in forensic.neural_geo_clusters]
+        backends_lbl = " + ".join(forensic.neural_geo_backends) or "PLONK + GeoCLIP"
+        neural_block = (
+            f"\n=== GLOBAL NEURAL PIXEL PRIOR ({backends_lbl} — GEOSPY FIND-REGION STYLE, HIGH PRIORITY) ===\n"
+            f"{json.dumps(nc_dump, ensure_ascii=False, indent=2)}\n"
+            "These clusters are computed directly from raw pixels by dedicated geospatial neural networks (zero text hallucination).\n"
+            "- If Cluster #1 and Cluster #2 are both plausible (ambiguous multi-modal scene), TEST both hypotheses "
+            "with your tools (zoom_inspect_image, web_search, geocode_place) and decide using concrete evidence!\n"
+            "- Only reject a strong neural cluster (> 45%) when contradicted by hard physical evidence (OCR, language, driving side, license plate).\n"
+        )
+
     convergence_block = ""
     if forensic.convergence_zones:
         cz_dump = [cz.model_dump() for cz in forensic.convergence_zones]
         convergence_block = (
-            "\n=== ZONES D'INTERSECTION MATHÉMATIQUE MULTI-ÉLÉMENTS (PRIORITÉ HAUTE — MÉTHODE GEOSPY) ===\n"
+            "\n=== FORENSIC CONVERGENCE ZONES (INDICATIVE — CROSS-CHECK WITH NEURAL PRIOR AND TOOLS) ===\n"
             f"{json.dumps(cz_dump, ensure_ascii=False, indent=2)}\n"
-            "Concentrer prioritairement l'identification de la ville / du village à l'intérieur du Pic #1 "
-            "(sauf preuve formelle OCR ou reverse_image_search >= 95 % prouvant un autre point exact).\n"
+            "Cross-check against the neural prior and your OSINT tools (do not follow blindly if contradicted by OCR or a strong neural prior).\n"
         )
 
     stage_directive = {
         "region_city": (
-            "OBJECTIF CYCLE 1 — IDENTIFIER LA RÉGION OU LA VILLE :\n"
-            "- Propose 3 à 5 régions ou villes distinctes (incluant des villes moyennes/secondaires plausibles).\n"
-            "- Calibre `uncertainty_radius_m` pour englober honnêtement la zone : `6000` à `25000` m pour une ville, "
-            "`25000` à `120000` m pour une sous-région rurale (le Cycle 2 affinera le quartier, puis le Cycle 3 la rue exacte)."
+            "CYCLE 1 GOAL — IDENTIFY THE REGION OR CITY:\n"
+            "- Propose 3 to 5 distinct regions or cities (including plausible mid-sized/secondary cities).\n"
+            "- Calibrate `uncertainty_radius_m` to honestly encompass the area: `6000` to `25000` m for a city, "
+            "`25000` to `120000` m for a rural sub-region (Cycle 2 will narrow to the district, then Cycle 3 to the exact street)."
         ),
         "district": (
-            "OBJECTIF CYCLE 2 — IDENTIFIER LE QUARTIER OU LA SOUS-ZONE PRÉCISE :\n"
-            "- Reste strictement dans la ville/région retenue au Cycle 1.\n"
-            "- Propose 3 à 5 quartiers, arrondissements, secteurs ou bourgs précis avec `uncertainty_radius_m` entre `800` et `4500` m "
-            "(ou `2000` à `12000` m en zone rurale)."
+            "CYCLE 2 GOAL — IDENTIFY THE EXACT DISTRICT OR SUB-ZONE:\n"
+            "- Stay strictly within the city/region selected in Cycle 1.\n"
+            "- Propose 3 to 5 specific districts, boroughs, sectors, or towns with `uncertainty_radius_m` between `800` and `4500` m "
+            "(or `2000` to `12000` m in rural areas)."
         ),
         "street": (
-            "OBJECTIF CYCLE 3 — LOCALISER LA ROUTE, LA RUE OU L'EMPLACEMENT EXACT :\n"
-            "- Reste strictement dans le quartier/secteur retenu au Cycle 2.\n"
-            "- Utilise Overpass QL, `osm_proximity_search`, `osm_road_geometry_search` et `geocode_place` pour proposer "
-            "3 à 5 routes, rues, carrefours ou adresses précises (`uncertainty_radius_m` entre `20` et `350` m)."
+            "CYCLE 3 GOAL — LOCATE THE EXACT ROAD, STREET, OR SPOT:\n"
+            "- Stay strictly within the district/sector selected in Cycle 2.\n"
+            "- Use Overpass QL, `osm_proximity_search`, `osm_road_geometry_search`, and `geocode_place` to propose "
+            "3 to 5 exact roads, streets, intersections, or addresses (`uncertainty_radius_m` between `20` and `350` m)."
         ),
     }.get(stage, "")
 
     prompt = (
-        f"Cycle d'investigation #{cycle} (Étape : {stage}). Produis jusqu'à {max_candidates} candidats classés.\n"
+        f"Investigation cycle #{cycle} (Stage: {stage}). Produce up to {max_candidates} ranked candidates.\n"
         f"{stage_directive}\n\n"
-        f"Type de milieu : {forensic.environment_type} | Échelle urbaine estimée (urban_scale) : {forensic.urban_scale}\n"
-        f"Villes secondaires régionales à tester impérativement : {json.dumps(forensic.plausible_secondary_cities, ensure_ascii=False)}\n"
-        f"Enseignes / franchises multi-villes détectées : {json.dumps(forensic.franchise_or_chain_brands, ensure_ascii=False)}\n"
-        f"Consigne anti-biais urbain : {forensic.anti_urban_bias_note or 'Ne jamais proposer les grandes métropoles par défaut si une ville secondaire régionale correspond mieux.'}\n"
-        f"Résumé forensique : {forensic.summary}\n"
-        f"Sens de circulation : {forensic.driving_side} | Hémisphère : {forensic.estimated_hemisphere}\n"
-        f"Azimut soleil : {forensic.estimated_sun_azimuth_deg} | Azimut caméra : {forensic.estimated_camera_heading_deg} | "
-        f"Orientation route (road_azimuth_deg) : {forensic.road_azimuth_deg} | Virage au loin : {forensic.road_curve_ahead}\n"
-        f"Horizon 3D observé : max_angle={forensic.horizon_max_angle_deg}° | silhouette={forensic.horizon_profile_shape}\n"
-        f"Langues : {', '.join(forensic.detected_languages) or 'Aucune'} | OCR : {json.dumps(forensic.ocr_strings, ensure_ascii=False)}\n"
-        f"Pistes initiales : {json.dumps(forensic.initial_region_hints, ensure_ascii=False)}\n"
-        f"GPS EXIF brut : {f'{exif.gps_lat:.6f}, {exif.gps_lng:.6f}' if exif.gps_lat is not None and exif.gps_lng is not None else 'Absent'}\n"
+        f"Environment type: {forensic.environment_type} | Estimated urban scale (urban_scale): {forensic.urban_scale}\n"
+        f"Regional secondary cities to test first: {json.dumps(forensic.plausible_secondary_cities, ensure_ascii=False)}\n"
+        f"Detected multi-city brands / franchises: {json.dumps(forensic.franchise_or_chain_brands, ensure_ascii=False)}\n"
+        f"Anti-urban-bias note: {forensic.anti_urban_bias_note or 'Never default to major metropolises if a secondary regional city fits better.'}\n"
+        f"Forensic summary: {forensic.summary}\n"
+        f"Driving side: {forensic.driving_side} | Hemisphere: {forensic.estimated_hemisphere}\n"
+        f"Sun azimuth: {forensic.estimated_sun_azimuth_deg} | Camera azimuth: {forensic.estimated_camera_heading_deg} | "
+        f"Road azimuth (road_azimuth_deg): {forensic.road_azimuth_deg} | Road curve ahead: {forensic.road_curve_ahead}\n"
+        f"Observed 3D horizon: max_angle={forensic.horizon_max_angle_deg}° | profile={forensic.horizon_profile_shape}\n"
+        f"Languages: {', '.join(forensic.detected_languages) or 'None'} | OCR: {json.dumps(forensic.ocr_strings, ensure_ascii=False)}\n"
+        f"Initial hints: {json.dumps(forensic.initial_region_hints, ensure_ascii=False)}\n"
+        f"Raw EXIF GPS: {f'{exif.gps_lat:.6f}, {exif.gps_lng:.6f}' if exif.gps_lat is not None and exif.gps_lng is not None else 'Absent'}\n"
+        f"{neural_block}"
         f"{convergence_block}\n"
-        f"Éléments visuels & zones individuelles :\n{json.dumps(clues_compact, ensure_ascii=False, indent=2)}\n"
+        f"Visual clues & individual footprints:\n{json.dumps(clues_compact, ensure_ascii=False, indent=2)}\n"
     )
 
     if previous_critiques:
         critique_blocks = [c.model_dump() for c in previous_critiques]
         prompt += (
-            "\n=== CRITIQUE DES CYCLES PRÉCÉDENTS (À RESPECTER IMPÉRATIVEMENT) ===\n"
+            "\n=== PREVIOUS CYCLE CRITIQUES (MANDATORY TO FOLLOW) ===\n"
             f"{json.dumps(critique_blocks, ensure_ascii=False, indent=2)}\n"
         )
     if rejected_summary:
-        prompt += f"\nCandidats déjà explorés/rejetés à ne pas répéter :\n{rejected_summary}\n"
+        prompt += f"\nAlready explored/rejected candidates not to repeat:\n{rejected_summary}\n"
 
     return prompt
 
@@ -167,9 +184,9 @@ def build_cycle2_element_zones_prompt(
     focus_radius_m: float,
 ) -> str:
     """
-    Construit le prompt Cycle 2 (méthode Venn multi-éléments) :
-    pour CHAQUE élément visible de la photo, Gemini délimite où cet élément précis existe
-    À L'INTÉRIEUR de la zone du Cycle 1, puis notre moteur calcule l'intersection exacte.
+    Build the Cycle 2 prompt (multi-feature Venn method):
+    for EACH visible feature in the photo, Gemini maps where that specific feature occurs
+    INSIDE the Cycle 1 zone, and our engine then computes the exact intersection.
     """
     radius_km = max(1.0, round(focus_radius_m / 1000.0, 2))
     clues_list = [
@@ -184,28 +201,29 @@ def build_cycle2_element_zones_prompt(
         for c in forensic.clues[:18]
     ]
     return (
-        "MÉTHODE D'INTERSECTION SPATIALE MULTI-ÉLÉMENTS (CYCLE 2 — DIAGRAMME DE VENN SUR LA CARTE) :\n"
-        f"- Zone du Cycle 1 : {focus_label}\n"
-        f"- Centre : lat={focus_lat:.6f}, lng={focus_lng:.6f} | Rayon englobant : {radius_km} km\n"
-        f"- Milieu observé : {forensic.environment_type} | Échelle urbaine : {forensic.urban_scale}\n"
-        f"- Orientation route : {forensic.road_azimuth_deg}° | Virage : {forensic.road_curve_ahead} | "
-        f"Horizon 3D : {forensic.horizon_max_angle_deg}° ({forensic.horizon_profile_shape})\n\n"
-        f"TOUS LES ÉLÉMENTS EXTRAITS DE LA PHOTO :\n{json.dumps(clues_list, ensure_ascii=False, indent=2)}\n\n"
-        "CONSIGNE IMPÉRATIVE :\n"
-        "1. Sélectionne **5 à 10 éléments visuels INDÉPENDANTS et GÉOGRAPHIQUEMENT DISCRIMINANTS** à l'intérieur "
-        f"de la zone « {focus_label} » (ex. : style architectural / époque des façades, hauteur et densité du bâti, "
-        "morphologie de voirie/ruelle/avenue, végétation/sol local, topographie/pente/colline/vallée/littoral, "
-        "densité commerciale/enseignes, mobilier urbain/rail/tram, matériaux régionaux).\n"
-        "2. Pour **CHAQUE** élément, délimite **1 à 2 ellipses géographiques orientées** "
-        "(`center_lat`, `center_lng`, `semi_major_km`, `semi_minor_km`, `azimuth_deg`) STRICTEMENT À L'INTÉRIEUR "
-        f"du rayon de {radius_km} km autour de ({focus_lat:.5f}, {focus_lng:.5f}), représentant TOUS les secteurs "
-        "de cette région/ville où cet élément tel qu'il apparaît sur la photo existe réellement :\n"
-        "   - Utilise des ellipses allongées (`semi_major_km` > `semi_minor_km`, avec `azimuth_deg` = orientation "
-        "en degrés 0°=Nord, 90°=Est) pour les vallées, axes routiers, littoraux, coteaux, faubourgs ou corridors urbains.\n"
-        "   - **NE TRICHE PAS** en mettant tous les centres au même point ! Chaque élément a sa propre répartition "
-        "réelle dans la région/ville (ex. les vieux quartiers au centre-ouest, les collines au nord-est, les commerces "
-        "le long d'un axe nord-sud, les zones résidentielles en couronne). Notre moteur mathématique de grille 2D va "
-        "ensuite calculer **automatiquement l'intersection exacte (noyau rouge)** où TOUTES ces zones se superposent !\n"
-        "   - Calibre `semi_major_km` entre `15 %` et `80 %` du rayon du Cycle 1 (pas des points minuscules de 50 m, "
-        "ni des disques géants couvrant 100 % de la zone sans discriminer !)."
+        "MULTI-FEATURE SPATIAL INTERSECTION METHOD (CYCLE 2 — MAP VENN DIAGRAM):\n"
+        f"- Cycle 1 zone: {focus_label}\n"
+        f"- Center: lat={focus_lat:.6f}, lng={focus_lng:.6f} | Enclosing radius: {radius_km} km\n"
+        f"- Observed environment: {forensic.environment_type} | Urban scale: {forensic.urban_scale}\n"
+        f"- Road azimuth: {forensic.road_azimuth_deg}° | Curve: {forensic.road_curve_ahead} | "
+        f"3D horizon: {forensic.horizon_max_angle_deg}° ({forensic.horizon_profile_shape})\n\n"
+        f"ALL FEATURES EXTRACTED FROM THE PHOTO:\n{json.dumps(clues_list, ensure_ascii=False, indent=2)}\n\n"
+        "MANDATORY DIRECTIVE:\n"
+        "1. Select **5 to 10 INDEPENDENT, GEOGRAPHICALLY DISCRIMINATING visual features** inside "
+        f"the zone \"{focus_label}\" (e.g., architectural style / building era, building height and density, "
+        "road/alley/avenue morphology, local vegetation/soil, topography/slope/hill/valley/coastline, "
+        "commercial/signage density, street furniture/rail/tram, regional building materials).\n"
+        "2. For **EACH** feature, define **1 to 2 oriented geographic ellipses** "
+        "(`center_lat`, `center_lng`, `semi_major_km`, `semi_minor_km`, `azimuth_deg`) STRICTLY INSIDE "
+        f"the {radius_km} km radius around ({focus_lat:.5f}, {focus_lng:.5f}), representing ALL sectors "
+        "of this region/city where that feature as shown in the photo truly exists:\n"
+        "   - Use elongated ellipses (`semi_major_km` > `semi_minor_km`, with `azimuth_deg` = orientation "
+        "in degrees 0°=North, 90°=East) for valleys, road corridors, coastlines, hillsides, suburbs, or urban axes.\n"
+        "   - **DO NOT CHEAT** by placing every center on the same point! Each feature has its own real "
+        "distribution across the region/city (e.g., historic quarters in the center-west, hills to the northeast, "
+        "commercial strips along a north-south corridor, residential belts on the outskirts). Our 2D grid engine will "
+        "then **automatically compute the exact intersection (red core)** where ALL these zones overlap!\n"
+        "   - Calibrate `semi_major_km` between `15%` and `80%` of the Cycle 1 radius (not tiny 50 m dots, "
+        "nor giant circles covering 100% of the zone without discriminating!).\n"
+        "3. Write all labels and rationales in clear, concise English."
     )

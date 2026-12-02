@@ -101,10 +101,10 @@ export function ImageViewer({
               ? "border-white/30 bg-white/12 text-zinc-100"
               : "border-white/8 bg-white/[0.03] text-zinc-500 hover:text-zinc-300"
           }`}
-          title="Afficher ou masquer les cadres d'indices sur la photo"
+          title="Show or hide clue bounding boxes on the photo"
         >
           {showBoxes ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
-          <span>Indices ({clues.length})</span>
+          <span>Clues ({clues.length})</span>
         </button>
       </div>
 
@@ -127,7 +127,7 @@ export function ImageViewer({
         >
           <img
             src={imageUrl}
-            alt="Image cible"
+            alt="Target image"
             draggable={false}
             className="block max-h-[calc(100vh-380px)] max-w-full w-auto h-auto object-contain rounded-sm"
           />
@@ -236,7 +236,7 @@ export function ImageViewer({
 
         <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500">
           <Move className="h-2.5 w-2.5" />
-          <span>Molette zoom · Survoler ou cliquer un indice</span>
+          <span>Scroll to zoom · Hover or click a clue</span>
         </div>
       </div>
     </div>

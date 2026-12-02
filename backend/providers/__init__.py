@@ -1,4 +1,4 @@
-"""Providers d'imagerie street-level gratuits (architecture modulaire)."""
+"""Free street-level imagery providers (modular architecture)."""
 
 from backend.providers.aggregator import StreetImageryAggregator
 from backend.providers.base import StreetImageryProvider, azimuth_delta, haversine_m

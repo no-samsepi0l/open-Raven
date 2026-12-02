@@ -45,7 +45,7 @@ export function App() {
   } = useInvestigation();
   const { leftWidth, rightWidth, startResizeLeft, startResizeRight } = useResizablePanels();
 
-  // Le panneau de droite est caché par défaut pour une interface épurée style OceanIR
+  // Right panel is hidden by default for a clean OceanIR-style interface
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [agentGraphOpen, setAgentGraphOpen] = useState(false);
 

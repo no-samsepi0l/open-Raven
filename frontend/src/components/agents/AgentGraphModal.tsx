@@ -24,25 +24,25 @@ const GRAPH_NODES: GraphNodeDef[] = [
   {
     id: "InputImage",
     title: "Image & EXIF",
-    subtitle: "Entrée normalisée",
+    subtitle: "Normalized Input",
     kind: "source",
     x: 90,
     y: 230,
-    role: "Extrait les métadonnées EXIF/GPS/XMP sur le fichier brut, applique exif_transpose() et génère le couple image UI pleine résolution + copie 2048px.",
-    methods: ["ExifRead brut", "PIL.ImageOps.exif_transpose", "Échelle normalisée [0, 1000]"],
+    role: "Extracts EXIF/GPS/XMP metadata from the raw file, applies exif_transpose(), and produces the full-resolution UI image + 2048px working copy.",
+    methods: ["Raw ExifRead", "PIL.ImageOps.exif_transpose", "Normalized [0, 1000] scale"],
   },
   {
     id: "ForensicExtractorAgent",
     title: "Forensic Extractor",
-    subtitle: "Agent 1 · Vision & OCR HD",
+    subtitle: "Agent 1 · Vision & HD OCR",
     kind: "agent",
     x: 295,
     y: 230,
-    role: "Inspecte l'image avec le Playbook GEOINT, extrait 8 à 16 micro-indices (éclairage, végétation, sol, poteaux, bollards, architecture) et délimite la zone géographique propre à chaque élément.",
+    role: "Inspects the image using the GEOINT Playbook, extracts 8 to 16 micro-clues (lighting, vegetation, soil, utility poles, bollards, architecture), and maps the geographic footprint of each element.",
     methods: [
-      "Intersection Multi-Zones par élément (type GeoSpy)",
-      "Playbook régional (flore, pédologie, poteaux, bollards)",
-      "Zoom OCR Multi-Crops HD + Azimut de route",
+      "Per-element Multi-Zone Intersection (GeoSpy-style)",
+      "Regional playbook (flora, soil, poles, bollards)",
+      "Multi-Crop HD OCR Zoom + Road Azimuth",
     ],
   },
   {
@@ -52,11 +52,11 @@ const GRAPH_NODES: GraphNodeDef[] = [
     kind: "agent",
     x: 545,
     y: 230,
-    role: "Cible l'intersection mathématique où toutes les zones d'éléments convergent, filtre les recherches d'image inversées sous 95 % et localise le vrai village ou la rue exacte.",
+    role: "Targets the mathematical intersection where all element zones converge, filters reverse image matches below 95%, and pinpoints the exact village or street.",
     methods: [
-      "Convergence spatiale pondérée + Anti-biais urbain",
-      "Recherche d'image inversée critique (seuil >= 95 %)",
-      "Topologie de villages OSM & Mémoire d'exclusion",
+      "Weighted spatial convergence + Anti-urban bias",
+      "Strict reverse image search (>= 95% threshold)",
+      "OSM village topology & Exclusion memory",
     ],
   },
   {
@@ -66,54 +66,54 @@ const GRAPH_NODES: GraphNodeDef[] = [
     kind: "tool",
     x: 545,
     y: 75,
-    role: "Exécute la recherche d'image inversée (rejetant tout sosie < 95 %), DuckDuckGo, Wikipedia et le graphe géospatial Wikidata SPARQL.",
+    role: "Runs reverse image search (rejecting any lookalike < 95%), DuckDuckGo, Wikipedia, and the Wikidata SPARQL geospatial graph.",
     methods: [
-      "Audit visuel inversé strict >= 95 %",
+      "Strict >= 95% reverse visual audit",
       "DuckDuckGo Search (ddgs) & Images",
       "Wikidata SPARQL wikibase:around",
     ],
   },
   {
     id: "ToolOSM",
-    title: "Géométrie OSM & MNT 3D",
-    subtitle: "Vecteurs · Horizon DEM · Soleil",
+    title: "OSM Geometry & 3D DEM",
+    subtitle: "Vectors · DEM Horizon · Sun",
     kind: "tool",
     x: 545,
     y: 385,
-    role: "Aligne mathématiquement l'azimut + le virage sur les polylignes OSM, triangule la ligne de crête 3D sur tuiles MNT Terrarium et vérifie l'azimut solaire.",
+    role: "Mathematically aligns road azimuth and curvature against OSM polylines, triangulates 3D ridgelines on Terrarium DEM tiles, and verifies solar azimuth.",
     methods: [
-      "Matcher vectoriel OSM (Azimut + Virage + Carrefour)",
-      "Triangulation d'horizon 3D (MNT AWS Terrarium)",
+      "OSM vector matcher (Azimuth + Curve + Junction)",
+      "3D horizon triangulation (AWS Terrarium DEM)",
       "Bellingcat OSM Proximity & Village Topology",
     ],
   },
   {
     id: "StreetImageryVerifierAgent",
     title: "Street & Aerial Verifier",
-    subtitle: "Agent 3 · Sol & Orthophoto",
+    subtitle: "Agent 3 · Ground & Orthophoto",
     kind: "agent",
     x: 790,
     y: 230,
-    role: "Vérifie les façades multi-angles (±85°) sur Panoramax/KartaView/Mapillary et, hors couverture rue, assemble une orthophoto satellite HD centrée vérifiée par Gemini.",
+    role: "Verifies multi-angle facades (±85°) on Panoramax/KartaView/Mapillary and, when street coverage is absent, stitches a centered HD satellite orthophoto verified by Gemini.",
     methods: [
       "Panoramax STAC + KartaView + Mapillary + Wikimedia",
-      "Vérification Aérienne Orthophoto Esri Zoom 18/19",
-      "Découpage latéral ±85° des panoramas 360°",
-      "Triage par planche-contact 6 vues en 1 appel",
+      "Aerial Verification via Esri Orthophoto Zoom 18/19",
+      "±85° lateral slicing of 360° panoramas",
+      "6-view contact-sheet triage in 1 call",
     ],
   },
   {
     id: "OrchestratorAgent",
     title: "Orchestrator",
-    subtitle: "Agent 4 · Arbitrage & Cycles",
+    subtitle: "Agent 4 · Arbitration & Cycles",
     kind: "agent",
     x: 1010,
     y: 230,
-    role: "Pilote la machine à états, gère le budget temps par cycle, bascule automatiquement entre clés API Gemini en conservant le contexte et verrouille le verdict.",
+    role: "Drives the state machine, manages per-cycle time budgets, rotates automatically across Gemini API keys while preserving context, and locks the final verdict.",
     methods: [
-      "Pool Multi-Clés API + Handoff complet de contexte",
-      "Contrôle interactif cycle par cycle",
-      "Génération des liens Street View / OSM / Export",
+      "Multi-Key API Pool + Full context handoff",
+      "Interactive cycle-by-cycle control",
+      "Street View / OSM links & Export generation",
     ],
   },
 ];
@@ -163,16 +163,16 @@ export function AgentGraphModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xl">
       <div className="flex h-[600px] max-h-[90vh] w-[1180px] max-w-full flex-col rounded-2xl ocean-glass overflow-hidden">
-        {/* En-tête */}
+        {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <Network className="h-4 w-4 text-zinc-200" />
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-zinc-100">
-                Architecture &amp; Graphe Dynamique des Agents
+                Architecture &amp; Live Agent Graph
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Clique sur un agent ou un module pour inspecter son rôle, ses méthodes OSINT et ses métriques temps réel
+                Click an agent or module to inspect its role, OSINT methods, and real-time metrics
               </p>
             </div>
           </div>
@@ -185,11 +185,11 @@ export function AgentGraphModal({
           </button>
         </div>
 
-        {/* Corps : Graphe SVG interactif + Fiche détaillée */}
+        {/* Body: Interactive SVG graph + Detail panel */}
         <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
           <div className="relative flex-1 min-h-0 bg-black/40 p-4 flex items-center justify-center overflow-auto">
             <svg viewBox="0 0 1120 460" className="w-full h-full max-h-[480px] select-none">
-              {/* Connexions courbes */}
+              {/* Curved connections */}
               {GRAPH_EDGES.map((edge) => {
                 const a = nodeById.get(edge.from)!;
                 const b = nodeById.get(edge.to)!;
@@ -214,7 +214,7 @@ export function AgentGraphModal({
                 );
               })}
 
-              {/* Nœuds */}
+              {/* Nodes */}
               {GRAPH_NODES.map((node) => {
                 const st = getNodeStatus(node.id);
                 const isSel = node.id === selectedNode.id;
@@ -292,7 +292,7 @@ export function AgentGraphModal({
             </svg>
           </div>
 
-          {/* Panneau de détail du nœud sélectionné */}
+          {/* Selected node detail panel */}
           <div className="w-full lg:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 p-5 space-y-4 overflow-y-auto">
             <div>
               <div className="font-mono text-[10px] uppercase tracking-widest text-zinc-400">
@@ -305,7 +305,7 @@ export function AgentGraphModal({
 
             <div>
               <div className="mb-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
-                Méthodes &amp; Algorithmes actifs
+                Active Methods &amp; Algorithms
               </div>
               <ul className="space-y-1.5 text-xs text-zinc-200">
                 {selectedNode.methods.map((m, i) => (
@@ -322,26 +322,26 @@ export function AgentGraphModal({
             <div className="border-t border-white/10 pt-3 space-y-1.5 font-mono text-[11px] text-zinc-400">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-zinc-300" /> Modèle
+                  <Cpu className="h-3.5 w-3.5 text-zinc-300" /> Model
                 </span>
                 <span className="text-zinc-200 truncate max-w-[180px]">
                   {investigation.activeModel || configuredModel}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span>Indices détectés</span>
+                <span>Clues detected</span>
                 <span className="text-zinc-200">{investigation.clues.length}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span>Recherches OSINT / SPARQL</span>
+                <span>OSINT / SPARQL searches</span>
                 <span className="text-zinc-200">{investigation.webSearches.length}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span>Intersections OSM</span>
+                <span>OSM intersections</span>
                 <span className="text-zinc-200">{investigation.overpassQueries.length}</span>
               </div>
               <div className="flex items-center justify-between">
-                <span>Candidats vérifiés</span>
+                <span>Verified candidates</span>
                 <span className="text-zinc-200">{investigation.verifications.length}</span>
               </div>
             </div>

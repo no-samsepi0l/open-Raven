@@ -75,7 +75,7 @@ const TIME_CHOICES: Array<{ value: number | null; label: string }> = [
   { value: 60, label: "1 min" },
   { value: 120, label: "2 min" },
   { value: 180, label: "3 min" },
-  { value: null, label: "Libre" },
+  { value: null, label: "No limit" },
 ];
 
 const THINKING_CHOICES: Array<{ value: ThinkingLevel; label: string }> = [
@@ -86,10 +86,10 @@ const THINKING_CHOICES: Array<{ value: ThinkingLevel; label: string }> = [
 ];
 
 const PIPELINE_STEPS = [
-  { id: "ForensicExtractorAgent", label: "Extraction Forensique & Zoom OCR Multi-Crops HD" },
-  { id: "GeoHypothesizerAgent", label: "Triangulation OSINT (DDG · Bellingcat OSM · Wikidata)" },
-  { id: "StreetImageryVerifierAgent", label: "Street Scout Multi-Angles (Panoramax · Mapillary)" },
-  { id: "OrchestratorAgent", label: "Arbitrage du Cycle & Estimation du Rayon" },
+  { id: "ForensicExtractorAgent", label: "Forensic Extraction & Multi-Crop HD OCR Zoom" },
+  { id: "GeoHypothesizerAgent", label: "OSINT Triangulation (DDG · Bellingcat OSM · Wikidata)" },
+  { id: "StreetImageryVerifierAgent", label: "Multi-Angle Street Scout (Panoramax · Mapillary)" },
+  { id: "OrchestratorAgent", label: "Cycle Arbitration & Radius Estimation" },
 ] as const;
 
 function formatTimer(sec: number): string {
@@ -107,9 +107,9 @@ function formatRadius(meters: number): string {
 }
 
 const FUNNEL_STAGES = [
-  { cycle: 1, short: "1. Région / Ville" },
-  { cycle: 2, short: "2. Quartier / Zone" },
-  { cycle: 3, short: "3. Route / Rue exacte" },
+  { cycle: 1, short: "1. Region / City" },
+  { cycle: 2, short: "2. District / Zone" },
+  { cycle: 3, short: "3. Exact Road / Street" },
 ] as const;
 
 export function CenterWorkflowOverlay({
@@ -175,16 +175,16 @@ export function CenterWorkflowOverlay({
     return verifications.find((v) => v.candidate_id === focusedCandidate.id) ?? null;
   }, [focusedCandidate, verifications]);
 
-  // 1. APRÈS DÉPÔT PHOTO / PILE :
-  // - En mode Recherche mondiale : carte centrale classique + raccourci vers Recherche spécifique
-  // - En mode Recherche spécifique : barre compacte ancrée en bas pour laisser toute la carte libre au survol !
+  // 1. AFTER PHOTO / STACK UPLOAD:
+  // - In Global Search mode: classic centered card + shortcut to Specific Search
+  // - In Specific Search mode: compact bottom-anchored bar leaving the whole map free for hovering
   if (hasPendingFile && status === "idle") {
     const canLaunchSpecific = !specificSearchMode || predefinedArea !== null;
     const launchLabel = specificSearchMode
       ? predefinedArea
-        ? `Lancer le Cycle 2 · Quartier / Zone dans ${predefinedArea.short_name}`
-        : "Sélectionne une région ou une ville sur la carte"
-      : "Lancer le Cycle 1 · Région / Ville";
+        ? `Launch Cycle 2 · District / Zone in ${predefinedArea.short_name}`
+        : "Select a region or city on the map"
+      : "Launch Cycle 1 · Region / City";
 
     if (specificSearchMode) {
       return (
@@ -201,24 +201,24 @@ export function CenterWorkflowOverlay({
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-semibold text-white truncate max-w-[230px]">
-                    {filename || "Image chargée"}
+                    {filename || "Loaded image"}
                   </span>
                   {photoCount > 1 && (
                     <span className="inline-flex items-center gap-1 rounded bg-white/12 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 shrink-0">
                       <Layers className="h-2.5 w-2.5" />
-                      Pile · {photoCount} photos
+                      Stack · {photoCount} photos
                     </span>
                   )}
                 </div>
                 <div className="mt-0.5 text-[10px] truncate">
                   {predefinedArea ? (
                     <span className="text-emerald-300 font-medium">
-                      Zone verrouillée : {predefinedArea.label} (
-                      {predefinedArea.area_type === "city" ? "Ville" : "Région"})
+                      Locked area: {predefinedArea.label} (
+                      {predefinedArea.area_type === "city" ? "City" : "Region"})
                     </span>
                   ) : (
                     <span className="text-sky-200/85">
-                      Survole et clique une région/ville sur la carte, ou utilise la barre de recherche en haut.
+                      Hover and click a region or city on the map, or use the search bar at the top.
                     </span>
                   )}
                 </div>
@@ -228,7 +228,7 @@ export function CenterWorkflowOverlay({
               type="button"
               onClick={onCancel}
               className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer shrink-0"
-              title="Annuler"
+              title="Cancel"
             >
               <X className="h-4 w-4" />
             </button>
@@ -305,26 +305,26 @@ export function CenterWorkflowOverlay({
               {photoCount > 1 && (
                 <span className="inline-flex items-center gap-1 rounded bg-white/12 px-1.5 py-0.5 text-[9px] tracking-normal text-zinc-200">
                   <Layers className="h-2.5 w-2.5" />
-                  Pile · {photoCount}
+                  Stack · {photoCount}
                 </span>
               )}
             </div>
             <h2 className="mt-0.5 text-sm font-semibold text-zinc-100 truncate max-w-[320px]">
-              {filename || "Image chargée"}
+              {filename || "Loaded image"}
             </h2>
           </div>
           <button
             type="button"
             onClick={onCancel}
             className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
-            title="Annuler"
+            title="Cancel"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="mt-3.5 space-y-4">
-          {/* Accès direct vers le mode Recherche Spécifique (Région ou Ville prédéfinie) */}
+          {/* Direct shortcut to Specific Search mode (predefined Region or City) */}
           <button
             type="button"
             onClick={() => onToggleSpecificSearchMode(true)}
@@ -333,11 +333,11 @@ export function CenterWorkflowOverlay({
             <div className="flex items-center gap-2 min-w-0">
               <Crosshair className="h-3.5 w-3.5 text-sky-300 shrink-0" />
               <div className="min-w-0">
-                <div className="font-medium text-white">Recherche spécifique (Région ou Ville)</div>
+                <div className="font-medium text-white">Specific Search (Region or City)</div>
                 <div className="text-[10px] text-sky-200/80 truncate">
                   {predefinedArea
-                    ? `Zone mémorisée : ${predefinedArea.label}`
-                    : "Survoler la carte ou rechercher un lieu prédéfini"}
+                    ? `Saved area: ${predefinedArea.label}`
+                    : "Hover the map or search for a predefined area"}
                 </div>
               </div>
             </div>
@@ -347,7 +347,7 @@ export function CenterWorkflowOverlay({
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
               <Clock className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Temps de recherche pour ce cycle</span>
+              <span>Search time budget for this cycle</span>
             </label>
             <div className="grid grid-cols-5 gap-1.5">
               {TIME_CHOICES.map((opt) => {
@@ -373,7 +373,7 @@ export function CenterWorkflowOverlay({
           <div>
             <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
               <Sparkles className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Profondeur de réflexion</span>
+              <span>Reasoning depth</span>
             </label>
             <div className="grid grid-cols-4 gap-1.5">
               {THINKING_CHOICES.map((opt) => {
@@ -416,7 +416,7 @@ export function CenterWorkflowOverlay({
     );
   }
 
-  // 2. PENDANT UN CYCLE : Fenêtre de chargement AU MILIEU DE L'ÉCRAN avec les étapes
+  // 2. DURING A CYCLE: Centered loading overlay showing pipeline stages
   if (status === "running" || status === "queued") {
     const elapsedS = startedAtMs ? Math.max(0, (nowMs - startedAtMs) / 1000) : 0;
     const remainingS = activeTimeBudget ? Math.max(0, activeTimeBudget - elapsedS) : null;
@@ -432,10 +432,10 @@ export function CenterWorkflowOverlay({
             <Loader2 className="h-4 w-4 text-zinc-200 animate-spin" />
             <div>
               <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
-                Cycle #{currentCycle} en cours
+                Cycle #{currentCycle} running
               </div>
               <div className="text-xs font-semibold text-zinc-100">
-                Analyse Multi-Agents GEOINT
+                Multi-Agent GEOINT Analysis
               </div>
             </div>
           </div>
@@ -444,14 +444,14 @@ export function CenterWorkflowOverlay({
             <span className="rounded-lg border border-white/15 bg-white/8 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
               {remainingS !== null
                 ? remainingS <= 1
-                  ? "Finalisation..."
-                  : `${formatTimer(remainingS)} rest.`
+                  ? "Finalizing..."
+                  : `${formatTimer(remainingS)} left`
                 : formatTimer(elapsedS)}
             </span>
           </div>
         </div>
 
-        {/* Liste claire des étapes de recherche */}
+        {/* Clear list of investigation pipeline steps */}
         <div className="mt-4 space-y-2">
           {PIPELINE_STEPS.map((step, idx) => {
             const done = idx < activeIdx;
@@ -482,7 +482,7 @@ export function CenterWorkflowOverlay({
 
         <div className="mt-3.5 flex items-center justify-between border-t border-white/10 pt-3 text-[11px]">
           <div className="min-w-0 pr-3">
-            <div className="truncate text-zinc-300">{activeStep || "Traitement..."}</div>
+            <div className="truncate text-zinc-300">{activeStep || "Processing..."}</div>
             {activeModel && (
               <div className="mt-0.5 flex items-center gap-1 font-mono text-[10px] text-zinc-500">
                 <Cpu className="h-3 w-3" />
@@ -502,7 +502,7 @@ export function CenterWorkflowOverlay({
     );
   }
 
-  // 3. ERREUR OU INTERRUPTION DU CYCLE : La fenêtre centrale NE SE FERME PAS et propose de relancer immédiatement
+  // 3. CYCLE ERROR OR INTERRUPTION: Keep the centered modal open and offer immediate retry
   if (status === "failed" || status === "cancelled") {
     const isCancelled = status === "cancelled";
     return (
@@ -512,10 +512,10 @@ export function CenterWorkflowOverlay({
             <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
             <div className="min-w-0">
               <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
-                {isCancelled ? `Cycle #${currentCycle} interrompu` : `Incident · Cycle #${currentCycle}`}
+                {isCancelled ? `Cycle #${currentCycle} interrupted` : `Issue · Cycle #${currentCycle}`}
               </div>
               <div className="mt-0.5 text-sm font-semibold text-zinc-100">
-                {isCancelled ? "Recherche mise en pause" : "Le cycle n'a pas pu aller à son terme"}
+                {isCancelled ? "Investigation paused" : "The cycle could not be completed"}
               </div>
             </div>
           </div>
@@ -523,20 +523,20 @@ export function CenterWorkflowOverlay({
             type="button"
             onClick={onDismissError}
             className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 cursor-pointer"
-            title="Revenir"
+            title="Go back"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="mt-3 rounded-xl border border-white/10 bg-black/45 px-3 py-2.5 font-mono text-[11px] leading-relaxed text-zinc-300 break-words">
-          {errorMessage || "Réponse interrompue ou délai dépassé auprès du fournisseur IA."}
+          {errorMessage || "Response interrupted or timed out with the AI provider."}
         </div>
 
         <div className="mt-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-1">
-              <span className="font-mono text-[10px] text-zinc-400 mr-1">Durée :</span>
+              <span className="font-mono text-[10px] text-zinc-400 mr-1">Duration:</span>
               {TIME_CHOICES.map((opt) => (
                 <button
                   key={String(opt.value)}
@@ -585,14 +585,14 @@ export function CenterWorkflowOverlay({
               className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span>Relancer le Cycle #{currentCycle}</span>
+              <span>Retry Cycle #{currentCycle}</span>
             </button>
             {currentCycle > (specificSearchMode && predefinedArea ? 2 : 1) && (
               <button
                 type="button"
                 onClick={onStepBackCycle}
                 className="flex items-center gap-1 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2.5 text-xs text-zinc-200 hover:bg-white/[0.12] transition-colors cursor-pointer"
-                title={`Revenir au Cycle #${currentCycle - 1}`}
+                title={`Go back to Cycle #${currentCycle - 1}`}
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>Cycle {currentCycle - 1}</span>
@@ -603,7 +603,7 @@ export function CenterWorkflowOverlay({
               onClick={onDismissError}
               className="rounded-xl border border-white/15 bg-white/[0.06] px-3.5 py-2.5 text-xs text-zinc-300 hover:bg-white/[0.12] transition-colors cursor-pointer"
             >
-              Retour
+              Back
             </button>
           </div>
         </div>
@@ -611,16 +611,16 @@ export function CenterWorkflowOverlay({
     );
   }
 
-  // 4. FIN D'UN CYCLE (NON VERROUILLÉ) : Options pour Continuer (avec nouveau temps), Exclure & Refaire, ou Verrouiller Final
+  // 4. END OF CYCLE (UNLOCKED): Options to Continue (with new time budget), Exclude & Retry, or Lock Final Result
   if (status === "completed" && !isFinalLocked) {
     if (!focusedCandidate && !verdict) {
       return (
         <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
           <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
-            Cycle #{currentCycle} sans candidat retenu
+            Cycle #{currentCycle} returned no candidates
           </div>
           <p className="mt-1.5 text-xs text-zinc-300">
-            Aucun point géographique exploitable n&apos;a été consolidé sur ce cycle. Vous pouvez relancer avec davantage de temps.
+            No actionable geographic location could be consolidated in this cycle. You can retry with a longer time budget.
           </p>
           <button
             type="button"
@@ -635,14 +635,14 @@ export function CenterWorkflowOverlay({
             className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 py-2.5 text-xs font-semibold text-zinc-950 hover:bg-white transition-colors cursor-pointer"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>Relancer le Cycle #{currentCycle}</span>
+            <span>Retry Cycle #{currentCycle}</span>
           </button>
         </div>
       );
     }
     const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 12000;
-    // En Recherche Spécifique, l'enquête démarre nativement au Cycle 2 (Quartier / Zone + Venn),
-    // puis le cycle suivant passe directement au Cycle 3 (Route / Rue exacte + PyTorch Street Hunter).
+    // In Specific Search mode, the investigation starts natively at Cycle 2 (District / Zone + Venn),
+    // then advances directly to Cycle 3 (Exact Road / Street + PyTorch Street Hunter).
     const minCycle = specificSearchMode && predefinedArea ? 2 : 1;
     const effectiveStageIndex = currentCycle;
     const currentStageKey: "city" | "district" | "street" =
@@ -651,16 +651,16 @@ export function CenterWorkflowOverlay({
     const nextCycleNum = currentCycle + 1;
     const nextStageLabel =
       nextStage === "district"
-        ? `Cycle ${nextCycleNum} · Quartier / Zone`
-        : `Cycle ${nextCycleNum} · Route / Rue exacte`;
+        ? `Cycle ${nextCycleNum} · District / Zone`
+        : `Cycle ${nextCycleNum} · Exact Road / Street`;
     const currentStageBadge =
       effectiveStageIndex <= 1
-        ? "Étape 1/3 · Région / Ville"
+        ? "Stage 1/3 · Region / City"
         : effectiveStageIndex === 2
           ? specificSearchMode && predefinedArea
-            ? `Étape 2/3 · Quartier / Zone (${predefinedArea.short_name})`
-            : "Étape 2/3 · Quartier / Sous-zone"
-          : "Étape 3/3 · Route / Emplacement exact";
+            ? `Stage 2/3 · District / Zone (${predefinedArea.short_name})`
+            : "Stage 2/3 · District / Sub-zone"
+          : "Stage 3/3 · Exact Road / Location";
 
     const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
 
@@ -686,7 +686,7 @@ export function CenterWorkflowOverlay({
         ? [focusedCandidate.street_hint, focusedCandidate.name, focusedCandidate.city, focusedCandidate.region, focusedCandidate.country]
             .filter(Boolean)
             .join(", ")
-        : verdict?.location_label || "Zone cible";
+        : verdict?.location_label || "Target zone";
 
       onRunNextCycle({
         mode: "continue_zone",
@@ -717,7 +717,7 @@ export function CenterWorkflowOverlay({
 
     return (
       <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass p-4 text-zinc-100">
-        {/* Barre de progression 3 cycles : 1. Région/Ville -> 2. Quartier -> 3. Route/Rue exacte */}
+        {/* 3-cycle progress bar: 1. Region/City -> 2. District -> 3. Exact Road/Street */}
         <div className="mb-2.5 grid grid-cols-3 gap-1.5">
           {FUNNEL_STAGES.map((st) => {
             const completed = st.cycle <= effectiveStageIndex;
@@ -740,22 +740,22 @@ export function CenterWorkflowOverlay({
           })}
         </div>
 
-        {/* En-tête résultat du cycle + sélecteur candidats #1/#2/#3 */}
+        {/* Cycle result header + candidate #1/#2/#3 selector */}
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-2.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
               <span>{currentStageBadge}</span>
-              {excludedCount > 0 && <span>· {excludedCount} faux lieux exclus</span>}
+              {excludedCount > 0 && <span>· {excludedCount} false locations excluded</span>}
             </div>
             <div className="mt-0.5 text-sm font-semibold text-white truncate">
               {focusedCandidate ? focusedCandidate.name : verdict?.location_label}
             </div>
             <div className="mt-0.5 font-mono text-[11px] text-zinc-400">
-              Rayon d&apos;incertitude : {formatRadius(radiusM)}
+              Uncertainty radius: {formatRadius(radiusM)}
               {focusedVerif && focusedVerif.street_coverage_found
-                ? ` · Match visuel ${focusedVerif.visual_match_score}%`
+                ? ` · Visual match ${focusedVerif.visual_match_score}%`
                 : focusedCandidate
-                  ? ` · Confiance ${Math.round(focusedCandidate.prior_confidence * 100)}%`
+                  ? ` · Confidence ${Math.round(focusedCandidate.prior_confidence * 100)}%`
                   : ""}
             </div>
           </div>
@@ -766,7 +766,7 @@ export function CenterWorkflowOverlay({
                 type="button"
                 onClick={onStepBackCycle}
                 className="flex items-center gap-1 rounded-lg border border-white/15 bg-white/[0.05] px-2 py-1 font-mono text-[10px] text-zinc-200 hover:border-white/35 hover:bg-white/12 transition-all cursor-pointer mr-1"
-                title={`Revenir en arrière au Cycle #${currentCycle - 1}`}
+                title={`Step back to Cycle #${currentCycle - 1}`}
               >
                 <ArrowLeft className="h-3 w-3" />
                 <span>Cycle {currentCycle - 1}</span>
@@ -793,10 +793,10 @@ export function CenterWorkflowOverlay({
           </div>
         </div>
 
-        {/* Sélecteur de durée + réflexion pour le prochain cycle */}
+        {/* Duration + reasoning depth selector for the next cycle */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex items-center gap-1">
-            <span className="font-mono text-[10px] text-zinc-400 mr-1">Durée prochain cycle :</span>
+            <span className="font-mono text-[10px] text-zinc-400 mr-1">Next cycle duration:</span>
             {TIME_CHOICES.map((opt) => (
               <button
                 key={String(opt.value)}
@@ -831,15 +831,15 @@ export function CenterWorkflowOverlay({
           </div>
         </div>
 
-        {/* Échantillons de recherche d'image inversée triés par IA (confirmables / rejetables par l'utilisateur) */}
+        {/* AI-ranked reverse image search samples (confirmable / rejectable by user) */}
         {reverseSamples.length > 0 && (
           <div className="mt-3 rounded-xl border border-white/10 bg-black/50 p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[10px]">
               <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-zinc-300">
                 <Images className="h-3 w-3 text-zinc-400" />
-                <span>Recherche Inversée · Échantillons triés par IA ({reverseSamples.length})</span>
+                <span>Reverse Search · AI-Ranked Samples ({reverseSamples.length})</span>
               </span>
-              <span className="font-mono text-[9px] text-zinc-500">Seuil auto IA &ge; 95%</span>
+              <span className="font-mono text-[9px] text-zinc-500">Auto AI threshold &ge; 95%</span>
             </div>
 
             <div className="flex gap-2 overflow-x-auto pb-1">
@@ -884,7 +884,7 @@ export function CenterWorkflowOverlay({
                           target="_blank"
                           rel="noreferrer"
                           className="shrink-0 text-zinc-400 hover:text-white"
-                          title="Ouvrir la source Web"
+                          title="Open web source"
                         >
                           <ExternalLink className="h-2.5 w-2.5" />
                         </a>
@@ -902,10 +902,10 @@ export function CenterWorkflowOverlay({
                             ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-200 font-semibold"
                             : "border-white/15 bg-white/[0.05] text-zinc-200 hover:bg-white/12"
                         }`}
-                        title="Confirmer que cette photo montre exactement le même lieu"
+                        title="Confirm this photo shows the exact same location"
                       >
                         <Check className="h-2.5 w-2.5" />
-                        <span>Identique</span>
+                        <span>Match</span>
                       </button>
                       <button
                         type="button"
@@ -917,10 +917,10 @@ export function CenterWorkflowOverlay({
                             ? "border-white/25 bg-white/15 text-zinc-200"
                             : "border-white/10 bg-black/50 text-zinc-400 hover:text-zinc-200"
                         }`}
-                        title="Écarter ce faux sosie"
+                        title="Dismiss this false match"
                       >
                         <X className="h-2.5 w-2.5" />
-                        <span>Ignorer</span>
+                        <span>Ignore</span>
                       </button>
                     </div>
                   </div>
@@ -930,7 +930,7 @@ export function CenterWorkflowOverlay({
           </div>
         )}
 
-        {/* 3 Actions : Continuer dans cette zone / Refaire en excluant / Verrouiller résultat final */}
+        {/* 3 Actions: Continue in this zone / Exclude & Retry / Lock Final Result */}
         <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
           <button
             type="button"
@@ -939,7 +939,7 @@ export function CenterWorkflowOverlay({
           >
             <span className="truncate">
               {confirmedSample
-                ? `Cibler l'échantillon confirmé`
+                ? `Target confirmed sample`
                 : nextStageLabel}
             </span>
             <ArrowRight className="h-3.5 w-3.5 shrink-0" />
@@ -949,20 +949,20 @@ export function CenterWorkflowOverlay({
             type="button"
             onClick={triggerRetryExclude}
             className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.12] transition-colors cursor-pointer"
-            title="Exclut les candidats actuels et relance ce cycle vers un nouveau résultat"
+            title="Excludes current candidates and reruns this cycle for new results"
           >
             <Ban className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
-            <span className="truncate">Exclure &amp; Refaire</span>
+            <span className="truncate">Exclude &amp; Retry</span>
           </button>
 
           <button
             type="button"
             onClick={() => onLockFinal(focusedCandidate?.id ?? null)}
             className="flex items-center justify-center gap-1.5 rounded-xl border border-white/20 bg-white/[0.08] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.15] transition-colors cursor-pointer"
-            title="Valider définitivement ce lieu (masque le rayon d'incertitude)"
+            title="Permanently confirm this location (hides the uncertainty radius)"
           >
             <Lock className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-            <span className="truncate">Résultat Final</span>
+            <span className="truncate">Final Result</span>
           </button>
         </div>
       </div>

@@ -1,4 +1,4 @@
-"""Piste 4 : Triangulation d'horizon 3D (Skyline Ray-Casting) sur les tuiles MNT gratuites AWS Terrarium."""
+"""Track 4: 3D horizon triangulation (Skyline Ray-Casting) over free AWS Terrarium DEM tiles."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-# Jeu mondial Open Data Mapzen / AWS Elevation Tiles (0 €, aucune clé API, format PNG Terrarium)
+# Global Open Data Mapzen / AWS Elevation Tiles (free, no API key, Terrarium PNG format)
 TERRARIUM_TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 EARTH_RADIUS_M = 6_371_000.0
 
@@ -29,7 +29,7 @@ HorizonProfileShape = Literal[
 
 
 def decode_terrarium_rgb(r: int, g: int, b: int) -> float:
-    """Convertit un triplet RGB Terrarium en altitude réelle en mètres au-dessus du niveau de la mer."""
+    """Convert a Terrarium RGB triplet to real elevation in meters above sea level."""
     return (float(r) * 256.0 + float(g) + float(b) / 256.0) - 32768.0
 
 
@@ -43,7 +43,7 @@ def _latlng_to_tile_float(lat: float, lng: float, zoom: int) -> tuple[float, flo
 
 
 def _destination_latlng(lat: float, lng: float, bearing_deg: float, distance_m: float) -> tuple[float, float]:
-    """Point d'arrivée sur la sphère à `distance_m` selon `bearing_deg`."""
+    """Destination point on the sphere at `distance_m` along `bearing_deg`."""
     ang_dist = distance_m / EARTH_RADIUS_M
     brng = math.radians(bearing_deg)
     phi1 = math.radians(lat)
@@ -58,7 +58,7 @@ def _destination_latlng(lat: float, lng: float, bearing_deg: float, distance_m: 
 
 
 def classify_horizon_angles(angles_deg: list[float]) -> HorizonProfileShape:
-    """Classe la forme géométrique d'une ligne de crête sur 5 rayons [-30°, -15°, 0°, +15°, +30°]."""
+    """Classify the geometric shape of a ridgeline across 5 rays [-30°, -15°, 0°, +15°, +30°]."""
     if len(angles_deg) < 5:
         return "flat"
     max_a = max(angles_deg)
@@ -81,7 +81,7 @@ def classify_horizon_angles(angles_deg: list[float]) -> HorizonProfileShape:
 
 
 class ElevationRasterPatch:
-    """Grille MNT locale en mémoire permettant un lancer de rayons 3D ultra-rapide (< 1 ms / point)."""
+    """In-memory local DEM grid enabling ultra-fast 3D ray-casting (< 1 ms / point)."""
 
     def __init__(self, *, zoom: int, tx_min: int, ty_min: int, width: int, height: int, grid_m: list[float]) -> None:
         self.zoom = zoom
@@ -109,8 +109,8 @@ def compute_skyline_signature(
     max_range_m: float = 13500.0,
 ) -> dict[str, Any] | None:
     """
-    Lance 5 rayons d'horizon [-30°, -15°, 0°, +15°, +30°] autour de `heading_deg` et calcule
-    l'élévation angulaire maximale de la ligne de crête (avec courbure terrestre + hauteur caméra 2 m).
+    Cast 5 horizon rays [-30°, -15°, 0°, +15°, +30°] around `heading_deg` and compute
+    the maximum ridgeline elevation angle (accounting for Earth curvature + 2 m camera height).
     """
     z_obs = patch.sample_elevation_m(obs_lat, obs_lng)
     if z_obs is None:
@@ -121,7 +121,7 @@ def compute_skyline_signature(
     ray_angles: list[float] = []
     ridge_distances_km: list[float] = []
 
-    # Pas progressifs : précis près de l'observateur (200 m), plus espacés à grande distance (600 m)
+    # Progressive steps: fine near the observer (200 m), wider at long range (550 m)
     sample_dists: list[float] = [
         float(d) for d in (*range(200, 2600, 250), *range(2600, int(max_range_m) + 1, 550))
     ]
@@ -135,7 +135,7 @@ def compute_skyline_signature(
             z_t = patch.sample_elevation_m(rlat, rlng)
             if z_t is None:
                 continue
-            # Abaissement apparent dû à la courbure terrestre atténuée par réfraction atmosphérique standard (0.86)
+            # Apparent drop from Earth curvature attenuated by standard atmospheric refraction (0.86)
             curvature_drop = (dist_m * dist_m) / (2.0 * EARTH_RADIUS_M) * 0.86
             dz = (z_t - curvature_drop) - eye_z
             angle = math.degrees(math.atan2(dz, dist_m))
@@ -162,7 +162,7 @@ async def _download_elevation_patch(
     zoom: int = 11,
     user_agent: str = "OpenRaven-GEOINT/1.0",
 ) -> ElevationRasterPatch | None:
-    """Télécharge un bloc 3x3 de tuiles Terrarium (~45 km x 45 km au zoom 11) pour couvrir les rayons jusqu'à 14 km."""
+    """Download a 3x3 block of Terrarium tiles (~45 km x 45 km at zoom 11) to cover rays up to 14 km."""
     xf, yf = _latlng_to_tile_float(center_lat, center_lng, zoom)
     cx, cy = int(xf), int(yf)
     n_tiles = 2**zoom
@@ -229,8 +229,8 @@ async def match_horizon_on_dem(
     user_agent: str = "OpenRaven-GEOINT/1.0",
 ) -> dict[str, Any]:
     """
-    Évalue une grille de positions d'observation dans `search_radius_km` autour de `(center_lat, center_lng)`
-    et retourne les sous-secteurs où la silhouette d'horizon 3D réelle du MNT concorde avec l'image.
+    Evaluate a grid of observer positions within `search_radius_km` around `(center_lat, center_lng)`
+    and return the sub-sectors where the real 3D DEM horizon silhouette matches the image.
     """
     t0 = time.monotonic()
     radius_km = max(1.0, min(20.0, float(search_radius_km)))
@@ -238,7 +238,7 @@ async def match_horizon_on_dem(
     if patch is None:
         return {
             "available": False,
-            "error": "Tuiles MNT Terrarium inaccessibles.",
+            "error": "Terrarium DEM tiles unavailable.",
             "best_locations": [],
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }

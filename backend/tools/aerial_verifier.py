@@ -1,4 +1,4 @@
-"""Piste 1 : Assemblage d'orthophotos satellites Esri Zoom 18/19 centrées au pixel près & vérification aérienne Gemini."""
+"""Track 1: Pixel-centered Esri Zoom 18/19 satellite orthophoto stitching & Gemini aerial verification."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class _RawAerialVerificationOutput(BaseModel):
 
 
 def latlng_to_world_pixels(lat: float, lng: float, zoom: int) -> tuple[float, float]:
-    """Convertit (lat, lng) en coordonnées pixels Web Mercator continues au niveau `zoom`."""
+    """Convert (lat, lng) to continuous Web Mercator pixel coordinates at the given `zoom` level."""
     clamped_lat = max(-85.0511, min(85.0511, float(lat)))
     norm_lng = ((float(lng) + 180.0) % 360.0) / 360.0
     lat_rad = math.radians(clamped_lat)
@@ -49,10 +49,11 @@ def stitch_centered_orthophoto(
     zoom: int,
     crop_size: int = 560,
     road_azimuth_deg: float | None = None,
+    draw_overlay: bool = True,
 ) -> bytes | None:
     """
-    Assemble une mosaïque de tuiles 256x256 et découpe un carré `crop_size x crop_size`
-    dont le centre exact (crop_size/2, crop_size/2) correspond au sous-pixel près à (lat, lng).
+    Stitch a mosaic of 256x256 tiles and crop a `crop_size x crop_size` square
+    whose exact center (crop_size/2, crop_size/2) aligns to (lat, lng) at sub-pixel accuracy.
     """
     if not tiles_by_xy:
         return None
@@ -88,24 +89,25 @@ def stitch_centered_orthophoto(
     top = int(round(cy - half))
     cropped = canvas.crop((left, top, left + crop_size, top + crop_size))
 
-    # Ajoute un réticule périphérique non-occultant (le centre reste 100 % dégagé) + repère Nord
-    draw = ImageDraw.Draw(cropped)
-    mid = half
-    draw.ellipse((mid - 26, mid - 26, mid + 26, mid + 26), outline=(255, 255, 255), width=2)
-    draw.line((mid - 36, mid, mid - 28, mid), fill=(255, 255, 255), width=2)
-    draw.line((mid + 28, mid, mid + 36, mid), fill=(255, 255, 255), width=2)
-    draw.line((mid, mid - 36, mid, mid - 28), fill=(255, 255, 255), width=2)
-    draw.line((mid, mid + 28, mid, mid + 36), fill=(255, 255, 255), width=2)
+    if draw_overlay:
+        # Add a non-occluding peripheral reticle (only for UI / Gemini display, never for Sobel CV)
+        draw = ImageDraw.Draw(cropped)
+        mid = half
+        draw.ellipse((mid - 26, mid - 26, mid + 26, mid + 26), outline=(255, 255, 255), width=2)
+        draw.line((mid - 36, mid, mid - 28, mid), fill=(255, 255, 255), width=2)
+        draw.line((mid + 28, mid, mid + 36, mid), fill=(255, 255, 255), width=2)
+        draw.line((mid, mid - 36, mid, mid - 28), fill=(255, 255, 255), width=2)
+        draw.line((mid, mid + 28, mid, mid + 36), fill=(255, 255, 255), width=2)
 
-    if road_azimuth_deg is not None:
-        rad = math.radians(road_azimuth_deg)
-        dx = int(round(math.sin(rad) * 48))
-        dy = int(round(-math.cos(rad) * 48))
-        draw.line((mid + dx // 2, mid + dy // 2, mid + dx, mid + dy), fill=(220, 240, 255), width=2)
+        if road_azimuth_deg is not None:
+            rad = math.radians(road_azimuth_deg)
+            dx = int(round(math.sin(rad) * 48))
+            dy = int(round(-math.cos(rad) * 48))
+            draw.line((mid + dx // 2, mid + dy // 2, mid + dx, mid + dy), fill=(220, 240, 255), width=2)
 
-    # Indicateur Nord en haut à droite
-    draw.rectangle((crop_size - 48, 8, crop_size - 8, 34), fill=(0, 0, 0), outline=(200, 200, 210))
-    draw.text((crop_size - 38, 14), "N ^", fill=(245, 245, 250))
+        # North indicator in top-right corner
+        draw.rectangle((crop_size - 48, 8, crop_size - 8, 34), fill=(0, 0, 0), outline=(200, 200, 210))
+        draw.text((crop_size - 38, 14), "N ^", fill=(245, 245, 250))
 
     out = io.BytesIO()
     cropped.save(out, format="JPEG", quality=88)
@@ -119,8 +121,9 @@ async def fetch_centered_aerial_orthophoto(
     uncertainty_radius_m: float,
     http_client: httpx.AsyncClient,
     road_azimuth_deg: float | None = None,
+    draw_overlay: bool = True,
 ) -> tuple[bytes | None, int]:
-    """Télécharge en parallèle les tuiles Esri World Imagery nécessaires et retourne (jpeg_bytes, zoom)."""
+    """Download the required Esri World Imagery tiles in parallel and return (jpeg_bytes, zoom)."""
     zoom = 19 if uncertainty_radius_m <= 90.0 else 18
     wx, wy = latlng_to_world_pixels(lat, lng, zoom)
     half = 280
@@ -156,6 +159,7 @@ async def fetch_centered_aerial_orthophoto(
         zoom=zoom,
         crop_size=560,
         road_azimuth_deg=road_azimuth_deg,
+        draw_overlay=draw_overlay,
     )
     return stitched, zoom
 
@@ -167,9 +171,9 @@ async def verify_candidate_with_aerial_orthophoto(
     http_client: httpx.AsyncClient,
 ) -> tuple[StreetPhoto | None, int, list[str], list[str], str, str]:
     """
-    Lorsque l'imagerie street-level libre est absente (zones rurales / villages hors Panoramax),
-    compare la photo au sol avec l'orthophoto satellite HD centrée exactement sur (candidate.lat, candidate.lng).
-    Retourne (aerial_photo, score_0_85, matches, mismatches, notes, model_used).
+    When free street-level imagery is unavailable (rural areas / villages outside Panoramax coverage),
+    compare the ground photo against an HD satellite orthophoto centered exactly on (candidate.lat, candidate.lng).
+    Returns (aerial_photo, score_0_85, matches, mismatches, notes, model_used).
     """
     road_az = ctx.state.forensic_report.road_azimuth_deg if ctx.state.forensic_report else None
     env_type = ctx.state.forensic_report.environment_type if ctx.state.forensic_report else "unknown"
@@ -209,22 +213,22 @@ async def verify_candidate_with_aerial_orthophoto(
     )
 
     az_hint = (
-        f"Orientation estimée de la route au sol : ~{road_az:.0f}° (0°=Nord en haut de l'orthophoto, 90°=Est à droite)."
+        f"Estimated ground road orientation: ~{road_az:.0f}° (0°=North at the top of the orthophoto, 90°=East to the right)."
         if road_az is not None
-        else "Le Nord est strictement en haut de l'orthophoto (N ^)."
+        else "North is strictly at the top of the orthophoto (N ^)."
     )
     prompt = (
-        "VÉRIFICATION CROISÉE SOL ↔ SATELLITE ORTHOPHOTO HD :\n"
-        "IMAGE #0 = Photo cible prise au niveau du sol.\n"
-        f"IMAGE #1 = Orthophoto satellite centrée exactement sur le candidat '{candidate.name}' "
-        f"({candidate.lat:.5f}, {candidate.lng:.5f}, milieu attendu: {env_type}). {az_hint}\n\n"
-        "Vérifie objectivement la compatibilité géométrique vue du ciel :\n"
-        "1. Orientation et courbure de la route/rue au centre du cercle blanc.\n"
-        "2. Couleur et forme des toitures (tuiles terre cuite orangées, ardoise sombre, toit-terrasse plat, tôle).\n"
-        "3. Présence/absence de carrefour, rond-point, pont, voie ferrée, littoral ou bâtiments adjacents.\n"
-        "4. Densité végétale / agricole autour de la chaussée.\n"
-        "Score entre 0 et 85 max (0-30 = incompatible / mauvais endroit, 50-68 = compatible mais générique, "
-        "70-85 = forte concordance géométrique route + toitures + environnement)."
+        "GROUND ↔ HD SATELLITE ORTHOPHOTO CROSS-VERIFICATION:\n"
+        "IMAGE #0 = Target photo taken at ground level.\n"
+        f"IMAGE #1 = Satellite orthophoto centered exactly on candidate '{candidate.name}' "
+        f"({candidate.lat:.5f}, {candidate.lng:.5f}, expected environment: {env_type}). {az_hint}\n\n"
+        "Objectively verify geometric compatibility from above:\n"
+        "1. Road/street orientation and curvature at the center of the white circle.\n"
+        "2. Roof colors and shapes (orange terracotta tiles, dark slate, flat roof, metal sheeting).\n"
+        "3. Presence/absence of intersections, roundabouts, bridges, railways, coastline, or adjacent buildings.\n"
+        "4. Vegetation / agricultural density around the roadway.\n"
+        "Score between 0 and 85 max (0-30 = incompatible / wrong location, 50-68 = compatible but generic, "
+        "70-85 = strong geometric match across road + roofs + surroundings)."
     )
 
     contents: list[Any] = [
@@ -236,17 +240,17 @@ async def verify_candidate_with_aerial_orthophoto(
         contents=contents,
         response_schema=_RawAerialVerificationOutput,
         config=ctx.state.config,
-        role="fast",
-        thinking_level="low",
+        role="reasoning",
+        thinking_level=ctx.effective_thinking(ctx.state.config.thinking_level, minimum="low"),
         api_keys=ctx.api_keys,
         paid_api_key=ctx.paid_api_key,
         openrouter_api_keys=ctx.openrouter_api_keys,
-        timeout_override_s=ctx.call_timeout_seconds(floor_s=15.0, ceiling_s=32.0),
-        deadline_monotonic=ctx.sub_deadline(32.0, reserve_s=4.0, libre_max_s=40.0),
-        on_model_switch=None,
+        timeout_override_s=ctx.call_timeout_seconds(floor_s=15.0, ceiling_s=45.0),
+        deadline_monotonic=ctx.sub_deadline(45.0, reserve_s=4.0, libre_max_s=60.0),
+        on_model_switch=ctx.make_model_switch_callback("AerialVerifier"),
     )
     score = max(0, min(85, int(parsed.aerial_match_score)))
     matches = [m.strip() for m in parsed.matches if m.strip()]
     mismatches = [m.strip() for m in parsed.mismatches if m.strip()]
-    notes = f"[Vérification Orthophoto Zoom {zoom}] {parsed.aerial_notes.strip()}".strip()
+    notes = f"[Orthophoto Verification Zoom {zoom}] {parsed.aerial_notes.strip()}".strip()
     return aerial_photo, score, matches, mismatches, notes, model_used

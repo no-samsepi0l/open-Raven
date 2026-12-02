@@ -56,7 +56,7 @@ export function SpecificSearchOverlay({
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Ferme le menu déroulant si on clique à l'extérieur du panneau de recherche
+  // Close the dropdown when clicking outside the search panel
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
@@ -67,7 +67,7 @@ export function SpecificSearchOverlay({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, []);
 
-  // Autocomplétion temps réel (debounced 250 ms) avec annulation propre
+  // Real-time autocomplete (250 ms debounce) with clean request cancellation
   useEffect(() => {
     if (!specificSearchMode || status !== "idle") return;
     const trimmed = query.trim();
@@ -85,7 +85,7 @@ export function SpecificSearchOverlay({
     const timer = window.setTimeout(() => {
       void searchGeoAreas(trimmed, "all", controller.signal)
         .then((areas) => {
-          // Place en priorité les résultats correspondant à la granularité active (Région ou Ville)
+          // Prioritize results matching the active granularity (Region or City)
           const sorted = [...areas].sort((a, b) => {
             const aMatch = a.area_type === hoverScope ? 0 : 1;
             const bMatch = b.area_type === hoverScope ? 0 : 1;
@@ -96,7 +96,7 @@ export function SpecificSearchOverlay({
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
-          setSearchError("Recherche géographique momentanément indisponible.");
+          setSearchError("Geographic search is temporarily unavailable.");
         })
         .finally(() => {
           if (!controller.signal.aborted) {
@@ -111,7 +111,7 @@ export function SpecificSearchOverlay({
     };
   }, [query, hoverScope, specificSearchMode, status]);
 
-  // Pendant/après une enquête : affiche un simple badge discret si une zone spécifique a été verrouillée
+  // During/after an investigation: show a subtle badge if a specific area is locked
   if (status !== "idle") {
     if (!selectedArea) return null;
     return (
@@ -123,7 +123,7 @@ export function SpecificSearchOverlay({
             <MapIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
           )}
           <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
-            Recherche spécifique
+            Specific Search
           </span>
           <span className="text-zinc-600">·</span>
           <span className="font-medium text-white truncate max-w-[260px]">
@@ -139,7 +139,7 @@ export function SpecificSearchOverlay({
       ref={containerRef}
       className="pointer-events-none absolute left-1/2 top-3 z-30 flex w-[450px] max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5"
     >
-      {/* Switch principal : Recherche mondiale vs Recherche spécifique */}
+      {/* Main toggle: Global Search vs Specific Search */}
       <div className="pointer-events-auto inline-flex items-center gap-1 rounded-xl ocean-glass p-1 shadow-xl">
         <button
           type="button"
@@ -151,7 +151,7 @@ export function SpecificSearchOverlay({
           }`}
         >
           <Globe2 className="h-3.5 w-3.5" />
-          <span>Recherche mondiale</span>
+          <span>Global Search</span>
         </button>
 
         <button
@@ -167,7 +167,7 @@ export function SpecificSearchOverlay({
           }`}
         >
           <Crosshair className="h-3.5 w-3.5" />
-          <span>Recherche spécifique</span>
+          <span>Specific Search</span>
           {selectedArea && (
             <span className="ml-0.5 rounded bg-emerald-400/20 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300 max-w-[100px] truncate">
               {selectedArea.short_name}
@@ -176,11 +176,11 @@ export function SpecificSearchOverlay({
         </button>
       </div>
 
-      {/* Onglet de recherche incorporé lorsque "Recherche spécifique" est actif */}
+      {/* Embedded search bar shown when "Specific Search" is active */}
       {specificSearchMode && (
         <div className="pointer-events-auto w-full rounded-2xl ocean-glass border border-sky-400/25 p-2.5 text-zinc-100 shadow-2xl">
           <div className="flex items-center gap-2">
-            {/* Switch granulaire Région / Ville (pilote le survol carte ET le tri recherche) */}
+            {/* Region / City granularity switch (controls both map hover and search sorting) */}
             <div className="flex items-center rounded-lg border border-white/12 bg-black/55 p-0.5 shrink-0">
               <button
                 type="button"
@@ -190,10 +190,10 @@ export function SpecificSearchOverlay({
                     ? "bg-sky-500/25 text-sky-100 border border-sky-400/40"
                     : "text-zinc-400 hover:text-zinc-200 border border-transparent"
                 }`}
-                title="Survoler et surbriller les régions / pays sur la carte"
+                title="Hover and highlight regions / countries on the map"
               >
                 <MapIcon className="h-3 w-3" />
-                <span>Région</span>
+                <span>Region</span>
               </button>
               <button
                 type="button"
@@ -203,14 +203,14 @@ export function SpecificSearchOverlay({
                     ? "bg-sky-500/25 text-sky-100 border border-sky-400/40"
                     : "text-zinc-400 hover:text-zinc-200 border border-transparent"
                 }`}
-                title="Survoler et surbriller les villes sur la carte"
+                title="Hover and highlight cities on the map"
               >
                 <MapPin className="h-3 w-3" />
-                <span>Ville</span>
+                <span>City</span>
               </button>
             </div>
 
-            {/* Champ de recherche incorporé */}
+            {/* Embedded search input */}
             <div className="relative flex-1 min-w-0">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
               <input
@@ -237,8 +237,8 @@ export function SpecificSearchOverlay({
                 }}
                 placeholder={
                   hoverScope === "city"
-                    ? "Rechercher une ville (Lyon, Rome, Tokyo...)"
-                    : "Rechercher une région ou un pays (Bretagne, Toscane...)"
+                    ? "Search a city (Lyon, Rome, Tokyo...)"
+                    : "Search a region or country (Brittany, Tuscany...)"
                 }
                 className="w-full rounded-lg border border-white/12 bg-black/55 py-1.5 pl-8 pr-7 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-sky-400/55 focus:outline-none"
               />
@@ -254,7 +254,7 @@ export function SpecificSearchOverlay({
                     onPreviewArea(null);
                   }}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
-                  title="Effacer la recherche"
+                  title="Clear search"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -262,7 +262,7 @@ export function SpecificSearchOverlay({
             </div>
           </div>
 
-          {/* Liste des suggestions avec prévisualisation en surbrillance sur la carte au survol */}
+          {/* Suggestion list with highlighted map preview on hover */}
           {dropdownOpen && (results.length > 0 || searchError) && (
             <div
               className="mt-2 max-h-52 overflow-y-auto rounded-xl border border-white/10 bg-zinc-950/95 p-1 shadow-xl"
@@ -311,7 +311,7 @@ export function SpecificSearchOverlay({
                             : "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
                         }`}
                       >
-                        {area.area_type === "city" ? "Ville" : "Région"}
+                        {area.area_type === "city" ? "City" : "Region"}
                       </span>
                       {isSelected && <Check className="h-3.5 w-3.5 text-emerald-400" />}
                     </div>
@@ -321,7 +321,7 @@ export function SpecificSearchOverlay({
             </div>
           )}
 
-          {/* Bandeau d'état : zone verrouillée OU survol carte en direct */}
+          {/* Status bar: locked area OR live map hover */}
           <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2 text-[10px]">
             {selectedArea ? (
               <>
@@ -329,7 +329,7 @@ export function SpecificSearchOverlay({
                   <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
                   <span className="font-semibold truncate">{selectedArea.label}</span>
                   <span className="font-mono text-[9px] text-emerald-300/80 shrink-0">
-                    ({selectedArea.area_type === "city" ? "Ville" : "Région"} ·{" "}
+                    ({selectedArea.area_type === "city" ? "City" : "Region"} ·{" "}
                     {formatAreaRadius(selectedArea.radius_m)})
                   </span>
                 </div>
@@ -340,10 +340,10 @@ export function SpecificSearchOverlay({
                     setQuery("");
                   }}
                   className="flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-white/12 hover:text-white cursor-pointer shrink-0"
-                  title="Effacer la zone sélectionnée"
+                  title="Clear selected area"
                 >
                   <X className="h-2.5 w-2.5" />
-                  <span>Effacer</span>
+                  <span>Clear</span>
                 </button>
               </>
             ) : hoveredArea ? (
@@ -351,11 +351,11 @@ export function SpecificSearchOverlay({
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span className="h-2 w-2 rounded-full bg-sky-400 shrink-0 animate-pulse" />
                   <span className="truncate">
-                    Survol : <strong className="text-white">{hoveredArea.label}</strong>
+                    Hover: <strong className="text-white">{hoveredArea.label}</strong>
                   </span>
                 </div>
                 <span className="font-mono text-[9px] text-sky-300/90 shrink-0">
-                  Cliquer pour cibler
+                  Click to select
                 </span>
               </div>
             ) : hoverPendingLabel || isResolvingHover ? (
@@ -363,17 +363,17 @@ export function SpecificSearchOverlay({
                 <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                 <span className="truncate">
                   {hoverPendingLabel
-                    ? `Contour de ${hoverPendingLabel}...`
-                    : `Identification de la ${hoverScope === "city" ? "ville" : "région"}...`}
+                    ? `Loading boundary for ${hoverPendingLabel}...`
+                    : `Identifying ${hoverScope === "city" ? "city" : "region"}...`}
                 </span>
               </div>
             ) : (
               <div className="text-zinc-400">
-                Survole une{" "}
+                Hover over a{" "}
                 <span className="text-zinc-200">
-                  {hoverScope === "city" ? "ville" : "région / zone"}
+                  {hoverScope === "city" ? "city" : "region / area"}
                 </span>{" "}
-                sur la carte pour la faire surbriller, puis clique pour la sélectionner.
+                on the map to highlight it, then click to select.
               </div>
             )}
           </div>

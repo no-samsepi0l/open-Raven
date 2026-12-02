@@ -1,4 +1,4 @@
-"""Tests Phase 2 : Panoramax, Mapillary, Wikimedia, Agrégateur 50m->150m, Overpass, Vérification visuelle & boucle critique."""
+"""Phase 2 tests: Panoramax, Mapillary, Wikimedia, 50m->150m aggregator, Overpass, visual verification & critique loop."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def test_panoramax_stac_parsing_and_radius_filter() -> None:
                 },
             },
             {
-                # Trop loin (~2.2 km) -> doit être filtré
+                # Too far (~2.2 km) -> must be filtered out
                 "type": "Feature",
                 "id": "far-away-id",
                 "geometry": {"type": "Point", "coordinates": [12.52, 41.89]},
@@ -87,7 +87,7 @@ def test_mapillary_optional_token_and_bbox_clamping() -> None:
     enabled = MapillaryProvider(access_token="MLY|test-token")
     assert enabled.is_available() is True
 
-    # Contrainte stricte API Mapillary v4 : bbox < 0.01° de côté même si rayon élevé
+    # Strict Mapillary v4 API constraint: bbox side < 0.01° even for large radius
     min_lng, min_lat, max_lng, max_lat = MapillaryProvider.build_clamped_bbox(48.8566, 2.3522, radius_m=2000)
     assert (max_lat - min_lat) < 0.01
     assert (max_lng - min_lng) < 0.01
@@ -225,11 +225,12 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
         "osm_road_geometry_search",
         "dem_horizon_search",
         "osm_regional_brand_search",
+        "zoom_inspect_image",
     }
 
-    # Vérifie la validité stricte dans types.Tool du SDK google-genai
+    # Verify strict validity in google-genai SDK types.Tool
     tool_obj = types.Tool(function_declarations=bundle.declarations)
-    assert len(tool_obj.function_declarations or []) == 11
+    assert len(tool_obj.function_declarations or []) == 12
 
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -245,7 +246,7 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
 
 @pytest.mark.asyncio
 async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2(monkeypatch) -> None:
-    """Vérifie la boucle critique : score < 80% au cycle 1 -> cycle_refined -> score >= 80% au cycle 2 + proxy photo."""
+    """Verify critique loop: score < 80% in cycle 1 -> cycle_refined -> score >= 80% in cycle 2 + photo proxy."""
     sample_jpeg = _make_sample_jpeg()
     prepared = prepare_investigation_image(sample_jpeg)
     settings = Settings(GEMINI_API_KEY="test-key", MAX_CYCLES=2, MAX_CANDIDATES=1)
@@ -259,7 +260,7 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
         gemini_jpeg_bytes=prepared.gemini_jpeg_bytes,
     )
 
-    # Intercepte le téléchargement HTTP de la photo de rue avec des octets JPEG réels
+    # Intercept HTTP download of the street photo with real JPEG bytes
     async def _fake_get(self, url, *args, **kwargs):
         return httpx.Response(
             200,
@@ -302,19 +303,19 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
 
             if name == "_RawForensicOutput":
                 data = {
-                    "summary": "Façade italienne avec enseigne GYD sport n°45.",
+                    "summary": "Italian facade with GYD sport No. 45 sign.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["italien"],
+                    "detected_languages": ["Italian"],
                     "ocr_strings": ["GYD sport", "45"],
-                    "initial_region_hints": ["Rome, Italie"],
+                    "initial_region_hints": ["Rome, Italy"],
                     "clues": [
                         {
                             "category": "business_sign",
                             "label": "GYD sport",
-                            "description": "Enseigne magasin de sport",
+                            "description": "Sports store sign",
                             "ocr_text": "GYD sport",
-                            "geo_implication": "Commerce à Rome",
+                            "geo_implication": "Business in Rome",
                             "confidence": 0.95,
                             "bbox_2d": [700, 500, 850, 820],
                         }
@@ -323,13 +324,13 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
             elif name == "_RawHypothesesOutput":
                 data = {
                     "funnel_zones": [
-                        {"level": "country", "label": "Italie", "center_lat": 41.9, "center_lng": 12.5, "radius_km": 400},
-                        {"level": "street", "label": "Rue candidate", "center_lat": 41.88, "center_lng": 12.49, "radius_km": 0.1},
+                        {"level": "country", "label": "Italy", "center_lat": 41.9, "center_lng": 12.5, "radius_km": 400},
+                        {"level": "street", "label": "Candidate street", "center_lat": 41.88, "center_lng": 12.49, "radius_km": 0.1},
                     ],
                     "candidates": [
                         {
-                            "name": "GYD sport — Rue candidate 45",
-                            "country": "Italie",
+                            "name": "GYD sport — Candidate Street 45",
+                            "country": "Italy",
                             "city": "Rome",
                             "street_hint": "Via Test 45",
                             "lat": 41.88,
@@ -349,15 +350,15 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
                 data = {
                     "best_photo_id": "pano_test_01",
                     "visual_match_score": score,
-                    "matches": ["Façade cortina identique"] if score >= 80 else [],
-                    "mismatches": ["Numéro non concordant"] if score < 80 else [],
-                    "geometric_notes": "Comparaison géométrique test",
+                    "matches": ["Matching cortina brick facade"] if score >= 80 else [],
+                    "mismatches": ["Street number does not match"] if score < 80 else [],
+                    "geometric_notes": "Geometric comparison test",
                 }
             elif name == "_RawCritiqueOutput":
                 data = {
-                    "rejected_candidates": ["GYD sport — Rue candidate 45"],
-                    "failure_reasons": ["Score 45/100 : façade différente"],
-                    "refinement_directives": ["Chercher un autre arrondissement romain"],
+                    "rejected_candidates": ["GYD sport — Candidate Street 45"],
+                    "failure_reasons": ["Score 45/100: different facade"],
+                    "refinement_directives": ["Search another Roman district"],
                 }
             elif name == "_RawFinalVerdictOutput":
                 data = {
@@ -366,12 +367,12 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
                     "lng": 12.49,
                     "estimated_error_m": 15.0,
                     "confidence_score": 92,
-                    "location_label": "Via Test 45, Rome, Italie",
-                    "country": "Italie",
+                    "location_label": "Via Test 45, Rome, Italy",
+                    "country": "Italy",
                     "city": "Rome",
                     "address_or_street": "Via Test 45",
-                    "summary": "Confirmation visuelle street-level au cycle 2.",
-                    "key_evidence": ["Correspondance Panoramax 91/100"],
+                    "summary": "Street-level visual confirmation in cycle 2.",
+                    "key_evidence": ["Panoramax match 91/100"],
                     "caveats": [],
                 }
             else:
@@ -402,7 +403,7 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
     assert state.verdict.best_evidence_photo is not None
     assert state.verdict.best_evidence_photo.proxy_url == f"/api/investigations/{state.investigation_id}/photos/pano_test_01"
 
-    # Vérifie que la photo est bien servie localement par le proxy sécurisé
+    # Verify that the photo is served locally by the secure proxy
     resolved_photo = store.resolve_photo(state.investigation_id, "pano_test_01")
     assert resolved_photo is not None
 
@@ -415,19 +416,19 @@ async def test_verifier_and_orchestrator_critical_loop_under_80_triggers_cycle_2
 def test_phase25_contact_sheet_multi_angle_wikimedia_indoor_and_antispam() -> None:
     from backend.tools.image_utils import build_contact_sheet, extract_multi_angle_views
 
-    # 1. Panorama 360° (2:1) -> extrait 2 vues latérales (gauche / droite)
+    # 1. 360° panorama (2:1) -> extract 4 rectilinear perspective views (ahead, right, behind, left)
     pano_bytes = _make_sample_jpeg(1000, 500)
     views = extract_multi_angle_views(pano_bytes, pano_heading_deg=90.0)
-    assert len(views) == 2
-    assert {tag for tag, _ in views} == {"facade_gauche", "facade_droite"}
+    assert len(views) == 4
+    assert {tag for tag, _ in views} == {"road_ahead", "facade_right", "road_behind", "facade_left"}
 
-    # 2. Planche-contact 4 tuiles -> JPEG valide composite
+    # 2. 4-tile contact sheet -> valid composite JPEG
     sheet = build_contact_sheet([(f"v{i}", _make_sample_jpeg(320, 240)) for i in range(4)])
     with Image.open(io.BytesIO(sheet)) as sheet_img:
         assert sheet_img.width > 900
         assert sheet_img.height > 600
 
-    # 3. Wikimedia rejette les photos d'intérieur (plafond / chapelle / fresque)
+    # 3. Wikimedia rejects indoor photos (ceiling / chapel / fresco)
     indoor_payload = {
         "query": {
             "pages": {
@@ -444,7 +445,7 @@ def test_phase25_contact_sheet_multi_angle_wikimedia_indoor_and_antispam() -> No
         indoor_payload, center_lat=41.886, center_lng=12.515, radius_m=50
     ) == []
 
-    # 4. Anti-spam model_switched : ne ré-émet pas si active_reasoning_model == to_model
+    # 4. Anti-spam model_switched: does not re-emit if active_reasoning_model == to_model
     settings = Settings(GEMINI_API_KEY="test-key")
     store = SessionStore(ttl_seconds=600)
     prep = prepare_investigation_image(_make_sample_jpeg())
@@ -495,23 +496,23 @@ async def test_phase25_anti_centroid_skips_city_wide_candidate() -> None:
         id="c1_cand_03",
         rank=3,
         cycle=1,
-        name="Milan (centre)",
-        country="Italie",
+        name="Milan (center)",
+        country="Italy",
         lat=45.4642,
         lng=9.19,
         uncertainty_radius_m=5000.0,
         prior_confidence=0.2,
-        rationale="Ville générique",
+        rationale="Generic city",
     )
     res = await StreetImageryVerifierAgent().run(ctx, [city_centroid])
     assert len(res) == 1
     assert res[0].street_coverage_found is False
-    assert "centroïde" in (res[0].satellite_fallback_note or "").lower()
+    assert "centroid" in (res[0].satellite_fallback_note or "").lower()
 
 
 @pytest.mark.asyncio
 async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
-    """Vérifie que la Passe 2 HD 6 zones s'exécute dès >=640px, enrichit l'OCR existant et ajoute tous les micro-indices sans doublon."""
+    """Verify that HD Pass 2 (6 zones) runs at >=640px, enriches existing OCR, and adds all micro-clues without duplicates."""
     import io
     from types import SimpleNamespace
     from PIL import Image
@@ -531,38 +532,38 @@ async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
             seen_schemas.append(sname)
             if sname == "_RawForensicOutput":
                 payload = {
-                    "summary": "Ruelle dense taïwanaise.",
+                    "summary": "Dense Taiwanese alley.",
                     "environment_type": "urban",
                     "urban_scale": "secondary_regional_city",
                     "plausible_secondary_cities": ["Banqiao", "Zhonghe", "Taichung"],
                     "franchise_or_chain_brands": [],
                     "driving_side": "right",
-                    "detected_languages": ["chinois traditionnel"],
+                    "detected_languages": ["Traditional Chinese"],
                     "ocr_strings": ["停"],
-                    "initial_region_hints": ["Taïwan"],
+                    "initial_region_hints": ["Taiwan"],
                     "clues": [
                         {
                             "category": "business_sign",
-                            "label": "Enseigne verticale herboristerie",
-                            "description": "Panneau vertical blanc délavé",
+                            "label": "Vertical herbal medicine shop sign",
+                            "description": "Faded white vertical signboard",
                             "ocr_text": "蔘藥行",
-                            "geo_implication": "Taïwan",
+                            "geo_implication": "Taiwan",
                             "confidence": 0.72,
                             "bbox_2d": [0, 470, 315, 550],
                             "regional_zones": [
-                                {"label": "Nord Taïwan", "center_lat": 25.02, "center_lng": 121.48, "radius_km": 45.0, "specificity_weight": 0.85}
+                                {"label": "Northern Taiwan", "center_lat": 25.02, "center_lng": 121.48, "radius_km": 45.0, "specificity_weight": 0.85}
                             ],
                         },
                         {
                             "category": "road_marking",
-                            "label": "Caractère 停 au sol",
-                            "description": "Marquage stop taïwanais",
+                            "label": "Painted 停 character on pavement",
+                            "description": "Taiwanese stop road marking",
                             "ocr_text": "停",
-                            "geo_implication": "Taïwan",
+                            "geo_implication": "Taiwan",
                             "confidence": 0.96,
                             "bbox_2d": [750, 590, 930, 685],
                             "regional_zones": [
-                                {"label": "Taïwan", "center_lat": 24.15, "center_lng": 120.68, "radius_km": 180.0, "specificity_weight": 0.8}
+                                {"label": "Taiwan", "center_lat": 24.15, "center_lng": 120.68, "radius_km": 180.0, "specificity_weight": 0.8}
                             ],
                         },
                     ],
@@ -571,50 +572,50 @@ async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
                 payload = {
                     "clue_ocr_updates": [{"clue_id": "clue_01", "ocr_text": "元益蔘藥行"}],
                     "refined_ocr_strings": ["傷科", "傳統整復推拿"],
-                    "micro_details": ["Reflet banderole violette dans vitrine gauche"],
+                    "micro_details": ["Purple banner reflection in left shop window"],
                     "additional_clues": [
-                        # Doublon recouvrant clue_02 -> doit être dédupliqué
+                        # Duplicate overlapping clue_02 -> must be deduplicated
                         {
                             "category": "road_marking",
-                            "label": "Caractère 停 au sol",
-                            "description": "Doublon test",
+                            "label": "Painted 停 character on pavement",
+                            "description": "Duplicate test",
                             "ocr_text": "停",
-                            "geo_implication": "Taïwan",
+                            "geo_implication": "Taiwan",
                             "confidence": 0.9,
                             "bbox_2d": [755, 592, 928, 682],
                         },
-                        # Nouveaux micro-indices distincts -> doivent tous être ajoutés !
+                        # Distinct new micro-clues -> all must be added!
                         {
                             "category": "business_sign",
-                            "label": "Enseigne jaune 傷科 (lecture D->G)",
-                            "description": "Panneau jaune traumatologie traditionnelle",
+                            "label": "Yellow 傷科 sign (read R->L)",
+                            "description": "Yellow traditional bone-setting clinic sign",
                             "ocr_text": "傷科",
-                            "geo_implication": "Clinique traditionnelle taïwanaise",
+                            "geo_implication": "Traditional Taiwanese clinic",
                             "confidence": 0.91,
                             "bbox_2d": [350, 515, 425, 605],
                         },
                         {
                             "category": "reflection_interior",
-                            "label": "Reflet vitrine banderole violette",
-                            "description": "Banderole reflétée en miroir dans la vitre gauche",
+                            "label": "Window reflection of purple banner",
+                            "description": "Banner mirrored in the left shop window",
                             "ocr_text": "傳統整復推拿",
-                            "geo_implication": "Commerce situé derrière la caméra",
+                            "geo_implication": "Business located behind the camera",
                             "confidence": 0.82,
                             "bbox_2d": [485, 305, 665, 342],
                         },
                         {
                             "category": "street_furniture",
-                            "label": "Miroirs convexes jumeaux sur poteau rouge/blanc",
-                            "description": "Double miroir de sortie de ruelle",
-                            "geo_implication": "Voirie urbaine taïwanaise",
+                            "label": "Twin convex mirrors on red/white pole",
+                            "description": "Dual alley-exit traffic mirror",
+                            "geo_implication": "Taiwanese urban street infrastructure",
                             "confidence": 0.89,
                             "bbox_2d": [515, 612, 622, 650],
                         },
                         {
                             "category": "drainage_curb",
-                            "label": "Lignes rouges 紅線 et grilles d'égout",
-                            "description": "Bordures rouges continues + dalles béton perforées",
-                            "geo_implication": "Réglementation stationnement Taïwan",
+                            "label": "Red lines 紅線 and storm drain grates",
+                            "description": "Solid red curbs + perforated concrete slabs",
+                            "geo_implication": "Taiwan parking regulations",
                             "confidence": 0.94,
                             "bbox_2d": [685, 485, 995, 765],
                         },
@@ -649,14 +650,14 @@ async def test_forensic_two_pass_micro_sweep_merges_and_dedupes_clues() -> None:
 
 @pytest.mark.asyncio
 async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() -> None:
-    """Vérifie le calibrage des rayons 3 cycles (Région/Ville -> Quartier -> Rue) et le respect strict du budget temps."""
+    """Verify 3-cycle radius calibration (Region/City -> District -> Street) and strict time-budget enforcement."""
     import asyncio
     import time
     from types import SimpleNamespace
     from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
     from backend.core.gemini_client import GeminiBudgetExceededError
 
-    # 1. Cycle 1 (Région / Ville) : empêche les faux rayons minuscules de 200 m au Cycle 1
+    # 1. Cycle 1 (Region / City): prevents tiny false 200 m radii in Cycle 1
     c1_city = GeoHypothesizerAgent._calibrate_stage_radius(
         raw_radius_m=200.0,
         stage="region_city",
@@ -681,7 +682,7 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
     )
     assert 25000.0 <= c1_rural <= 140000.0
 
-    # 2. Cycle 2 (Quartier / Sous-zone) : encadre le quartier (800 m - 4500 m)
+    # 2. Cycle 2 (District / Sub-zone): frames the district (800 m - 4500 m)
     c2_district = GeoHypothesizerAgent._calibrate_stage_radius(
         raw_radius_m=150.0,
         stage="district",
@@ -694,7 +695,7 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
     )
     assert 800.0 <= c2_district <= 4500.0
 
-    # 3. Cycle 3 (Route / Rue exacte) : autorise la précision fine (15 m - 600 m)
+    # 3. Cycle 3 (Exact Road / Street): allows fine precision (15 m - 600 m)
     c3_street = GeoHypothesizerAgent._calibrate_stage_radius(
         raw_radius_m=35.0,
         stage="street",
@@ -707,7 +708,7 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
     )
     assert c3_street == 35.0
 
-    # 4. Respect strict de deadline_monotonic sur GeminiGateway (refus de dormir 30s sur 429 si le budget est écoulé)
+    # 4. Strict deadline_monotonic enforcement on GeminiGateway (refuses to sleep 30s on 429 if budget is exhausted)
     class _RateLimitedModels:
         async def generate_content(self, *, model: str, contents, config):
             raise RuntimeError("429 RESOURCE_EXHAUSTED retryDelay: 45s")
@@ -727,9 +728,9 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
             deadline_monotonic=time.monotonic() + 4.0,
         )
     elapsed = time.monotonic() - t0
-    assert elapsed < 2.0, f"Le garde-fou deadline aurait dû couper immédiatement, pas en {elapsed:.2f}s"
+    assert elapsed < 2.0, f"Deadline safeguard should have aborted immediately, not in {elapsed:.2f}s"
 
-    # 5. Vérifie qu'un slot 0 trop lent NE PEUT PAS affamer le slot 1 rapide sous deadline_monotonic !
+    # 5. Verify that a slow slot 0 CANNOT starve a fast slot 1 under deadline_monotonic!
     calls_made: list[str] = []
 
     class _SlowPrimaryFastFallbackModels:
@@ -754,22 +755,22 @@ async def test_three_cycle_radius_calibration_and_strict_deadline_enforcement() 
     relay_elapsed = time.monotonic() - t1
     assert len(calls_made) == 2
     assert used_model == settings.resolve_model_config().fallback_model
-    assert relay_elapsed < 8.0, f"Le relais rapide aurait dû prendre la main à ~52% du budget, pas {relay_elapsed:.2f}s"
+    assert relay_elapsed < 8.0, f"Fast fallback relay should have taken over at ~52% of budget, not {relay_elapsed:.2f}s"
     assert resp.text == '{"ok": true}'
 
 
 def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
-    """Vérifie le diagramme de Venn Cycle 2 : 3 ellipses orientées -> zones violettes, recouvrements verts et noyau rouge exactement centré sur leur intersection."""
+    """Verify Cycle 2 Venn diagram: 3 oriented ellipses -> purple zones, green overlaps, and red core centered exactly on their intersection."""
     from backend.providers.base import haversine_m
     from backend.schemas.investigation import ElementEllipseLobe, ElementSpatialFootprint
     from backend.tools.spatial_intersection import compute_cycle2_grid_intersection
 
-    # Point d'intersection réel visé : (48.55, 7.65) à l'intérieur d'un cercle Cycle 1 de 20 km centré sur (48.58, 7.75)
+    # Target true intersection point: (48.55, 7.65) inside a 20 km Cycle 1 circle centered at (48.58, 7.75)
     elements = [
         ElementSpatialFootprint(
             index=1,
             clue_id="clue_01",
-            label="Corridor architectural Nord-Sud",
+            label="North-South architectural corridor",
             category="architecture",
             specificity_weight=0.9,
             lobes=[
@@ -785,7 +786,7 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
         ElementSpatialFootprint(
             index=2,
             clue_id="clue_02",
-            label="Coteaux viticoles diagonaux NE-SO",
+            label="NE-SW diagonal vineyard hillsides",
             category="vegetation",
             specificity_weight=0.85,
             lobes=[
@@ -801,7 +802,7 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
         ElementSpatialFootprint(
             index=3,
             clue_id="clue_03",
-            label="Axe routier / vallon NO-SE",
+            label="NW-SE road corridor / valley",
             category="topography",
             specificity_weight=0.88,
             lobes=[
@@ -832,9 +833,9 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
 
     peak1 = overlay.peaks[0]
     assert peak1.matched_clues_count == 3
-    # Le centroïde du noyau rouge doit pointer à moins de 3 km du croisement géométrique exact (48.55, 7.65)
+    # The red core centroid must point within 3 km of the exact geometric crossing (48.55, 7.65)
     err_km = haversine_m(peak1.center_lat, peak1.center_lng, 48.55, 7.65) / 1000.0
-    assert err_km < 3.0, f"Le noyau rouge est trop éloigné du croisement exact : {err_km:.2f} km"
+    assert err_km < 3.0, f"Red core is too far from the exact intersection: {err_km:.2f} km"
 
     kinds = [f["properties"]["kind"] for f in overlay.geojson["features"]]
     assert "parent_boundary" in kinds
@@ -843,8 +844,8 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
     assert "partial_overlap" in kinds
     assert "core_intersection" in kinds
 
-    # Preuve géométrique anti-régression (Sutherland-Hodgman) :
-    # CHAQUE sommet du noyau exact doit épouser les courbes elliptiques (norm_dist <= 1.01 sur TOUTES les ellipses, zéro débordement !)
+    # Anti-regression geometric proof (Sutherland-Hodgman):
+    # EVERY vertex of the exact core must follow the elliptical curves (norm_dist <= 1.01 on ALL ellipses, zero overshoot!)
     import math
     from backend.tools.spatial_intersection import _ellipse_norm_dist
 
@@ -854,13 +855,13 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
     core_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "core_intersection"]
     assert len(core_feats) == 1
     core_ring = core_feats[0]["geometry"]["coordinates"][0]
-    assert len(core_ring) >= 12, f"Le polygone d'intersection doit être lisse et courbe, pas facetté ({len(core_ring)} sommets)"
+    assert len(core_ring) >= 12, f"Intersection polygon must be smooth and curved, not coarse ({len(core_ring)} vertices)"
     for lng, lat in core_ring:
         for el in elements:
             d = _ellipse_norm_dist(lat, lng, el.lobes[0], km_lat, km_lng)
-            assert d <= 1.01, f"Débordement hors ellipse {el.index} sur le noyau exact : norm_dist={d:.4f}"
+            assert d <= 1.01, f"Overshoot outside ellipse {el.index} on exact core: norm_dist={d:.4f}"
 
-    # CHAQUE lentille de recouvrement partiel doit aussi être exactement contenue dans >= 2 ellipses
+    # EVERY partial-overlap lens must also be strictly contained inside >= 2 ellipses
     partial_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "partial_overlap"]
     assert len(partial_feats) >= 1
     for pfeat in partial_feats:
@@ -870,14 +871,14 @@ def test_cycle2_venn_grid_intersection_isolates_exact_red_core() -> None:
             inside_count = sum(
                 1 for el in elements if _ellipse_norm_dist(lat, lng, el.lobes[0], km_lat, km_lng) <= 1.01
             )
-            assert inside_count >= 2, f"Un sommet d'une lentille partielle déborde hors des ellipses ({inside_count} ellipses)"
+            assert inside_count >= 2, f"A vertex of a partial lens overshoots outside ellipses ({inside_count} ellipses)"
 
-    # CHAQUE étiquette périmétrique façon GeoSpy Raven doit reposer exactement sur le bord de son ellipse
+    # EVERY GeoSpy Raven-style perimeter label must lie right on its ellipse boundary
     label_feats = [f for f in overlay.geojson["features"] if f["properties"]["kind"] == "element_label"]
     for idx, lfeat in enumerate(label_feats):
         lng, lat = lfeat["geometry"]["coordinates"]
         d_edge = _ellipse_norm_dist(lat, lng, elements[idx].lobes[0], km_lat, km_lng)
-        assert 0.98 <= d_edge <= 1.02, f"Le point d'étiquette #{idx + 1} n'est pas sur le périmètre de son ellipse (d={d_edge:.4f})"
+        assert 0.98 <= d_edge <= 1.02, f"Label point #{idx + 1} is not on its ellipse perimeter (d={d_edge:.4f})"
         short_lbl = str(lfeat["properties"].get("short_label") or "")
         assert short_lbl and short_lbl == short_lbl.upper()
 

@@ -1,1 +1,1 @@
-"""Infrastructure cœur Open-Raven (config, modèles, rate-limiting, GeminiGateway, SSE, sessions)."""
+"""Open-Raven core infrastructure (config, models, rate limiting, GeminiGateway, SSE, sessions)."""

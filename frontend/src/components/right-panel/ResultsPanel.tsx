@@ -35,7 +35,7 @@ interface ResultsPanelProps {
 
 const THINKING_OPTIONS: ThinkingLevel[] = ["low", "medium", "high", "xhigh"];
 const BUDGET_OPTIONS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: "Libre" },
+  { value: null, label: "No limit" },
   { value: 30, label: "30s" },
   { value: 60, label: "1m" },
   { value: 120, label: "2m" },
@@ -60,7 +60,7 @@ export function ResultsPanel({
   const [thinking, setThinking] = useState<ThinkingLevel>(defaultThinking === "low" ? "high" : defaultThinking);
   const [timeBudget, setTimeBudget] = useState<number | null>(defaultTimeBudget);
 
-  // Déduit automatiquement le palier suivant (Ville -> Quartier -> Rue exacte)
+  // Automatically infer the next drill-down stage (City -> District -> Exact street)
   useEffect(() => {
     if (!verdict) return;
     setTargetStage(verdict.estimated_error_m > 1200 ? "district" : "street");
@@ -89,10 +89,10 @@ export function ResultsPanel({
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-zinc-500">
         <Crosshair className="mb-2.5 h-8 w-8 text-zinc-800" />
-        <p className="text-xs font-medium text-zinc-400">Aucun résultat pour l&apos;instant</p>
+        <p className="text-xs font-medium text-zinc-400">No results yet</p>
         <p className="mt-1 text-[11px] text-zinc-600 max-w-[260px]">
-          Les coordonnées estimées, le classement des 3 candidats et les options d&apos;approfondissement
-          (Ville → Quartier → Rue exacte) apparaîtront ici clairement.
+          Estimated coordinates, ranked top-3 candidates, and drill-down options
+          (City → District → Exact street) will appear clearly here.
         </p>
       </div>
     );
@@ -111,7 +111,7 @@ export function ResultsPanel({
     const label =
       focusCand
         ? [focusCand.street_hint, focusCand.name, focusCand.city, focusCand.country].filter(Boolean).join(", ")
-        : verdict?.location_label || "Zone sélectionnée";
+        : verdict?.location_label || "Selected area";
     if (lat === undefined || lng === undefined) return;
 
     const radiusM =
@@ -140,10 +140,10 @@ export function ResultsPanel({
 
   return (
     <div className="flex-1 overflow-y-auto p-3 space-y-3">
-      {/* 1. VERDICT CLAIR & HIÉRARCHISÉ */}
+      {/* 1. CLEAR & HIERARCHICAL VERDICT */}
       {verdict && (
         <div className="rounded-xl border border-white/10 bg-black p-3.5 space-y-3">
-          {/* Fil d'Ariane Pays -> Ville -> Rue */}
+          {/* Country -> City -> Street breadcrumb */}
           <div className="flex flex-wrap items-center gap-1 font-mono text-[10px] text-zinc-500">
             <span className="text-zinc-300">{verdict.country}</span>
             {verdict.region && (
@@ -180,23 +180,23 @@ export function ResultsPanel({
             </div>
           </div>
 
-          {/* 3 indicateurs lisibles côte à côte */}
+          {/* 3 side-by-side key metrics */}
           <div className="grid grid-cols-3 gap-1.5 font-mono">
             <div className={`rounded-lg border px-2 py-1.5 text-center ${confColor(verdict.confidence_score)}`}>
-              <div className="text-[9px] uppercase opacity-75">Confiance</div>
+              <div className="text-[9px] uppercase opacity-75">Confidence</div>
               <div className="text-sm font-bold">{verdict.confidence_score}%</div>
             </div>
             <div className={`rounded-lg border px-2 py-1.5 text-center ${confColor(verdict.visual_match_score)}`}>
-              <div className="text-[9px] uppercase opacity-75">Visuel</div>
+              <div className="text-[9px] uppercase opacity-75">Visual</div>
               <div className="text-sm font-bold">{verdict.visual_match_score}/100</div>
             </div>
             <div className="rounded-lg border border-white/10 bg-[#08080a] px-2 py-1.5 text-center text-zinc-200">
-              <div className="text-[9px] uppercase text-zinc-500">Précision</div>
+              <div className="text-[9px] uppercase text-zinc-500">Accuracy</div>
               <div className="text-sm font-bold">±{Math.round(verdict.estimated_error_m)}m</div>
             </div>
           </div>
 
-          {/* Coordonnées copiables */}
+          {/* Copyable coordinates */}
           <div className="flex items-center justify-between rounded-lg border border-white/8 bg-[#08080a] px-2.5 py-1.5 font-mono text-[11px]">
             <span className="text-zinc-200">
               {verdict.lat.toFixed(6)}, {verdict.lng.toFixed(6)}
@@ -207,7 +207,7 @@ export function ResultsPanel({
               className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-zinc-400 hover:bg-white/10 hover:text-emerald-400 cursor-pointer"
             >
               {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              <span>{copied ? "Copié" : "Copier"}</span>
+              <span>{copied ? "Copied" : "Copy"}</span>
             </button>
           </div>
 
@@ -226,25 +226,25 @@ export function ResultsPanel({
         </div>
       )}
 
-      {/* 2. PANNEAU POST-RÉSULTAT : APPROFONDIR DANS UNE RÉGION (VILLE -> QUARTIER -> RUE EXACTE) */}
+      {/* 2. POST-RESULT PANEL: DRILL DOWN INTO A REGION (CITY -> DISTRICT -> EXACT STREET) */}
       {verdict && (
         <div className="rounded-xl border border-orange-500/35 bg-[#080605] p-3.5 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-orange-400">
               <Navigation className="h-3.5 w-3.5" />
-              <span>Continuer &amp; Affiner cette zone</span>
+              <span>Continue &amp; Refine This Area</span>
             </div>
-            <span className="font-mono text-[9px] text-zinc-500">Contexte conservé</span>
+            <span className="font-mono text-[9px] text-zinc-500">Context preserved</span>
           </div>
 
           <div className="rounded-md border border-white/8 bg-black px-2.5 py-1.5 text-[11px]">
-            <span className="text-zinc-500">Zone ciblée : </span>
+            <span className="text-zinc-500">Target area: </span>
             <span className="font-medium text-zinc-100">
               {focusCand ? `#${focusCand.rank} ${focusCand.name}` : verdict.location_label}
             </span>
           </div>
 
-          {/* Étape cible : Quartier vs Rue exacte */}
+          {/* Target stage: District vs Exact street */}
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <button
               type="button"
@@ -255,8 +255,8 @@ export function ResultsPanel({
                   : "border-white/10 bg-black text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <div className="font-semibold">1. Trouver le Quartier</div>
-              <div className="text-[10px] opacity-75">Cible la ville / région</div>
+              <div className="font-semibold">1. Find District</div>
+              <div className="text-[10px] opacity-75">Targets city / region</div>
             </button>
             <button
               type="button"
@@ -267,14 +267,14 @@ export function ResultsPanel({
                   : "border-white/10 bg-black text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <div className="font-semibold">2. Trouver la Rue</div>
+              <div className="font-semibold">2. Find Street</div>
               <div className="text-[10px] opacity-75">Overpass + Street Scout</div>
             </button>
           </div>
 
-          {/* Choix niveau de réflexion post-résultat */}
+          {/* Post-result reasoning depth selector */}
           <div>
-            <div className="mb-1 text-[10px] font-medium text-zinc-400">Niveau de réflexion</div>
+            <div className="mb-1 text-[10px] font-medium text-zinc-400">Reasoning depth</div>
             <div className="grid grid-cols-4 gap-1">
               {THINKING_OPTIONS.map((lvl) => (
                 <button
@@ -293,11 +293,11 @@ export function ResultsPanel({
             </div>
           </div>
 
-          {/* Choix temps imparti post-résultat */}
+          {/* Post-result time budget selector */}
           <div>
             <div className="mb-1 flex items-center gap-1 text-[10px] font-medium text-zinc-400">
               <Timer className="h-3 w-3 text-orange-400" />
-              <span>Temps imparti</span>
+              <span>Time budget</span>
             </div>
             <div className="grid grid-cols-5 gap-1">
               {BUDGET_OPTIONS.map((opt) => (
@@ -325,19 +325,19 @@ export function ResultsPanel({
           >
             <span>
               {targetStage === "district"
-                ? "Continuer dans cette région → Quartier"
-                : "Rechercher la rue & l'adresse exacte"}
+                ? "Continue in this region → District"
+                : "Search for exact street & address"}
             </span>
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
 
-      {/* 3. TOP CANDIDATS CLASSÉS */}
+      {/* 3. RANKED TOP CANDIDATES */}
       {latestCycleCandidates.length > 0 && (
         <div className="space-y-2">
           <div className="text-[10px] font-semibold uppercase tracking-widest text-zinc-500 px-0.5">
-            Candidats retenus (Clique pour cibler)
+            Ranked candidates (Click to target)
           </div>
           {latestCycleCandidates.map((cand) => {
             const v = verifByCand.get(cand.id);
@@ -395,7 +395,7 @@ export function ResultsPanel({
                           : "bg-orange-500/15 text-orange-300 hover:bg-orange-500/25"
                       }`}
                     >
-                      {v.street_coverage_found ? `Visuel ${v.visual_match_score}%` : "Voir Satellite"}
+                      {v.street_coverage_found ? `Visual ${v.visual_match_score}%` : "View Satellite"}
                     </button>
                   )}
                 </div>

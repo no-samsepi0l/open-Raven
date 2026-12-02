@@ -25,7 +25,7 @@ export function ExportMenu({ investigationId }: { investigationId: string | null
         className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-white/25 hover:bg-white/[0.08] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
       >
         <Download className="h-3.5 w-3.5 text-zinc-300" />
-        <span className="hidden sm:inline">Exporter</span>
+        <span className="hidden sm:inline">Export</span>
       </button>
 
       {open && investigationId && (
@@ -37,7 +37,7 @@ export function ExportMenu({ investigationId }: { investigationId: string | null
             className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-200 hover:bg-white/10 transition-colors"
           >
             <FileText className="h-3.5 w-3.5 text-zinc-300" />
-            <span>Rapport Markdown (.md)</span>
+            <span>Markdown Report (.md)</span>
           </a>
           <a
             href={getExportUrl(investigationId, "json")}
@@ -46,7 +46,7 @@ export function ExportMenu({ investigationId }: { investigationId: string | null
             className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-200 hover:bg-white/10 transition-colors"
           >
             <FileJson className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Données JSON (.json)</span>
+            <span>JSON Data (.json)</span>
           </a>
         </div>
       )}

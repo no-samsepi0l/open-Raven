@@ -1,31 +1,78 @@
-"""Calculateur astronomique solaire pur Python (inspiré de Bellingcat Shadow Finder, 0 dépendance)."""
+"""Pure-Python solar astronomical calculator (inspired by Bellingcat Shadow Finder, zero dependencies)."""
 
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
+
+_TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 
 
-def parse_exif_datetime(dt_str: str | None) -> datetime | None:
-    """Parse un horodatage EXIF ('YYYY:MM:DD HH:MM:SS' ou ISO) en datetime."""
+def _parse_tz_offset(offset_str: str | None) -> timezone | None:
+    if not offset_str:
+        return None
+    s = offset_str.strip().upper()
+    if s == "Z":
+        return timezone.utc
+    m = _TZ_OFFSET_RE.match(s)
+    if not m:
+        return None
+    sign = 1 if m.group(1) == "+" else -1
+    hours = int(m.group(2))
+    mins = int(m.group(3))
+    if hours > 14 or mins >= 60:
+        return None
+    return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+
+
+def parse_exif_datetime(
+    dt_str: str | None,
+    offset_str: str | None = None,
+) -> datetime | None:
+    """
+    Parses an EXIF timestamp ('YYYY:MM:DD HH:MM:SS' or ISO) into a `datetime`.
+    - If an explicit timezone offset is present (`OffsetTimeOriginal` or ISO suffix `+02:00`/`Z`),
+      returns an exact timezone-aware `datetime`.
+    - Otherwise (most cameras record LOCAL time without a timezone),
+      returns a NAIVE `datetime` (`tzinfo=None`) so we do NOT falsely assume UTC.
+    """
     if not dt_str:
         return None
     cleaned = dt_str.strip()
+    explicit_tz = _parse_tz_offset(offset_str)
+    if explicit_tz is None and len(cleaned) > 19:
+        tail = cleaned[19:].strip()
+        explicit_tz = _parse_tz_offset(tail)
+
     for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
-            return datetime.strptime(cleaned[:19], fmt).replace(tzinfo=timezone.utc)
+            dt = datetime.strptime(cleaned[:19], fmt)
+            return dt.replace(tzinfo=explicit_tz) if explicit_tz is not None else dt
         except ValueError:
             continue
     return None
 
 
-def compute_solar_position(lat: float, lng: float, dt_utc: datetime) -> tuple[float, float]:
+def compute_solar_position(
+    lat: float,
+    lng: float,
+    dt_utc: datetime,
+    *,
+    assume_local_solar_tz: bool = True,
+) -> tuple[float, float]:
     """
-    Calcule (azimuth_deg [0..360 depuis le Nord], elevation_deg [-90..90]) selon les équations NOAA.
-    Permet de vérifier si l'orientation des ombres concorde avec une ville/rue candidate.
+    Computes (azimuth_deg [0..360 from North], elevation_deg [-90..90]) using NOAA solar equations.
+    - If `dt_utc` already has `tzinfo`, converts it accurately to UTC.
+    - If `dt_utc` is naive (`tzinfo=None`, camera EXIF local time) and `assume_local_solar_tz=True`,
+      estimates the local standard timezone (`round(lng / 15.0)`) to avoid up to 180° azimuth error.
     """
     if dt_utc.tzinfo is None:
-        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+        if assume_local_solar_tz:
+            approx_tz_hours = max(-12, min(14, int(round(lng / 15.0))))
+            dt_utc = (dt_utc - timedelta(hours=approx_tz_hours)).replace(tzinfo=timezone.utc)
+        else:
+            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
     else:
         dt_utc = dt_utc.astimezone(timezone.utc)
 

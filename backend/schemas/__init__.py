@@ -1,4 +1,4 @@
-"""Schémas Pydantic v2 pour Open-Raven."""
+"""Pydantic v2 schemas for Open-Raven."""
 
 from backend.schemas.events import SSEEvent, SSEEventType
 from backend.schemas.investigation import (

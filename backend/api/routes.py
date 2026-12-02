@@ -1,4 +1,4 @@
-"""Routes REST & SSE Open-Raven (/api/models, /api/investigate, SSE replay, proxy /photos/{photo_id}, cancel, export)."""
+"""Open-Raven REST & SSE routes (/api/models, /api/investigate, SSE replay, /photos/{photo_id} proxy, cancel, export)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,9 @@ from backend.schemas.models import (
 from backend.tools.admin_boundaries import resolve_area_at_point, search_admin_areas
 from backend.tools.external_links import build_verification_links
 from backend.tools.image_utils import prepare_investigation_image
+from backend.tools.local_ocr import get_local_ocr_status
 from backend.tools.local_vision_vpr import get_local_vision_status
+from backend.tools.neural_geo_prior import get_neural_geo_prior_status
 from backend.tools.osm_geospatial import geocode_osm
 from backend.tools.tool_registry import build_default_tool_bundle
 
@@ -58,18 +60,18 @@ _START_TIME = time.monotonic()
 
 
 def _format_markdown_report(state: InvestigationState) -> str:
-    """Exporte l'enquête complète sous forme de rapport GEOINT Markdown structuré."""
+    """Export the complete investigation as a structured Markdown GEOINT report."""
     lines = [
-        f"# Rapport GEOINT Open-Raven — `{state.investigation_id}`",
+        f"# Open-Raven GEOINT Report — `{state.investigation_id}`",
         "",
-        f"- **Fichier analysé :** `{state.filename}`",
-        f"- **Statut :** `{state.status}`",
-        f"- **Modèle principal :** `{state.active_reasoning_model}` (thinking: `{state.config.thinking_level}`)",
-        f"- **Cycles exécutés :** `{state.current_cycle}/{state.config.max_cycles}`",
+        f"- **Analyzed file:** `{state.filename}`",
+        f"- **Status:** `{state.status}`",
+        f"- **Primary model:** `{state.active_reasoning_model}` (thinking: `{state.config.thinking_level}`)",
+        f"- **Cycles executed:** `{state.current_cycle}/{state.config.max_cycles}`",
         *(
             [
-                f"- **Zone prédéfinie (Recherche spécifique) :** `{state.predefined_area.label}` "
-                f"(`{state.predefined_area.area_type}`, rayon ±{state.predefined_area.radius_m / 1000.0:.1f} km)"
+                f"- **Predefined area (Specific Search):** `{state.predefined_area.label}` "
+                f"(`{state.predefined_area.area_type}`, radius ±{state.predefined_area.radius_m / 1000.0:.1f} km)"
             ]
             if state.predefined_area
             else []
@@ -80,15 +82,15 @@ def _format_markdown_report(state: InvestigationState) -> str:
         v = state.verdict
         lines.extend(
             [
-                "## Verdict Final",
-                f"- **Localisation :** {v.location_label}",
-                f"- **Coordonnées :** `{v.lat:.6f}, {v.lng:.6f}` (± {v.estimated_error_m:.0f} m)",
-                f"- **Score de confiance :** `{v.confidence_score}/100` | **Score visuel :** `{v.visual_match_score}/100`",
-                f"- **Couverture street-level :** {'Oui' if v.street_coverage_available else 'Non (fallback satellite)'}",
+                "## Final Verdict",
+                f"- **Location:** {v.location_label}",
+                f"- **Coordinates:** `{v.lat:.6f}, {v.lng:.6f}` (± {v.estimated_error_m:.0f} m)",
+                f"- **Confidence score:** `{v.confidence_score}/100` | **Visual score:** `{v.visual_match_score}/100`",
+                f"- **Street-level coverage:** {'Yes' if v.street_coverage_available else 'No (satellite fallback)'}",
                 "",
                 v.summary,
                 "",
-                "### Liens de vérification manuelle",
+                "### Manual Verification Links",
                 f"- [Google Maps]({v.verification_links.google_maps})",
                 f"- [Google Street View]({v.verification_links.google_street_view})",
                 f"- [OpenStreetMap]({v.verification_links.openstreetmap})",
@@ -99,12 +101,25 @@ def _format_markdown_report(state: InvestigationState) -> str:
         )
     if state.forensic_report:
         fr = state.forensic_report
+        if fr.neural_geo_clusters:
+            lines.extend(
+                [
+                    "## Local Neural Geospatial Prior (Cycle 1)",
+                    f"- **Models:** `{' + '.join(fr.neural_geo_backends) or 'PLONK / GeoCLIP'}`",
+                    "",
+                ]
+            )
+            for nc in fr.neural_geo_clusters[:3]:
+                lines.append(
+                    f"- **#{nc.rank} {nc.label}**: `{nc.lat:.4f}, {nc.lng:.4f}` (±{nc.radius_km:.0f} km · mass {int(round(nc.probability_mass * 100))}%)"
+                )
+            lines.append("")
         lines.extend(
             [
-                "## Indices Forensiques",
+                "## Forensic Clues",
                 fr.summary,
                 "",
-                "| ID | Catégorie | Indice | Confiance | BBox [ymin,xmin,ymax,xmax] | Implication |",
+                "| ID | Category | Clue | Confidence | BBox [ymin,xmin,ymax,xmax] | Implication |",
                 "| :--- | :--- | :--- | :---: | :--- | :--- |",
             ]
         )
@@ -118,8 +133,8 @@ def _format_markdown_report(state: InvestigationState) -> str:
     if state.candidates:
         lines.extend(
             [
-                "## Candidats Géographiques",
-                "| Rang | Cycle | Lieu | Coordonnées | Incertitude | Confiance | Source |",
+                "## Geographic Candidates",
+                "| Rank | Cycle | Place | Coordinates | Uncertainty | Confidence | Source |",
                 "| :---: | :---: | :--- | :--- | :---: | :---: | :--- |",
             ]
         )
@@ -133,39 +148,39 @@ def _format_markdown_report(state: InvestigationState) -> str:
         lines.append("")
 
     if state.verifications:
-        lines.extend(["## Vérification Visuelle Street-Level", ""])
+        lines.extend(["## Street-Level Visual Verification", ""])
         for verif in state.verifications:
             if verif.street_coverage_found:
                 photo_link = (
-                    f" — [Voir photo ({verif.best_photo.provider})]({verif.best_photo.viewer_url})"
+                    f" — [View photo ({verif.best_photo.provider})]({verif.best_photo.viewer_url})"
                     if verif.best_photo and verif.best_photo.viewer_url
                     else ""
                 )
                 lines.append(
-                    f"- **`{verif.candidate_id}` (Cycle {verif.cycle})** : score **`{verif.visual_match_score}/100`** "
-                    f"(rayon {verif.search_radius_used_m} m){photo_link}"
+                    f"- **`{verif.candidate_id}` (Cycle {verif.cycle})**: score **`{verif.visual_match_score}/100`** "
+                    f"(radius {verif.search_radius_used_m} m){photo_link}"
                 )
                 if verif.matches:
-                    lines.append(f"  - Concordances : {'; '.join(verif.matches)}")
+                    lines.append(f"  - Matches: {'; '.join(verif.matches)}")
                 if verif.mismatches:
-                    lines.append(f"  - Discordances : {'; '.join(verif.mismatches)}")
+                    lines.append(f"  - Mismatches: {'; '.join(verif.mismatches)}")
             else:
                 lines.append(
-                    f"- **`{verif.candidate_id}` (Cycle {verif.cycle})** : {verif.satellite_fallback_note}"
+                    f"- **`{verif.candidate_id}` (Cycle {verif.cycle})**: {verif.satellite_fallback_note}"
                 )
         lines.append("")
 
     if state.web_searches:
-        lines.extend(["## Recherches OSINT Web", ""])
+        lines.extend(["## OSINT Web Searches", ""])
         for ws in state.web_searches:
-            lines.append(f"- `[{ws.source}]` `{ws.query}` → {ws.result_count} résultats ({ws.duration_ms} ms)")
+            lines.append(f"- `[{ws.source}]` `{ws.query}` → {ws.result_count} results ({ws.duration_ms} ms)")
         lines.append("")
 
     if state.overpass_queries:
-        lines.extend(["## Requêtes OSM Overpass QL", ""])
+        lines.extend(["## OSM Overpass QL Queries", ""])
         for ovp in state.overpass_queries:
-            status_lbl = f"{ovp.elements_found} éléments ({ovp.endpoint_used})" if ovp.validated else f"Rejetée : {ovp.error}"
-            lines.append(f"- **{ovp.purpose}** : {status_lbl}")
+            status_lbl = f"{ovp.elements_found} elements ({ovp.endpoint_used})" if ovp.validated else f"Rejected: {ovp.error}"
+            lines.append(f"- **{ovp.purpose}**: {status_lbl}")
             lines.append("```overpass")
             lines.append(ovp.query_ql)
             lines.append("```")
@@ -182,7 +197,7 @@ def create_api_router(
     imagery_aggregator: StreetImageryAggregator | None = None,
     tool_bundle: ToolBundle | None = None,
 ) -> APIRouter:
-    """Construit le routeur FastAPI avec injection de dépendances propre (testable sans globals)."""
+    """Build the FastAPI router with clean dependency injection (testable without globals)."""
     cfg = settings or get_settings()
     gw = gateway or GeminiGateway(settings=cfg)
     store = session_store or SessionStore(ttl_seconds=cfg.session_ttl_seconds)
@@ -211,7 +226,7 @@ def create_api_router(
     async def list_openrouter_models(
         refresh: bool = Query(default=False),
     ) -> ModelsResponse:
-        """Découvre en direct les modèles Vision multimodaux (:free & frontier) actifs sur OpenRouter."""
+        """Live-discover active multimodal Vision models (:free & frontier) on OpenRouter."""
         live_models = await fetch_openrouter_vision_models(
             force_refresh=refresh,
             http_client=gw._openrouter_http_client,  # noqa: SLF001
@@ -239,18 +254,18 @@ def create_api_router(
                 configured=cfg.has_gemini_key or cfg.has_paid_gemini_key,
                 detail=(
                     (
-                        f"Actif ({key_count} clé{'s' if key_count > 1 else ''} · {cfg.gemini_reasoning_model}"
-                        f"{f' + Clé Tier 1 Payante ({cfg.gemini_paid_reasoning_model})' if cfg.has_paid_gemini_key else ''}"
+                        f"Active ({key_count} key{'s' if key_count > 1 else ''} · {cfg.gemini_reasoning_model}"
+                        f"{f' + Paid Tier 1 Key ({cfg.gemini_paid_reasoning_model})' if cfg.has_paid_gemini_key else ''}"
                         f" / fallback {cfg.gemini_fallback_model})"
                     )
                     if cfg.has_gemini_key
                     else (
-                        f"Actif (Clé Tier 1 Payante · {cfg.gemini_paid_reasoning_model})"
+                        f"Active (Paid Tier 1 Key · {cfg.gemini_paid_reasoning_model})"
                         if cfg.has_paid_gemini_key
                         else (
-                            "Non configuré (OpenRouter actif comme fournisseur principal)"
+                            "Not configured (OpenRouter active as primary provider)"
                             if cfg.has_openrouter_key
-                            else "GEMINI_API_KEY non configurée dans .env"
+                            else "GEMINI_API_KEY not configured in .env"
                         )
                     )
                 ),
@@ -262,9 +277,9 @@ def create_api_router(
                 requires_key=True,
                 configured=cfg.has_openrouter_key,
                 detail=(
-                    f"Actif ({or_key_count} clé{'s' if or_key_count > 1 else ''} · modèles Vision :free & frontier, 0 erreur 503 Google)"
+                    f"Active ({or_key_count} key{'s' if or_key_count > 1 else ''} · Vision :free & frontier models, zero Google 503 errors)"
                     if cfg.has_openrouter_key
-                    else "Optionnel : ajoutez une clé OpenRouter (.env ou Paramètres IA) pour les modèles Vision gratuits & frontier"
+                    else "Optional: add an OpenRouter key (.env or AI Settings) for free & frontier Vision models"
                 ),
             ),
             ProviderStatusItem(
@@ -273,7 +288,7 @@ def create_api_router(
                 status="ready" if has_web_tool else "disabled",
                 requires_key=False,
                 configured=has_web_tool,
-                detail="Actif (0 € sans clé)" if has_web_tool else "En attente d'activation (Phase 2)",
+                detail="Active ($0, no key)" if has_web_tool else "Pending activation (Phase 2)",
             ),
             ProviderStatusItem(
                 id="osm_overpass",
@@ -281,9 +296,9 @@ def create_api_router(
                 status="ready" if has_osm_tool else "disabled",
                 requires_key=False,
                 configured=has_osm_tool,
-                detail="Actif (validateur strict [timeout:15] + out center 25;)"
+                detail="Active (strict validator [timeout:15] + out center 25;)"
                 if has_osm_tool
-                else "Validateur actif — connecteur réseau Phase 2",
+                else "Validator active — Phase 2 network connector",
             ),
             ProviderStatusItem(
                 id="panoramax",
@@ -291,7 +306,7 @@ def create_api_router(
                 status="ready" if "panoramax" in active_img else "disabled",
                 requires_key=False,
                 configured="panoramax" in active_img,
-                detail="Actif (api.panoramax.xyz, 0 clé)" if "panoramax" in active_img else "Connecteur prévu Phase 2",
+                detail="Active (api.panoramax.xyz, no key)" if "panoramax" in active_img else "Planned Phase 2 connector",
             ),
             ProviderStatusItem(
                 id="mapillary",
@@ -304,12 +319,12 @@ def create_api_router(
                 requires_key=True,
                 configured=cfg.has_mapillary_token,
                 detail=(
-                    "Actif"
+                    "Active"
                     if "mapillary" in active_img
                     else (
-                        "MAPILLARY_ACCESS_TOKEN optionnel non défini"
+                        "Optional MAPILLARY_ACCESS_TOKEN not set"
                         if not cfg.has_mapillary_token
-                        else "Token configuré — connecteur prévu Phase 2"
+                        else "Token configured — planned Phase 2 connector"
                     )
                 ),
             ),
@@ -319,22 +334,39 @@ def create_api_router(
                 status="ready" if "wikimedia" in active_img else "disabled",
                 requires_key=False,
                 configured="wikimedia" in active_img,
-                detail="Actif (0 clé)" if "wikimedia" in active_img else "Connecteur prévu Phase 2",
+                detail="Active (no key)" if "wikimedia" in active_img else "Planned Phase 2 connector",
             ),
             (
-                lambda lv: ProviderStatusItem(
+                lambda lv, np_st, ocr_st: ProviderStatusItem(
                     id="local_pytorch_vpr",
                     name="PyTorch VPR + LightGlue",
                     status="ready" if lv["available"] else "disabled",
                     requires_key=False,
                     configured=bool(lv["available"]),
                     detail=(
-                        f"Actif local CPU ({lv['cpu_threads']} threads · EigenPlaces VPR + DISK/LightGlue + MAGSAC)"
+                        (
+                            f"Active local CPU ({lv['cpu_threads']} threads · MegaLoc VPR + XFeat/ALIKED LightGlue"
+                            + (
+                                " + Prior "
+                                + "/".join(
+                                    m
+                                    for m, ok in (
+                                        ("PLONK", np_st.get("plonk_installed")),
+                                        ("GeoCLIP", np_st.get("geoclip_installed")),
+                                    )
+                                    if ok
+                                )
+                                if np_st.get("available")
+                                else ""
+                            )
+                            + (" + RapidOCR" if ocr_st.get("available") else "")
+                            + ")"
+                        )
                         if lv["available"]
-                        else "Optionnel non installé (pip install -e '.[vision]')"
+                        else "Optional, not installed (pip install -e '.[vision]')"
                     ),
                 )
-            )(get_local_vision_status()),
+            )(get_local_vision_status(), get_neural_geo_prior_status(), get_local_ocr_status()),
         ]
         return ProvidersStatusResponse(providers=items)
 
@@ -344,7 +376,7 @@ def create_api_router(
         scope: Literal["all", "region", "city"] = Query(default="all"),
         limit: int = Query(default=6, ge=1, le=10),
     ) -> GeoAreaSearchResponse:
-        """Recherche une région ou une ville avec son polygone administratif GeoJSON pour la Recherche Spécifique."""
+        """Search for a region or city along with its administrative GeoJSON polygon for Specific Search."""
         raw_areas = await search_admin_areas(
             q,
             scope=scope,
@@ -364,7 +396,7 @@ def create_api_router(
         scope: Literal["region", "city"] = Query(default="region"),
         zoom: float = Query(default=5.0, ge=0.0, le=22.0),
     ) -> GeoAreaPointResponse:
-        """Résout la région ou la ville sous le curseur de la carte (surbrillance au survol)."""
+        """Resolve the region or city under the map cursor (hover highlight)."""
         raw_area = await resolve_area_at_point(
             lat,
             lng,
@@ -395,7 +427,7 @@ def create_api_router(
             except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"model_config JSON invalide : {exc}",
+                    detail=f"Invalid model_config JSON: {exc}",
                 ) from exc
 
         predefined_area: PredefinedSearchArea | None = None
@@ -405,7 +437,7 @@ def create_api_router(
             except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=f"predefined_area JSON invalide : {exc}",
+                    detail=f"Invalid predefined_area JSON: {exc}",
                 ) from exc
 
         extra_keys = [k.strip() for k in (override.api_keys or []) if k and k.strip()] if override else []
@@ -425,7 +457,7 @@ def create_api_router(
         if not has_gemini_any and not has_paid_any and not has_or_any:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Aucune clé API Gemini (gratuite ou payante) ni OpenRouter configurée (.env ou Paramètres IA).",
+                detail="No Gemini (free or paid) or OpenRouter API key configured (.env or AI Settings).",
             )
 
         raw_bytes = await image.read()
@@ -433,7 +465,7 @@ def create_api_router(
         if len(raw_bytes) > max_bytes:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"Image trop volumineuse (max {cfg.max_upload_mb} Mo).",
+                detail=f"Image too large (max {cfg.max_upload_mb} MB).",
             )
 
         try:
@@ -441,11 +473,11 @@ def create_api_router(
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Image invalide ou illisible : {exc}",
+                detail=f"Invalid or unreadable image: {exc}",
             ) from exc
 
         resolved_cfg = cfg.resolve_model_config(override)
-        # Mode interactif cycle-par-cycle : chaque lancement exécute 1 cycle maîtrisé puis rend la main à l'utilisateur
+        # Interactive cycle-by-cycle mode: each launch runs 1 controlled cycle then hands control back to the user
         if override is None or override.max_cycles is None:
             resolved_cfg.max_cycles = 1
 
@@ -456,8 +488,8 @@ def create_api_router(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
-                    f"L'option API Payante (Tier 1) / {resolved_cfg.reasoning_model} nécessite une clé API Gemini payante. "
-                    "Ajoutez votre clé dans Paramètres IA ou via GEMINI_PAID_API_KEY dans .env."
+                    f"The Paid API (Tier 1) / {resolved_cfg.reasoning_model} option requires a paid Gemini API key. "
+                    "Add your key in AI Settings or via GEMINI_PAID_API_KEY in .env."
                 ),
             )
 
@@ -477,13 +509,13 @@ def create_api_router(
         elif is_openrouter_model(session.state.active_reasoning_model):
             session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (OpenRouter)"
         elif (wants_paid or not has_gemini_any) and has_paid_any:
-            session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (Payant · Tier 1)"
+            session.state.active_reasoning_model = f"{session.state.active_reasoning_model} (Paid · Tier 1)"
         session.state.predefined_area = predefined_area
 
         initial_focus_constraint: dict[str, object] | None = None
         if predefined_area is not None:
-            # Une Recherche Spécifique (Région ou Ville prédéfinie) démarre directement au Cycle 2
-            # (Quartier / Zone + intersection spatiale Venn dans la zone choisie), le Cycle 1 étant déjà établi !
+            # A Specific Search (predefined Region or City) starts directly at Cycle 2
+            # (District / Zone + Venn spatial intersection inside the chosen area), since Cycle 1 is already established!
             session.state.current_cycle = 2
             session.state.zone_history.append(
                 GeoZone(
@@ -504,7 +536,7 @@ def create_api_router(
                 "predefined_bbox": predefined_area.bbox,
             }
 
-        # Enregistre les éventuelles photos supplémentaires envoyées dès le Cycle 1 (max 4)
+        # Register any additional photos submitted right from Cycle 1 (max 4)
         parsed_proximities: list[str] = []
         if extra_proximities_raw and extra_proximities_raw.strip():
             try:
@@ -581,7 +613,7 @@ def create_api_router(
     ) -> StreamingResponse:
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
 
         header_last_id = request.headers.get("last-event-id")
         effective_last_id = last_event_id
@@ -608,14 +640,14 @@ def create_api_router(
     async def get_investigation(investigation_id: str) -> InvestigationState:
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
         return session.state
 
     @router.post("/investigations/{investigation_id}/cancel")
     async def cancel_investigation(investigation_id: str) -> dict[str, str]:
         cancelled = await store.cancel(investigation_id)
         if not cancelled:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
         return {"investigation_id": investigation_id, "status": "cancelled"}
 
     @router.post(
@@ -627,17 +659,17 @@ def create_api_router(
         investigation_id: str,
         payload: DrilldownRequest,
     ) -> InvestigationStartResponse:
-        """Approfondissement interactif post-résultat : Ville -> Quartier -> Rue exacte avec niveau & temps imparti."""
+        """Interactive post-result drilldown: City -> District -> Exact street with thinking level & time budget."""
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
         if session.state.forensic_report is None or session.state.exif is None:
             raise HTTPException(
                 status_code=409,
-                detail="L'extraction forensique initiale doit être terminée avant d'approfondir une zone.",
+                detail="Initial forensic extraction must complete before drilling down into a zone.",
             )
         if session.task is not None and not session.task.done():
-            raise HTTPException(status_code=409, detail="Une passe d'analyse est déjà en cours sur cette enquête.")
+            raise HTTPException(status_code=409, detail="An analysis pass is already running on this investigation.")
 
         ov = payload.model_config_override or ModelConfigOverride()
         extra_keys = [k.strip() for k in (ov.api_keys or []) if k and k.strip()] or session.api_keys
@@ -651,7 +683,7 @@ def create_api_router(
         session.openrouter_api_keys = extra_or_keys
         session.state.is_final_locked = False
 
-        # Mode "Refaire ce cycle en excluant les faux résultats"
+        # "Retry this cycle excluding false results" mode
         if payload.mode == "retry_exclude" or payload.exclude_current_candidates:
             max_c = max((c.cycle for c in session.state.candidates), default=session.state.current_cycle)
             to_exclude = [c for c in session.state.candidates if c.cycle == max_c]
@@ -682,12 +714,12 @@ def create_api_router(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
-                    f"L'option API Payante (Tier 1) / {next_reasoning} nécessite une clé API Gemini payante. "
-                    "Ajoutez votre clé dans Paramètres IA ou via GEMINI_PAID_API_KEY dans .env."
+                    f"The Paid API (Tier 1) / {next_reasoning} option requires a paid Gemini API key. "
+                    "Add your key in AI Settings or via GEMINI_PAID_API_KEY in .env."
                 ),
             )
 
-        # Met à jour la config effective avec les choix post-résultat (niveau de réflexion + temps imparti)
+        # Update effective config with post-result choices (thinking level + time budget)
         updated_cfg = session.state.config.model_copy(
             update={
                 "reasoning_model": next_reasoning,
@@ -707,7 +739,7 @@ def create_api_router(
         if is_openrouter_model(next_reasoning):
             session.state.active_reasoning_model = f"{next_reasoning} (OpenRouter)"
         elif next_use_paid and has_paid_drill:
-            session.state.active_reasoning_model = f"{next_reasoning} (Payant · Tier 1)"
+            session.state.active_reasoning_model = f"{next_reasoning} (Paid · Tier 1)"
         else:
             session.state.active_reasoning_model = next_reasoning
         session.cancel_event.clear()
@@ -717,7 +749,7 @@ def create_api_router(
         if payload.mode == "continue_zone" and payload.focus_lat is not None and payload.focus_lng is not None:
             focus_constraint = {
                 "target_stage": payload.target_stage,
-                "focus_label": payload.focus_label or "Zone sélectionnée",
+                "focus_label": payload.focus_label or "Selected zone",
                 "focus_lat": payload.focus_lat,
                 "focus_lng": payload.focus_lng,
                 "focus_radius_m": payload.focus_radius_m,
@@ -784,10 +816,10 @@ def create_api_router(
         investigation_id: str,
         payload: FinalizeRequest,
     ) -> InvestigationState:
-        """Verrouille le candidat choisi comme Résultat Final (fait disparaître le cercle d'incertitude temporaire)."""
+        """Lock the chosen candidate as the Final Result (hides the temporary uncertainty circle)."""
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
 
         session.state.is_final_locked = True
         if payload.candidate_id and session.state.verdict is not None:
@@ -820,24 +852,24 @@ def create_api_router(
         image: UploadFile = File(...),
         proximity: PhotoProximityRelation = Form(default="within_500m"),
     ) -> AdditionalPhotoItem:
-        """Ajoute une photo supplémentaire (même endroit pile ou < 500 m) en cours d'enquête."""
+        """Add an additional photo (exact same spot or < 500 m) during an investigation."""
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
         if len(session.state.additional_photos) >= 4:
-            raise HTTPException(status_code=400, detail="Maximum 4 photos supplémentaires par enquête.")
+            raise HTTPException(status_code=400, detail="Maximum 4 additional photos per investigation.")
 
         raw_bytes = await image.read()
         max_bytes = cfg.max_upload_mb * 1024 * 1024
         if not raw_bytes or len(raw_bytes) > max_bytes:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"Image vide ou trop volumineuse (max {cfg.max_upload_mb} Mo).",
+                detail=f"Empty or oversized image (max {cfg.max_upload_mb} MB).",
             )
         try:
             prepared = await asyncio.to_thread(prepare_investigation_image, raw_bytes)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Image invalide ou illisible : {exc}") from exc
+            raise HTTPException(status_code=400, detail=f"Invalid or unreadable image: {exc}") from exc
 
         return store.add_additional_photo(
             investigation_id,
@@ -858,36 +890,36 @@ def create_api_router(
         photo_id: str,
         payload: ExtraPhotoProximityRequest,
     ) -> AdditionalPhotoItem:
-        """Change la relation de proximité ('exact_spot' vs 'within_500m') d'une photo supplémentaire."""
+        """Update the proximity relation ('exact_spot' vs 'within_500m') of an additional photo."""
         updated = store.update_additional_photo_proximity(investigation_id, photo_id, payload.proximity)
         if updated is None:
-            raise HTTPException(status_code=404, detail="Enquête ou photo supplémentaire introuvable.")
+            raise HTTPException(status_code=404, detail="Investigation or additional photo not found.")
         return updated
 
     @router.delete("/investigations/{investigation_id}/extra-photos/{photo_id}")
     async def delete_extra_photo(investigation_id: str, photo_id: str) -> dict[str, object]:
-        """Supprime une photo supplémentaire de la session."""
+        """Remove an additional photo from the session."""
         removed = store.remove_additional_photo(investigation_id, photo_id)
         if not removed:
-            raise HTTPException(status_code=404, detail="Enquête ou photo supplémentaire introuvable.")
+            raise HTTPException(status_code=404, detail="Investigation or additional photo not found.")
         return {"removed": True, "photo_id": photo_id}
 
     @router.post("/investigations/{investigation_id}/rollback-cycle", response_model=InvestigationState)
     async def rollback_investigation_cycle(investigation_id: str) -> InvestigationState:
-        """Revient proprement d'un cycle en arrière (ex. Cycle 3 -> Cycle 2 ou Cycle 2 -> Cycle 1)."""
+        """Cleanly roll back one cycle (e.g. Cycle 3 -> Cycle 2 or Cycle 2 -> Cycle 1)."""
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
         if session.task is not None and not session.task.done():
             raise HTTPException(
                 status_code=409,
-                detail="Impossible de revenir en arrière pendant qu'un cycle est en cours d'exécution.",
+                detail="Cannot roll back while a cycle is currently running.",
             )
         min_cycle = 2 if session.state.predefined_area is not None else 1
         if session.state.current_cycle <= min_cycle:
             raise HTTPException(
                 status_code=400,
-                detail=f"Vous êtes déjà au Cycle {min_cycle} (cycle initial de cette enquête).",
+                detail=f"Already at Cycle {min_cycle} (initial cycle for this investigation).",
             )
 
         target_cycle = max(min_cycle, session.state.current_cycle - 1)
@@ -905,7 +937,7 @@ def create_api_router(
         state.status = "completed"
         state.error_message = None
 
-        # Restaure un verdict cohérent aligné sur le meilleur candidat du cycle restauré
+        # Restore a consistent verdict aligned with the top candidate of the restored cycle
         target_cands = sorted(
             [c for c in state.candidates if c.cycle == target_cycle],
             key=lambda c: c.rank,
@@ -950,7 +982,7 @@ def create_api_router(
                 street_coverage_available=bool(verif and verif.street_coverage_found),
                 summary=top.rationale,
                 key_evidence=list(top.supporting_clues[:5]),
-                caveats=[f"Retour au Cycle #{state.current_cycle} demandé par l'analyste."],
+                caveats=[f"Rollback to Cycle #{state.current_cycle} requested by analyst."],
                 verification_links=build_verification_links(top.lat, top.lng, heading_deg=heading),
             )
         else:
@@ -964,14 +996,14 @@ def create_api_router(
         sample_id: str,
         payload: ReverseSampleDecisionRequest,
     ):
-        """Permet à l'utilisateur de confirmer ('identique / prendre en compte') ou rejeter un échantillon inversé."""
+        """Allow the user to confirm ('exact match / include') or reject a reverse-search sample."""
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
 
         sample = next((s for s in session.state.reverse_image_samples if s.id == sample_id), None)
         if sample is None:
-            raise HTTPException(status_code=404, detail="Échantillon de recherche inversée introuvable.")
+            raise HTTPException(status_code=404, detail="Reverse image search sample not found.")
 
         sample.user_decision = payload.decision
         if payload.decision == "confirmed" and (sample.lat is None or sample.lng is None) and sample.extracted_location:
@@ -989,7 +1021,7 @@ def create_api_router(
         elif payload.decision == "rejected" and sample.lat is not None and sample.lng is not None:
             session.state.excluded_locations.append(
                 ExcludedLocation(
-                    label=f"Échantillon inversé rejeté : {sample.extracted_location or sample.title}",
+                    label=f"Rejected reverse-search sample: {sample.extracted_location or sample.title}",
                     lat=sample.lat,
                     lng=sample.lng,
                     exclusion_radius_m=250.0,
@@ -1009,7 +1041,7 @@ def create_api_router(
     async def get_investigation_image(investigation_id: str) -> FileResponse:
         session = store.get(investigation_id)
         if session is None or not session.original_image_path.is_file():
-            raise HTTPException(status_code=404, detail="Image d'enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation image not found or expired.")
         return FileResponse(
             path=session.original_image_path,
             media_type=session.original_media_type,
@@ -1018,10 +1050,10 @@ def create_api_router(
 
     @router.get("/investigations/{investigation_id}/photos/{photo_id}")
     async def get_street_photo_proxy(investigation_id: str, photo_id: str) -> FileResponse:
-        """Proxy sécurisé par identifiant interne uniquement (aucun ?url= arbitraire autorisé)."""
+        """Secure proxy by internal ID only (no arbitrary ?url= allowed)."""
         resolved = store.resolve_photo(investigation_id, photo_id)
         if resolved is None:
-            raise HTTPException(status_code=404, detail="Photo street-level introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Street-level photo not found or expired.")
         path, media_type = resolved
         return FileResponse(
             path=path,
@@ -1036,7 +1068,7 @@ def create_api_router(
     ):
         session = store.get(investigation_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Enquête introuvable ou expirée.")
+            raise HTTPException(status_code=404, detail="Investigation not found or expired.")
 
         if format == "json":
             return JSONResponse(

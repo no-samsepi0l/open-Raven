@@ -38,27 +38,27 @@ interface DossierPanelProps {
 }
 
 const CATEGORY_LABELS: Record<ClueCategory, string> = {
-  business_sign: "Enseigne",
-  road_sign: "Signalisation",
-  road_marking: "Marquage sol",
-  drainage_curb: "Voirie / Égout",
+  business_sign: "Storefront Sign",
+  road_sign: "Road Sign",
+  road_marking: "Road Marking",
+  drainage_curb: "Drainage / Curb",
   architecture: "Architecture",
-  building_fixture: "Menuiserie / CVC",
-  reflection_interior: "Reflet / Vitrine",
-  utility_pole: "Poteau / Câbles",
-  street_furniture: "Mobilier urbain",
+  building_fixture: "Fixtures / HVAC",
+  reflection_interior: "Reflection / Window",
+  utility_pole: "Utility Pole / Wires",
+  street_furniture: "Street Furniture",
   bollard: "Bollard",
-  vehicle: "Véhicule",
-  license_plate: "Plaque",
-  vegetation: "Végétation",
-  soil_geology: "Sol / Roche",
-  topography: "Topographie",
-  sun_shadow: "Lumière / Ombre",
-  language_script: "Écriture",
-  transit: "Transport",
-  landmark: "Repère",
-  atmosphere_camera: "Atmosphère / Cam",
-  other: "Indice",
+  vehicle: "Vehicle",
+  license_plate: "License Plate",
+  vegetation: "Vegetation",
+  soil_geology: "Soil / Rock",
+  topography: "Topography",
+  sun_shadow: "Sun / Shadow",
+  language_script: "Script / Language",
+  transit: "Transit",
+  landmark: "Landmark",
+  atmosphere_camera: "Atmosphere / Cam",
+  other: "Clue",
 };
 
 export function DossierPanel({
@@ -128,7 +128,7 @@ export function DossierPanel({
         <div className="flex items-center gap-2 min-w-0">
           <FileImage className="h-3.5 w-3.5 text-zinc-300 shrink-0" />
           <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200 truncate">
-            {filename ? filename : "Dossier Cible"}
+            {filename ? filename : "Target Dossier"}
           </span>
         </div>
 
@@ -150,7 +150,7 @@ export function DossierPanel({
             className="flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-white/30 hover:text-white transition-colors cursor-pointer shrink-0"
           >
             <RefreshCw className="h-3 w-3" />
-            <span>Nouvelle</span>
+            <span>New</span>
           </button>
         )}
       </div>
@@ -178,10 +178,10 @@ export function DossierPanel({
             <UploadCloud className="h-5 w-5 text-zinc-200" />
           </div>
           <p className="text-xs font-medium text-zinc-100">
-            Dépose une photo ou une pile (jusqu&apos;à 5)
+            Drop a photo or stack (up to 5)
           </p>
           <p className="mt-1 text-[11px] text-zinc-500">
-            ou clique pour importer une ou plusieurs images
+            or click to import one or more images
           </p>
         </div>
       ) : (
@@ -194,7 +194,7 @@ export function DossierPanel({
             isScanning={isScanning}
           />
 
-          {/* Section Photos supplémentaires (Même endroit pile <= 30 m OU Zone < 500 m) */}
+          {/* Additional photos section (Exact spot <= 30 m OR Area < 500 m) */}
           <div className="border-t border-white/[0.08] bg-black/40 px-2.5 py-2 space-y-1.5">
             <input
               ref={extraInputRef}
@@ -212,7 +212,7 @@ export function DossierPanel({
               <div className="flex items-center gap-1.5 min-w-0">
                 <ImagePlus className="h-3 w-3 text-zinc-300 shrink-0" />
                 <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-300 truncate">
-                  Multi-photos ({1 + additionalPhotos.length}/5)
+                  Multi-photo ({1 + additionalPhotos.length}/5)
                 </span>
               </div>
 
@@ -222,19 +222,19 @@ export function DossierPanel({
                     <button
                       type="button"
                       onClick={() => setDefaultProximity("exact_spot")}
-                      title="La prochaine photo ajoutée est prise au même endroit pile (<= 30 m)"
+                      title="Next added photo was taken at the exact same spot (<= 30 m)"
                       className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
                         defaultProximity === "exact_spot"
                           ? "bg-emerald-500/25 text-emerald-200"
                           : "text-zinc-500 hover:text-zinc-300"
                       }`}
                     >
-                      Même lieu
+                      Same spot
                     </button>
                     <button
                       type="button"
                       onClick={() => setDefaultProximity("within_500m")}
-                      title="La prochaine photo ajoutée est prise à moins de 500 m"
+                      title="Next added photo was taken within 500 m"
                       className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
                         defaultProximity === "within_500m"
                           ? "bg-white/18 text-white"
@@ -257,7 +257,7 @@ export function DossierPanel({
 
             {additionalPhotos.length > 0 && (
               <div className="space-y-1">
-                {/* Sélecteur rapide Photo #1 (Principale) */}
+                {/* Quick selector for Photo #1 (Primary) */}
                 <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
                   <button
                     type="button"
@@ -270,10 +270,10 @@ export function DossierPanel({
                   >
                     <img
                       src={imageUrl}
-                      alt="Principale"
+                      alt="Primary"
                       className="h-5 w-7 rounded object-cover border border-white/10"
                     />
-                    <span>#1 Principale</span>
+                    <span>#1 Primary</span>
                   </button>
 
                   {additionalPhotos.map((extra, idx) => {
@@ -300,7 +300,7 @@ export function DossierPanel({
                   })}
                 </div>
 
-                {/* Contrôle de proximité individuel pour chaque photo supplémentaire */}
+                {/* Per-photo proximity control for each additional photo */}
                 <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
                   {additionalPhotos.map((extra, idx) => (
                     <div
@@ -321,7 +321,7 @@ export function DossierPanel({
                           type="button"
                           disabled={isScanning}
                           onClick={() => onUpdateAdditionalPhotoProximity(extra.id, "exact_spot")}
-                          title="Même endroit pile (<= 30 m)"
+                          title="Exact same spot (<= 30 m)"
                           className={`flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[9px] border transition-colors cursor-pointer disabled:opacity-50 ${
                             extra.proximity === "exact_spot"
                               ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
@@ -329,13 +329,13 @@ export function DossierPanel({
                           }`}
                         >
                           <Crosshair className="h-2.5 w-2.5" />
-                          <span>Même pile</span>
+                          <span>Exact spot</span>
                         </button>
                         <button
                           type="button"
                           disabled={isScanning}
                           onClick={() => onUpdateAdditionalPhotoProximity(extra.id, "within_500m")}
-                          title="Prise dans un rayon de moins de 500 m"
+                          title="Taken within a 500 m radius"
                           className={`flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[9px] border transition-colors cursor-pointer disabled:opacity-50 ${
                             extra.proximity === "within_500m"
                               ? "border-white/35 bg-white/15 text-white"
@@ -349,7 +349,7 @@ export function DossierPanel({
                           <button
                             type="button"
                             onClick={() => onRemoveAdditionalPhoto(extra.id)}
-                            title="Retirer cette photo"
+                            title="Remove this photo"
                             className="rounded p-0.5 text-zinc-500 hover:bg-white/10 hover:text-zinc-200 cursor-pointer"
                           >
                             <X className="h-3 w-3" />
@@ -376,7 +376,7 @@ export function DossierPanel({
           <p className="mt-0.5 text-zinc-300 leading-snug">{activeClue.geo_implication}</p>
           {activeClue.ocr_text && (
             <div className="mt-1 rounded bg-black/50 px-1.5 py-0.5 font-mono text-[10px] text-zinc-100">
-              OCR : &quot;{activeClue.ocr_text}&quot;
+              OCR: &quot;{activeClue.ocr_text}&quot;
             </div>
           )}
         </div>
@@ -392,7 +392,7 @@ export function DossierPanel({
             <div className="flex items-center gap-1.5">
               <Layers className="h-3.5 w-3.5 text-zinc-300" />
               <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
-                Inventaire Forensique
+                Forensic Inventory
               </span>
               <span className="rounded-full border border-white/15 bg-white/[0.07] px-1.5 py-0.2 font-mono text-[10px] text-zinc-200">
                 {clues.length}

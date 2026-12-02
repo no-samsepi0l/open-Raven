@@ -1,4 +1,4 @@
-"""Normalisation d'image : lecture EXIF brute, PIL.ImageOps.exif_transpose(), et copie <= 2048px pour Gemini."""
+"""Image normalization: raw EXIF reading, PIL.ImageOps.exif_transpose(), and <= 2048px copy for Gemini."""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ def resize_jpeg_bytes_max_side(
     quality: int = 90,
 ) -> bytes:
     """
-    Allège une copie JPEG déjà normalisée si son grand côté dépasse `max_side` (ex. 1536 px
-    pour la boucle multi-tours d'outils, où les micro-détails OCR ont déjà été extraits en 2 passes 2048 px).
-    Ne fait aucun ré-encodage si l'image est déjà <= `max_side`.
+    Downsize an already-normalized JPEG copy if its longest side exceeds `max_side` (e.g., 1536 px
+    for the multi-turn tool loop, where OCR micro-details were already extracted in two 2048 px passes).
+    Performs no re-encoding if the image is already <= `max_side`.
     """
     if not jpeg_bytes:
         return jpeg_bytes
@@ -44,7 +44,7 @@ def resize_jpeg_bytes_max_side(
 
 @dataclass
 class PreparedImage:
-    """Couple image prête pour l'UI (pleine résolution transposée) et pour Gemini (<=2048px)."""
+    """Paired image ready for the UI (full-resolution transposed) and for Gemini (<=2048px)."""
 
     exif: ExifMetadata
     original_bytes: bytes
@@ -59,18 +59,18 @@ class PreparedImage:
 
 def prepare_investigation_image(raw_bytes: bytes, max_gemini_side: int = GEMINI_MAX_SIDE_PX) -> PreparedImage:
     """
-    Pipeline strict de normalisation :
-    1. Lit les métadonnées EXIF/XMP/GPS sur les octets bruts.
-    2. Applique PIL.ImageOps.exif_transpose() afin d'aligner strictement pixels, UI et bounding boxes [0, 1000].
-    3. Conserve la version transposée pleine résolution (sans tag Orientation résiduel) pour le zoom UI.
-    4. Génère une copie JPEG redimensionnée à <= 2048px sur le grand côté pour Gemini.
+    Strict normalization pipeline:
+    1. Read EXIF/XMP/GPS metadata from raw bytes.
+    2. Apply PIL.ImageOps.exif_transpose() so pixels, UI display, and [0, 1000] bounding boxes align strictly.
+    3. Keep the full-resolution transposed version (without residual Orientation tag) for UI zoom.
+    4. Generate a JPEG copy resized to <= 2048px on the longest side for Gemini.
     """
     if not raw_bytes:
-        raise ValueError("Fichier image vide.")
+        raise ValueError("Empty image file.")
 
     raw_w, raw_h, fmt, orientation_tag = inspect_raw_image_header(raw_bytes)
     if fmt not in ALLOWED_IMAGE_FORMATS:
-        raise ValueError(f"Format d'image non supporté : {fmt}. Formats acceptés : JPEG, PNG, WEBP.")
+        raise ValueError(f"Unsupported image format: {fmt}. Accepted formats: JPEG, PNG, WEBP.")
 
     with Image.open(io.BytesIO(raw_bytes)) as src_img:
         src_img.load()
@@ -81,7 +81,7 @@ def prepare_investigation_image(raw_bytes: bytes, max_gemini_side: int = GEMINI_
         transposed_w, transposed_h = transposed.size
         orientation_applied = orientation_tag != 1
 
-        # 1. Extraction EXIF sur octets bruts
+        # 1. Extract EXIF from raw bytes
         exif = extract_exif_from_raw_bytes(
             raw_bytes,
             transposed_width=transposed_w,
@@ -92,7 +92,7 @@ def prepare_investigation_image(raw_bytes: bytes, max_gemini_side: int = GEMINI_
             orientation_applied=orientation_applied,
         )
 
-        # 2. Sauvegarde de l'originale transposée pleine résolution (sans double rotation navigateur)
+        # 2. Save full-resolution transposed original (prevents browser double rotation)
         orig_buf = io.BytesIO()
         if fmt == "PNG":
             transposed.save(orig_buf, format="PNG", optimize=True)
@@ -106,7 +106,7 @@ def prepare_investigation_image(raw_bytes: bytes, max_gemini_side: int = GEMINI_
             orig_ext, orig_mime = "jpg", "image/jpeg"
         original_transposed_bytes = orig_buf.getvalue()
 
-        # 3. Copie dédiée Gemini <= 2048px sur le grand côté (même ratio exact -> BBoxes [0, 1000] alignées)
+        # 3. Dedicated Gemini copy <= 2048px on the longest side (exact same aspect ratio -> aligned [0, 1000] bboxes)
         gemini_img = transposed.convert("RGB")
         if max(gemini_img.width, gemini_img.height) > max_gemini_side:
             gemini_img.thumbnail((max_gemini_side, max_gemini_side), Image.Resampling.LANCZOS)
@@ -129,6 +129,74 @@ def prepare_investigation_image(raw_bytes: bytes, max_gemini_side: int = GEMINI_
     )
 
 
+def _project_equirectangular_gnomonic(
+    rgb: Image.Image,
+    *,
+    yaw_offset_deg: float,
+    pitch_deg: float = 4.0,
+    hfov_deg: float = 92.0,
+    out_width: int = 960,
+    out_height: int = 680,
+) -> Image.Image | None:
+    """
+    Rectilinear gnomonic projection (virtual pinhole camera) from a 360° equirectangular panorama.
+    Fully straightens vertical lines and architectural edges (essential for VPR and RANSAC).
+    Returns None if OpenCV/NumPy are not installed (falls back to Pillow).
+    """
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+
+    arr = np.asarray(rgb, dtype=np.uint8)
+    src_h, src_w = arr.shape[:2]
+    if src_w < 64 or src_h < 32:
+        return None
+
+    hfov_rad = math.radians(max(55.0, min(115.0, hfov_deg)))
+    fx = (out_width * 0.5) / math.tan(hfov_rad * 0.5)
+
+    u = (np.arange(out_width, dtype=np.float32) - (out_width - 1) * 0.5) / fx
+    v = -((np.arange(out_height, dtype=np.float32) - (out_height - 1) * 0.5) / fx)
+    uu, vv = np.meshgrid(u, v)
+
+    # Camera ray vectors (x right, y up, z forward)
+    x_c = uu
+    y_c = vv
+    z_c = np.ones_like(uu)
+    norm = np.sqrt(x_c * x_c + y_c * y_c + z_c * z_c)
+    x_c /= norm
+    y_c /= norm
+    z_c /= norm
+
+    # Pitch rotation (pitch > 0 tilts slightly upward to avoid the car hood)
+    p_rad = math.radians(pitch_deg)
+    cp, sp = math.cos(p_rad), math.sin(p_rad)
+    y_p = y_c * cp + z_c * sp
+    z_p = -y_c * sp + z_c * cp
+
+    # Spherical coordinates (lon in [-pi, pi], lat in [-pi/2, pi/2])
+    yaw_rad = math.radians(yaw_offset_deg)
+    lon = np.arctan2(x_c, z_p) + yaw_rad
+    # Wrap lon into [-pi, pi]
+    lon = (lon + math.pi) % (2.0 * math.pi) - math.pi
+    lat = np.arcsin(np.clip(y_p, -1.0, 1.0))
+
+    # Standard equirectangular mapping: horizontal center (x = W/2) = yaw 0° (front of panorama)
+    map_x = ((lon / (2.0 * math.pi)) + 0.5) * (src_w - 1)
+    map_y = (0.5 - (lat / math.pi)) * (src_h - 1)
+
+    remapped = cv2.remap(
+        arr,
+        map_x.astype(np.float32),
+        map_y.astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_WRAP,
+    )
+    return Image.fromarray(remapped, mode="RGB")
+
+
 def crop_equirectangular_view(
     panorama_bytes: bytes,
     *,
@@ -138,47 +206,60 @@ def crop_equirectangular_view(
     max_width: int = 1280,
 ) -> bytes:
     """
-    Découpe une fenêtre horizontale utile depuis un panorama 360° équirectangulaire
-    afin d'améliorer la comparaison géométrique dans Gemini.
+    Extract a rectilinear perspective view (gnomonic projection without curved distortion)
+    from a 360° equirectangular panorama to maximize VPR, LightGlue, and Gemini accuracy.
     """
     with Image.open(io.BytesIO(panorama_bytes)) as img:
         rgb = ImageOps.exif_transpose(img).convert("RGB")
         w, h = rgb.size
         if w < h * 1.7:
-            # Image plate standard : renvoie redimensionnée si besoin
+            # Standard flat image: return resized if needed
             if max(w, h) > max_width:
                 rgb.thumbnail((max_width, max_width), Image.Resampling.LANCZOS)
             out = io.BytesIO()
             rgb.save(out, format="JPEG", quality=90)
             return out.getvalue()
 
-        # Calcul du décalage horizontal en fonction de l'azimut souhaité vs heading du panorama
+        # Relative horizontal offset (0° = front axis of panorama, +90° = right, -90° = left)
         if center_azimuth_deg is not None and pano_heading_deg is not None:
-            rel_deg = (center_azimuth_deg - pano_heading_deg) % 360.0
-            center_x = int((rel_deg / 360.0) * w)
+            yaw_offset_deg = ((center_azimuth_deg - pano_heading_deg + 180.0) % 360.0) - 180.0
         else:
-            center_x = w // 2
+            yaw_offset_deg = 0.0
 
-        crop_w = max(256, int(w * max(0.2, min(0.6, fov_fraction))))
-        # Écarte le ciel extrême et le capot véhicule (bande verticale centrale 15%..85%)
-        top_y = int(h * 0.15)
-        bottom_y = int(h * 0.85)
-        left_x = center_x - crop_w // 2
+        out_w = min(max_width, max(512, int(w * max(0.24, min(0.42, fov_fraction)))))
+        out_h = max(360, int(round(out_w * 0.72)))
+        hfov_deg = max(68.0, min(105.0, fov_fraction * 270.0))
 
-        if 0 <= left_x and left_x + crop_w <= w:
-            cropped = rgb.crop((left_x, top_y, left_x + crop_w, bottom_y))
+        rectilinear = _project_equirectangular_gnomonic(
+            rgb,
+            yaw_offset_deg=yaw_offset_deg,
+            pitch_deg=4.0,
+            hfov_deg=hfov_deg,
+            out_width=out_w,
+            out_height=out_h,
+        )
+        if rectilinear is not None:
+            cropped = rectilinear
         else:
-            # Gestion circulaire (wrap-around 360°)
-            left_wrapped = left_x % w
-            canvas = Image.new("RGB", (crop_w, bottom_y - top_y))
-            first_part_w = min(crop_w, w - left_wrapped)
-            part1 = rgb.crop((left_wrapped, top_y, left_wrapped + first_part_w, bottom_y))
-            canvas.paste(part1, (0, 0))
-            if first_part_w < crop_w:
-                rem = crop_w - first_part_w
-                part2 = rgb.crop((0, top_y, rem, bottom_y))
-                canvas.paste(part2, (first_part_w, 0))
-            cropped = canvas
+            # Pillow fallback when OpenCV is unavailable
+            center_x = int((((yaw_offset_deg + 180.0) % 360.0) / 360.0) * w)
+            crop_w = max(256, int(w * max(0.2, min(0.6, fov_fraction))))
+            top_y = int(h * 0.15)
+            bottom_y = int(h * 0.85)
+            left_x = center_x - crop_w // 2
+            if 0 <= left_x and left_x + crop_w <= w:
+                cropped = rgb.crop((left_x, top_y, left_x + crop_w, bottom_y))
+            else:
+                left_wrapped = left_x % w
+                canvas = Image.new("RGB", (crop_w, bottom_y - top_y))
+                first_part_w = min(crop_w, w - left_wrapped)
+                part1 = rgb.crop((left_wrapped, top_y, left_wrapped + first_part_w, bottom_y))
+                canvas.paste(part1, (0, 0))
+                if first_part_w < crop_w:
+                    rem = crop_w - first_part_w
+                    part2 = rgb.crop((0, top_y, rem, bottom_y))
+                    canvas.paste(part2, (first_part_w, 0))
+                cropped = canvas
 
         if max(cropped.width, cropped.height) > max_width:
             cropped.thumbnail((max_width, max_width), Image.Resampling.LANCZOS)
@@ -194,29 +275,36 @@ def extract_multi_angle_views(
     preferred_azimuth_deg: float | None = None,
 ) -> list[tuple[str, bytes]]:
     """
-    Pour un panorama 360° équirectangulaire, découpe les façades latérales gauche (-90°) et droite (+90°)
-    par rapport à l'axe de la rue (plus la direction préférée si connue) afin de voir les façades perpendiculaires.
-    Pour une photo plate classique, retourne simplement la vue unique.
+    For a 360° equirectangular panorama, extract 4 rectilinear perspective (gnomonic) views
+    covering the forward/backward road axis (0°, 180°) and left/right side facades (-90°, +90°),
+    placing the target azimuth first when known.
+    For a standard flat photo, simply return the single view.
     """
     with Image.open(io.BytesIO(panorama_bytes)) as img:
         w, h = img.size
         is_equirect = w >= h * 1.7
 
     if not is_equirect:
-        return [("vue_directe", panorama_bytes)]
+        return [("direct", panorama_bytes)]
 
     base_heading = pano_heading_deg if pano_heading_deg is not None else 0.0
+    cardinals: list[tuple[str, float]] = [
+        ("road_ahead", base_heading % 360.0),
+        ("facade_right", (base_heading + 90.0) % 360.0),
+        ("road_behind", (base_heading + 180.0) % 360.0),
+        ("facade_left", (base_heading - 90.0) % 360.0),
+    ]
+
     if preferred_azimuth_deg is not None:
-        angles = [
-            ("azimut_cible", preferred_azimuth_deg),
-            ("facade_gauche", (base_heading - 85.0) % 360.0),
-            ("facade_droite", (base_heading + 85.0) % 360.0),
-        ]
+        pref_norm = preferred_azimuth_deg % 360.0
+        angles: list[tuple[str, float]] = [("target_azimuth", pref_norm)]
+        for tag, ang in cardinals:
+            diff = abs(((ang - pref_norm + 180.0) % 360.0) - 180.0)
+            if diff >= 25.0:
+                angles.append((tag, ang))
+        angles = angles[:4]
     else:
-        angles = [
-            ("facade_gauche", (base_heading - 85.0) % 360.0),
-            ("facade_droite", (base_heading + 85.0) % 360.0),
-        ]
+        angles = cardinals
 
     views: list[tuple[str, bytes]] = []
     for tag, angle in angles:
@@ -225,7 +313,7 @@ def extract_multi_angle_views(
             center_azimuth_deg=angle,
             pano_heading_deg=base_heading,
             fov_fraction=0.34,
-            max_width=1024,
+            max_width=960,
         )
         views.append((tag, crop))
     return views
@@ -239,11 +327,11 @@ def build_contact_sheet(
     max_cols: int = 3,
 ) -> bytes:
     """
-    Assemble 2 à 6 vues street-level numérotées (#1..#N) en une planche-contact unique (mosaïque JPEG)
-    pour réaliser un triage visuel multi-angles en 1 seul appel Gemini (économie de quota 5x).
+    Assemble 2 to 6 numbered street-level views (#1..#N) into a single contact sheet (JPEG mosaic)
+    to perform multi-angle visual triage in 1 Gemini call (5x quota savings).
     """
     if not tiles:
-        raise ValueError("Aucune tuile fournie pour la planche-contact.")
+        raise ValueError("No tiles provided for the contact sheet.")
 
     count = min(6, len(tiles))
     cols = min(max_cols, count) if count > 2 else count
@@ -269,7 +357,7 @@ def build_contact_sheet(
             )
             sheet.paste(tile_img, (x0, y0))
 
-        # Bordure et badge haute visibilité (#1, #2, ...)
+        # High-visibility border and badge (#1, #2, ...)
         draw.rectangle([x0, y0, x0 + tile_width - 1, y0 + tile_height - 1], outline=(6, 182, 212), width=2)
         badge_text = f" #{idx + 1} {label[:18]} "
         badge_w = min(tile_width - 12, max(84, len(badge_text) * 8 + 12))
@@ -283,15 +371,16 @@ def build_contact_sheet(
 
 def build_high_res_bbox_crops_strip(
     full_res_bytes: bytes,
-    boxes: list[tuple[str, int, int, int, int]],
+    boxes: list[tuple[str, int, int, int, int]] | list[tuple[str, int, int, int, int, bool]],
     *,
     margin_ratio: float = 0.14,
     tile_size: int = 440,
 ) -> bytes | None:
     """
-    Découpe dans l'image ORIGINALE pleine résolution (déjà transposée EXIF) jusqu'à 6 bounding boxes
-    [ymin, xmin, ymax, xmax] sur [0, 1000] avec une marge de contexte (+14%), puis les assemble en une
-    planche haute définition pour relecture Zoom OCR (méthode GeoAgent / Locus).
+    Crop up to 9 `[ymin, xmin, ymax, xmax]` bounding boxes on `[0, 1000]` from the full-resolution
+    ORIGINAL image (already EXIF-transposed) with a context margin (+14%), automatically mirror
+    boxes flagged `flip_h=True` (shop window reflections), and assemble a high-definition strip
+    for Zoom OCR re-reading (GeoAgent / DeepEyes method).
     """
     if not boxes:
         return None
@@ -301,7 +390,12 @@ def build_high_res_bbox_crops_strip(
         w, h = rgb.size
         tiles: list[tuple[str, bytes]] = []
 
-        for label, ymin, xmin, ymax, xmax in boxes[:9]:
+        for item in boxes[:9]:
+            if len(item) == 6:
+                label, ymin, xmin, ymax, xmax, flip_h = item  # type: ignore[misc]
+            else:
+                label, ymin, xmin, ymax, xmax = item  # type: ignore[misc]
+                flip_h = False
             bw = max(10, xmax - xmin)
             bh = max(10, ymax - ymin)
             pad_x = int(bw * margin_ratio)
@@ -315,7 +409,9 @@ def build_high_res_bbox_crops_strip(
                 continue
 
             crop = rgb.crop((px0, py0, px1, py1))
-            # Agrandit proprement les petits textes pour maximiser la lisibilité OCR dans Gemini
+            if flip_h:
+                crop = ImageOps.mirror(crop)
+            # Cleanly upscale small text to maximize OCR legibility in Gemini
             scale = min(3.5, tile_size / max(1, max(crop.width, crop.height)))
             target_w = max(96, int(crop.width * scale))
             target_h = max(64, int(crop.height * scale))
@@ -328,12 +424,76 @@ def build_high_res_bbox_crops_strip(
 
             buf = io.BytesIO()
             canvas.save(buf, format="JPEG", quality=92)
-            tiles.append((label[:18], buf.getvalue()))
+            tile_lbl = f"MIR:{label[:14]}" if flip_h else label[:18]
+            tiles.append((tile_lbl, buf.getvalue()))
 
     if not tiles:
         return None
 
     return build_contact_sheet(tiles, tile_width=tile_size, tile_height=tile_size, max_cols=3)
+
+
+def crop_bbox_for_zoom(
+    full_res_bytes: bytes,
+    bbox_0_1000: tuple[int, int, int, int],
+    *,
+    flip_horizontal: bool = False,
+    enhance_contrast: bool = False,
+    margin_ratio: float = 0.16,
+    max_size: int = 960,
+) -> bytes | None:
+    """
+    Crop a [ymin, xmin, ymax, xmax] (0..1000) region from the native full-resolution image
+    for the active `zoom_inspect_image` tool (DeepEyes / GeoVista pattern), with optional
+    horizontal mirroring (window reflections) and contrast/sharpness boost for plates/signs.
+    """
+    if not full_res_bytes:
+        return None
+    ymin, xmin, ymax, xmax = bbox_0_1000
+    ymin = max(0, min(990, int(ymin)))
+    xmin = max(0, min(990, int(xmin)))
+    ymax = max(ymin + 10, min(1000, int(ymax)))
+    xmax = max(xmin + 10, min(1000, int(xmax)))
+
+    with Image.open(io.BytesIO(full_res_bytes)) as src:
+        rgb = ImageOps.exif_transpose(src).convert("RGB")
+        w, h = rgb.size
+        bw = max(12, xmax - xmin)
+        bh = max(12, ymax - ymin)
+        pad_x = int(bw * margin_ratio)
+        pad_y = int(bh * margin_ratio)
+        px0 = int(max(0, xmin - pad_x) / 1000.0 * w)
+        py0 = int(max(0, ymin - pad_y) / 1000.0 * h)
+        px1 = int(min(1000, xmax + pad_x) / 1000.0 * w)
+        py1 = int(min(1000, ymax + pad_y) / 1000.0 * h)
+        if px1 - px0 < 10 or py1 - py0 < 10:
+            return None
+
+        crop = rgb.crop((px0, py0, px1, py1))
+        if flip_horizontal:
+            crop = ImageOps.mirror(crop)
+        # Gentle upscale (up to 3x) if the native crop is small to densify visual tokens
+        longest = max(crop.width, crop.height)
+        if longest < max_size:
+            scale = min(3.0, max_size / max(1, longest))
+            if scale > 1.15:
+                crop = crop.resize(
+                    (max(64, int(crop.width * scale)), max(64, int(crop.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+        elif longest > max_size:
+            crop.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+
+        if enhance_contrast:
+            from PIL import ImageEnhance, ImageFilter
+
+            crop = ImageOps.autocontrast(crop, cutoff=1)
+            crop = ImageEnhance.Contrast(crop).enhance(1.22)
+            crop = crop.filter(ImageFilter.SHARPEN)
+
+        out = io.BytesIO()
+        crop.save(out, format="JPEG", quality=93, optimize=True)
+        return out.getvalue()
 
 
 def build_exhaustiveness_inspection_sheet(
@@ -344,15 +504,15 @@ def build_exhaustiveness_inspection_sheet(
     tile_height: int = 390,
 ) -> bytes | None:
     """
-    Génère une planche-contact HD 6 zones à partir de l'image pleine résolution afin de forcer
-    l'inspection exhaustive des quatre quadrants, du fond de rue / horizon central zoomé et des
-    enseignes ou reflets subtils ignorés lors du survol global :
-      #1 HAUT-GAUCHE   [0..540, 0..540]
-      #2 HAUT-DROITE   [0..540, 460..1000]
-      #3 BAS-GAUCHE    [460..1000, 0..540]   (vitrines, reflets miroirs, trottoir, végétation)
-      #4 BAS-DROITE    [460..1000, 460..1000] (chaussée, marquages, grilles d'égout, bordures)
-      #5 FOND CENTRAL  [240..760, 270..730]  (carrefour au loin, miroirs, scooters, petits panneaux)
-      #6 AXE HAUT / CROP PRIORITAIRE (enseignes suspendues axiales ou découpe prioritaire zoomée)
+    Generate a 6-zone HD contact sheet from the full-resolution image to enforce exhaustive
+    inspection of the four quadrants, the zoomed central street background / horizon, and
+    subtle signs or reflections missed during a global scan:
+      #1 TOP-LEFT      [0..540, 0..540]
+      #2 TOP-RIGHT     [0..540, 460..1000]
+      #3 BOTTOM-LEFT   [460..1000, 0..540]   (shopfronts, mirror reflections, sidewalk, vegetation)
+      #4 BOTTOM-RIGHT  [460..1000, 460..1000] (roadway, markings, drain grates, curbs)
+      #5 CENTER-FAR    [240..760, 270..730]  (distant intersection, mirrors, scooters, small signs)
+      #6 TOP-AXIS / PRIORITY CROP (overhead hanging signs or zoomed priority crop)
     """
     if not full_res_bytes:
         return None
@@ -364,11 +524,11 @@ def build_exhaustiveness_inspection_sheet(
             return None
 
         sectors: list[tuple[str, int, int, int, int]] = [
-            ("Q1 Haut-Gauche", 0, 0, 540, 540),
-            ("Q2 Haut-Droite", 0, 460, 540, 1000),
-            ("Q3 Bas-Gauche/Reflet", 460, 0, 1000, 540),
-            ("Q4 Bas-Droite/Sol", 460, 460, 1000, 1000),
-            ("Z5 Fond-Carrefour", 240, 270, 760, 730),
+            ("Q1 Top-Left", 0, 0, 540, 540),
+            ("Q2 Top-Right", 0, 460, 540, 1000),
+            ("Q3 Bot-Left/Refl", 460, 0, 1000, 540),
+            ("Q4 Bot-Right/Road", 460, 460, 1000, 1000),
+            ("Z5 Far-Junction", 240, 270, 760, 730),
         ]
         if priority_boxes:
             lbl, ymin, xmin, ymax, xmax = priority_boxes[0]
@@ -384,7 +544,7 @@ def build_exhaustiveness_inspection_sheet(
                 )
             )
         else:
-            sectors.append(("Z6 Haut-Centre", 0, 240, 520, 760))
+            sectors.append(("Z6 Top-Center", 0, 240, 520, 760))
 
         tiles: list[tuple[str, bytes]] = []
         for label, ymin, xmin, ymax, xmax in sectors:

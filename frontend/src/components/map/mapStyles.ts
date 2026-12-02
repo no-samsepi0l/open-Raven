@@ -4,9 +4,9 @@ import { MAP_TILE_SOURCES } from "../../config";
 export type MapBaseMode = "dark" | "satellite";
 
 /**
- * Ciel MapLibre transparent (`alpha: 0` + `atmosphere-blend: 0`) afin que :
- * 1. Le canevas stellaire `#353535` (OceanIR) brille avec une netteté parfaite derrière le globe.
- * 2. L'atmosphère Rayleigh bleue native de MapLibre soit désactivée au profit de notre shader monochrome OceanIR.
+ * Transparent MapLibre sky (`alpha: 0` + `atmosphere-blend: 0`) so that:
+ * 1. The `#353535` starfield canvas (OceanIR) shines crisply behind the globe.
+ * 2. MapLibre's native blue Rayleigh atmosphere is disabled in favor of our monochrome OceanIR shader.
  */
 const OCEAN_IR_TRANSPARENT_SKY: StyleSpecification["sky"] = {
   "sky-color": "rgba(0, 0, 0, 0)",
@@ -19,8 +19,8 @@ const OCEAN_IR_TRANSPARENT_SKY: StyleSpecification["sky"] = {
 };
 
 /**
- * Éclairage directionnel haut-gauche (315° NO) aligné sur le shader du globe OceanIR
- * pour illuminer de manière cohérente les bâtiments 3D extrudés à fort zoom.
+ * Top-left directional lighting (315° NW) aligned with the OceanIR globe shader
+ * to consistently illuminate extruded 3D buildings at high zoom levels.
  */
 const OCEAN_IR_DIRECTIONAL_LIGHT: StyleSpecification["light"] = {
   anchor: "viewport",
@@ -102,8 +102,8 @@ export function buildGraticuleGeoJson(): GeoJSON.FeatureCollection {
 }
 
 /**
- * Génère un cercle géodésique stable sans bug d'antiméridien ni inversion d'hémisphère sur le Globe 3D.
- * Retourne à la fois un Polygon (remplissage subtil) et une LineString fermée (contour argenté net).
+ * Generates a stable geodesic circle without antimeridian artifacts or hemisphere inversion on the 3D Globe.
+ * Returns both a Polygon (subtle fill) and a closed LineString (crisp silver outline).
  */
 export function buildGeodesicCircleGeoJson(
   lng: number,
@@ -116,14 +116,14 @@ export function buildGeodesicCircleGeoJson(
   }
 
   const earthRadiusKm = 6371;
-  // Plafonne le rayon visuel à 650 km pour éviter toute déformation polaire ou croisement d'antiméridien
+  // Clamp visual radius to 650 km to avoid polar distortion or antimeridian crossing
   const clampedKm = Math.max(0.015, Math.min(650, radiusKm));
   const angDist = clampedKm / earthRadiusKm;
   const safeLat = Math.max(-78, Math.min(78, lat));
   const latRad = (safeLat * Math.PI) / 180;
   const lngRad = (lng * Math.PI) / 180;
 
-  // Sens anti-horaire strict (bearing décroissant) requis par GeoJSON/MapLibre Globe pour éviter le remplissage inversé !
+  // Strict counter-clockwise winding (decreasing bearing) required by GeoJSON/MapLibre Globe to prevent inverted fill
   const ring: [number, number][] = [];
   for (let i = 0; i <= steps; i++) {
     const bearing = -((i / steps) * 2 * Math.PI);
@@ -133,7 +133,7 @@ export function buildGeodesicCircleGeoJson(
     const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
     const y = Math.sin(bearing) * Math.sin(angDist) * Math.cos(latRad);
     const x = Math.cos(angDist) - Math.sin(latRad) * Math.sin(lat2);
-    // Garde une longitude continue autour de `lng` sans saut brutal ±180°
+    // Keep longitude continuous around `lng` without an abrupt ±180° jump
     const dLng = Math.atan2(y, x);
     const lngDeg = ((lngRad + dLng) * 180) / Math.PI;
     const latDeg = Math.max(-84, Math.min(84, (lat2 * 180) / Math.PI));
@@ -488,9 +488,9 @@ function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): Lay
 }
 
 /**
- * Palette monochrome exacte OceanIR :
- * - Continents mats #1e1e1e, Océans profonds #090909, Frontières nettes continues #686868,
- * - Labels pays gris argenté #a3a3a3, ZÉRO trait orange ni frontière maritime parasite.
+ * Exact OceanIR monochrome palette:
+ * - Matte continents #1e1e1e, deep oceans #090909, crisp solid borders #686868,
+ * - Silver-gray country labels #a3a3a3, ZERO orange lines or stray maritime borders.
  */
 function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecification | null {
   const id = layer.id;
@@ -502,8 +502,8 @@ function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecificat
     return null;
   }
 
-  // Supprime toute couche d'extrusion 3D semi-transparente native du style de base :
-  // notre couche `build3DBuildingsLayer()` 100 % opaque la remplace proprement.
+  // Strip any native semi-transparent 3D extrusion layer from the base style:
+  // our 100% opaque `build3DBuildingsLayer()` replaces it cleanly.
   if (layer.type === "fill-extrusion") {
     return null;
   }
@@ -560,7 +560,7 @@ function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecificat
         paint: { ...layer.paint, "line-color": "#303030", "line-opacity": 0.45 },
       };
     }
-    // Autoroutes & axes majeurs : gris neutre discret (aucun orange !)
+    // Motorways & major roads: subtle neutral gray (no orange!)
     if (id.includes("motorway")) {
       const isCasing = id.includes("casing");
       return {
@@ -772,9 +772,9 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
       .map(restyleLayerToOceanIrSilver)
       .filter((l): l is LayerSpecification => l !== null);
 
-    // Sépare strictement la géométrie au sol (fond, eau, routes, ponts, emprises 2D, frontières)
-    // des labels (`symbol`) : ainsi `3d-buildings` et `esri-satellite-layer` sont TOUJOURS au-dessus
-    // de toutes les routes et emprises 2D (aucune route ni polygone 2D ne traverse jamais les murs 3D !).
+    // Strictly separate ground geometry (background, water, roads, bridges, 2D footprints, boundaries)
+    // from labels (`symbol`): this keeps `3d-buildings` and `esri-satellite-layer` ALWAYS above
+    // all roads and 2D footprints (no road or 2D polygon ever clips through 3D walls).
     const groundLayers = tunedLayers.filter((l) => l.type !== "symbol");
     const symbolLayers = tunedLayers.filter((l) => l.type === "symbol");
 

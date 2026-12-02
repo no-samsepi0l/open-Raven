@@ -1,4 +1,4 @@
-"""Schémas Pydantic v2 de l'état partagé d'une enquête GEOINT."""
+"""Pydantic v2 schemas for the shared state of a GEOINT investigation."""
 
 from __future__ import annotations
 
@@ -49,11 +49,11 @@ SearchAreaType = Literal["region", "city"]
 
 
 class BoundingBox(BaseModel):
-    """Coordonnées normalisées Gemini [ymin, xmin, ymax, xmax] sur l'échelle explicite [0, 1000]."""
+    """Gemini normalized coordinates [ymin, xmin, ymax, xmax] on the explicit [0, 1000] scale."""
 
     scale: Literal[1000] = Field(
         default=1000,
-        description="Échelle normalisée explicite Gemini [0, 1000] alignée après exif_transpose()",
+        description="Explicit Gemini normalized [0, 1000] scale aligned after exif_transpose()",
     )
     ymin: int = Field(ge=0, le=1000)
     xmin: int = Field(ge=0, le=1000)
@@ -64,18 +64,18 @@ class BoundingBox(BaseModel):
     def validate_bounds(self) -> "BoundingBox":
         if self.ymax <= self.ymin or self.xmax <= self.xmin:
             raise ValueError(
-                f"BoundingBox invalide (ymax > ymin et xmax > xmin requis sur [0, 1000]): "
+                f"Invalid BoundingBox (requires ymax > ymin and xmax > xmin on [0, 1000]): "
                 f"[{self.ymin}, {self.xmin}, {self.ymax}, {self.xmax}]"
             )
         return self
 
     def as_list(self) -> list[int]:
-        """Retourne [ymin, xmin, ymax, xmax] normalisé sur [0, 1000]."""
+        """Return [ymin, xmin, ymax, xmax] normalized on [0, 1000]."""
         return [self.ymin, self.xmin, self.ymax, self.xmax]
 
     @classmethod
     def from_raw_box(cls, raw: list[int | float] | dict[str, int | float] | None) -> "BoundingBox | None":
-        """Normalise et sécurise une bounding box issue d'un modèle vers [0, 1000]."""
+        """Normalize and safely validate a model-produced bounding box to [0, 1000]."""
         if raw is None:
             return None
         if isinstance(raw, dict):
@@ -89,7 +89,7 @@ class BoundingBox(BaseModel):
             return None
 
         nums = [float(v) for v in vals]
-        # Si le modèle renvoie [0..1], convertit automatiquement en [0..1000]
+        # If the model returns [0..1], automatically convert to [0..1000]
         if max(nums) <= 1.0 and min(nums) >= 0.0:
             nums = [n * 1000.0 for n in nums]
 
@@ -105,7 +105,7 @@ class BoundingBox(BaseModel):
 
 
 class ExifMetadata(BaseModel):
-    """Métadonnées extraites sur l'image brute avant exif_transpose()."""
+    """Metadata extracted from the raw image before exif_transpose()."""
 
     has_exif: bool = False
     width: int
@@ -127,7 +127,7 @@ class ExifMetadata(BaseModel):
 
 
 class AdditionalPhotoItem(BaseModel):
-    """Photo supplémentaire liée à l'enquête (même endroit exact <= 30 m ou zone < 500 m)."""
+    """Additional photo linked to the investigation (exact same spot <= 30 m or within < 500 m)."""
 
     id: str
     filename: str
@@ -137,7 +137,7 @@ class AdditionalPhotoItem(BaseModel):
 
 
 class PredefinedSearchArea(BaseModel):
-    """Zone géographique prédéfinie (Région ou Ville) sélectionnée avant le lancement d'une recherche spécifique."""
+    """Predefined geographic area (Region or City) selected before starting a specific search."""
 
     id: str | None = None
     label: str = Field(min_length=1, max_length=240)
@@ -154,7 +154,7 @@ class PredefinedSearchArea(BaseModel):
 
 
 class ClueFootprintZone(BaseModel):
-    """Zone géographique dans laquelle un élément observé (flore, sol, poteau, architecture...) est typique."""
+    """Geographic area where an observed feature (flora, soil, utility pole, architecture, etc.) is typical."""
 
     label: str
     center_lat: float = Field(ge=-90.0, le=90.0)
@@ -164,7 +164,7 @@ class ClueFootprintZone(BaseModel):
 
 
 class ClueConvergenceZone(BaseModel):
-    """Zone d'intersection mathématique où le maximum d'indices indépendants convergent simultanément."""
+    """Mathematical intersection zone where the maximum number of independent clues converge simultaneously."""
 
     rank: int = Field(ge=1)
     label: str
@@ -180,7 +180,7 @@ class ClueConvergenceZone(BaseModel):
 
 
 class ElementEllipseLobe(BaseModel):
-    """Zone géographique élémentaire (ellipse orientée) représentant la présence d'un indice dans la zone du Cycle 1."""
+    """Elementary geographic zone (oriented ellipse) representing a clue's presence within the Cycle 1 area."""
 
     center_lat: float = Field(ge=-90.0, le=90.0)
     center_lng: float = Field(ge=-180.0, le=180.0)
@@ -190,7 +190,7 @@ class ElementEllipseLobe(BaseModel):
 
 
 class ElementSpatialFootprint(BaseModel):
-    """Empreinte spatiale d'un élément visuel spécifique à l'intérieur de la zone du Cycle 1."""
+    """Spatial footprint of a specific visual element inside the Cycle 1 zone."""
 
     index: int = Field(ge=1)
     clue_id: str | None = None
@@ -202,7 +202,7 @@ class ElementSpatialFootprint(BaseModel):
 
 
 class IntersectionOverlay(BaseModel):
-    """Résultat complet de l'intersection par grille dense 2D (Cycle 2) : zones violettes, recouvrements verts et noyau rouge."""
+    """Full result of the 2D dense-grid intersection (Cycle 2): purple zones, green overlaps, and red core."""
 
     cycle: int = 2
     parent_label: str
@@ -216,8 +216,21 @@ class IntersectionOverlay(BaseModel):
     geojson: dict[str, object] = Field(default_factory=dict)
 
 
+class NeuralGeoCluster(BaseModel):
+    """Spatial probability cluster produced by the local neural prior (PLONK S² Flow + GeoCLIP)."""
+
+    rank: int = Field(ge=1)
+    label: str
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    radius_km: float = Field(gt=0.0)
+    probability_mass: float = Field(ge=0.0, le=1.0)
+    sample_count: int = Field(default=1, ge=1)
+    consensus_models: list[str] = Field(default_factory=list)
+
+
 class VisualClue(BaseModel):
-    """Indice visuel forensique structuré avec certitude, bounding box et empreintes géographiques."""
+    """Structured forensic visual clue with confidence, bounding box, and geographic footprints."""
 
     id: str
     category: ClueCategory
@@ -231,7 +244,7 @@ class VisualClue(BaseModel):
 
 
 class ForensicReport(BaseModel):
-    """Sortie structurée de ForensicExtractorAgent."""
+    """Structured output of ForensicExtractorAgent."""
 
     summary: str
     environment_type: EnvironmentType = "unknown"
@@ -251,12 +264,14 @@ class ForensicReport(BaseModel):
     ocr_strings: list[str] = Field(default_factory=list)
     clues: list[VisualClue] = Field(default_factory=list)
     convergence_zones: list[ClueConvergenceZone] = Field(default_factory=list)
+    neural_geo_clusters: list[NeuralGeoCluster] = Field(default_factory=list)
+    neural_geo_backends: list[str] = Field(default_factory=list)
     initial_region_hints: list[str] = Field(default_factory=list)
     model_used: str
 
 
 class WebSearchRecord(BaseModel):
-    """Trace d'une requête de recherche Web ou d'image inversée OSINT."""
+    """Record of an OSINT web search or reverse image search query."""
 
     id: str
     cycle: int
@@ -267,6 +282,7 @@ class WebSearchRecord(BaseModel):
         "google_grounding",
         "reverse_image",
         "dem_horizon",
+        "zoom_inspect",
     ]
     query: str
     result_count: int
@@ -275,7 +291,7 @@ class WebSearchRecord(BaseModel):
 
 
 class OverpassQueryRecord(BaseModel):
-    """Trace d'une requête Overpass QL validée et exécutée."""
+    """Record of a validated and executed Overpass QL query."""
 
     id: str
     cycle: int
@@ -290,7 +306,7 @@ class OverpassQueryRecord(BaseModel):
 
 
 class GeoZone(BaseModel):
-    """Zone de recherche progressive Macro -> Micro sur la carte."""
+    """Progressive Macro -> Micro search zone on the map."""
 
     level: GeoZoneLevel
     label: str
@@ -301,7 +317,7 @@ class GeoZone(BaseModel):
 
 
 class GeoCandidate(BaseModel):
-    """Candidat géographique classé produit par GeoHypothesizerAgent."""
+    """Ranked geographic candidate produced by GeoHypothesizerAgent."""
 
     id: str
     rank: int = Field(ge=1)
@@ -333,14 +349,14 @@ class GeoCandidate(BaseModel):
 
 
 class StreetPhoto(BaseModel):
-    """Photo street-level ou orthophoto aérienne centrée (servie par ID interne)."""
+    """Street-level photo or centered aerial orthophoto (served by internal ID)."""
 
     id: str
     provider: Literal["panoramax", "kartaview", "mapillary", "wikimedia", "esri_aerial", "google_street_view"]
     image_url: str
     proxy_url: str | None = Field(
         default=None,
-        description="Endpoint proxy sécurisé /api/investigations/{id}/photos/{photo_id}",
+        description="Secure proxy endpoint /api/investigations/{id}/photos/{photo_id}",
     )
     viewer_url: str | None = None
     lat: float = Field(ge=-90.0, le=90.0)
@@ -354,7 +370,7 @@ class StreetPhoto(BaseModel):
 
 
 class VisualVerificationResult(BaseModel):
-    """Résultat de la comparaison géométrique et structurelle pour un candidat."""
+    """Result of geometric and structural comparison for a candidate."""
 
     candidate_id: str
     cycle: int
@@ -372,7 +388,7 @@ class VisualVerificationResult(BaseModel):
 
 
 class CycleCritique(BaseModel):
-    """Synthèse critique déclenchant un cycle de raffinement ciblé."""
+    """Critical summary triggering a targeted refinement cycle."""
 
     cycle: int
     best_score: int = Field(ge=0, le=100)
@@ -382,7 +398,7 @@ class CycleCritique(BaseModel):
 
 
 class ReverseImageSample(BaseModel):
-    """Échantillon visuel issu de la recherche inversée, trié par score IA et confirmable par l'utilisateur."""
+    """Visual sample from reverse image search, ranked by AI score and confirmable by the user."""
 
     id: str
     cycle: int = 1
@@ -402,7 +418,7 @@ class ReverseImageSample(BaseModel):
 
 
 class ExcludedLocation(BaseModel):
-    """Faux résultat explicitement rejeté par l'utilisateur (exclu des cycles suivants)."""
+    """False result explicitly rejected by the user (excluded from subsequent cycles)."""
 
     label: str
     lat: float = Field(ge=-90.0, le=90.0)
@@ -411,7 +427,7 @@ class ExcludedLocation(BaseModel):
 
 
 class VerificationLinks(BaseModel):
-    """Liens directs de vérification manuelle pour l'analyste."""
+    """Direct manual verification links for the analyst."""
 
     google_maps: str
     google_street_view: str
@@ -421,7 +437,7 @@ class VerificationLinks(BaseModel):
 
 
 class FinalVerdict(BaseModel):
-    """Verdict GEOINT final émis par OrchestratorAgent."""
+    """Final GEOINT verdict issued by OrchestratorAgent."""
 
     lat: float = Field(ge=-90.0, le=90.0)
     lng: float = Field(ge=-180.0, le=180.0)
@@ -443,7 +459,7 @@ class FinalVerdict(BaseModel):
 
 
 class InvestigationState(BaseModel):
-    """État partagé complet d'une enquête multi-agents."""
+    """Complete shared state of a multi-agent investigation."""
 
     investigation_id: str
     status: InvestigationStatus = "queued"
@@ -473,7 +489,7 @@ class InvestigationState(BaseModel):
 
 
 class InvestigationStartResponse(BaseModel):
-    """Réponse 202 Accepted de POST /api/investigate."""
+    """202 Accepted response for POST /api/investigate."""
 
     investigation_id: str
     status: InvestigationStatus

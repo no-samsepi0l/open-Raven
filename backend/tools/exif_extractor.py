@@ -1,4 +1,4 @@
-"""Extraction EXIF / GPS / XMP sur les octets bruts AVANT toute transformation d'image."""
+"""EXIF / GPS / XMP extraction from raw bytes BEFORE any image transformation."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def _dms_to_decimal(values: list[Any], ref: str | None) -> float | None:
 
 
 def _extract_raw_xmp_summary(raw_bytes: bytes) -> dict[str, str]:
-    """Détecte les champs XMP textuels courants (CreateDate, CreatorTool, GPS) sans dépendance lourde."""
+    """Detect common textual XMP fields (CreateDate, CreatorTool, GPS) without heavy dependencies."""
     xmp_start = raw_bytes.find(b"<x:xmpmeta")
     if xmp_start == -1:
         return {}
@@ -66,7 +66,7 @@ def extract_exif_from_raw_bytes(
     image_format: str,
     orientation_applied: bool,
 ) -> ExifMetadata:
-    """Lit les métadonnées EXIF/XMP/GPS sur les octets bruts avant exif_transpose()."""
+    """Read EXIF/XMP/GPS metadata from raw bytes before exif_transpose()."""
     tags = exifread.process_file(io.BytesIO(raw_bytes), details=False, strict=False)
     xmp_tags = _extract_raw_xmp_summary(raw_bytes)
 
@@ -141,7 +141,7 @@ def extract_exif_from_raw_bytes(
 
 
 def inspect_raw_image_header(raw_bytes: bytes) -> tuple[int, int, str, int]:
-    """Retourne (width, height, format, orientation_tag) sans décoder inutilement."""
+    """Return (width, height, format, orientation_tag) without unnecessary full decoding."""
     with Image.open(io.BytesIO(raw_bytes)) as img:
         raw_w, raw_h = img.size
         fmt = (img.format or "JPEG").upper()

@@ -121,25 +121,25 @@ export function useModelSettings() {
           ...item,
           status: "ready",
           configured: true,
-          detail: `Actif (${uiOrCount} clé${uiOrCount > 1 ? "s" : ""} UI · Vision :free & frontier, relais anti-503)`,
+          detail: `Active (${uiOrCount} UI key${uiOrCount > 1 ? "s" : ""} · Vision :free & frontier, anti-503 relay)`,
         };
       }
       if (item.id === "gemini") {
         if (!item.configured && (uiGeminiCount > 0 || hasUiPaidGemini)) {
           const parts: string[] = [];
-          if (uiGeminiCount > 0) parts.push(`${uiGeminiCount} clé${uiGeminiCount > 1 ? "s" : ""} Free UI`);
-          if (hasUiPaidGemini) parts.push("Clé Tier 1 Payante (UI)");
+          if (uiGeminiCount > 0) parts.push(`${uiGeminiCount} Free UI key${uiGeminiCount > 1 ? "s" : ""}`);
+          if (hasUiPaidGemini) parts.push("Paid Tier 1 Key (UI)");
           return {
             ...item,
             status: "ready",
             configured: true,
-            detail: `Actif (${parts.join(" + ")})`,
+            detail: `Active (${parts.join(" + ")})`,
           };
         }
         if (item.configured && hasUiPaidGemini && !item.detail.includes("Tier 1")) {
           return {
             ...item,
-            detail: `${item.detail} + Clé Tier 1 Payante (UI)`,
+            detail: `${item.detail} + Paid Tier 1 Key (UI)`,
           };
         }
       }

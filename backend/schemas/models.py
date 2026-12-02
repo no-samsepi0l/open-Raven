@@ -1,4 +1,4 @@
-"""Schémas Pydantic v2 pour les modèles IA, la configuration dynamique et les providers."""
+"""Pydantic v2 schemas for AI models, dynamic configuration, and providers."""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ ModelProvider = Literal["gemini", "openrouter"]
 
 
 class ModelInfo(BaseModel):
-    """Métadonnées d'un modèle Gemini ou OpenRouter exposé par GET /api/models."""
+    """Metadata for a Gemini or OpenRouter model exposed by GET /api/models."""
 
     id: str
     display_name: str
     tier: ModelTier
-    badge_label: Literal["Gratuit", "Payant", "Personnalisé"]
+    badge_label: Literal["Free", "Paid", "Custom"]
     provider: ModelProvider = "gemini"
     supports_thinking_level: bool
     allowed_thinking_levels: list[ThinkingLevel] = Field(default_factory=list)
@@ -31,7 +31,7 @@ class ModelInfo(BaseModel):
 
 
 class ModelConfigOverride(BaseModel):
-    """Surcharge dynamique passée à POST /api/investigate sans redémarrer le serveur."""
+    """Dynamic override passed to POST /api/investigate without restarting the server."""
 
     reasoning_model: str | None = Field(default=None, min_length=1, max_length=128)
     fast_model: str | None = Field(default=None, min_length=1, max_length=128)
@@ -42,24 +42,24 @@ class ModelConfigOverride(BaseModel):
     time_budget_seconds: int | None = Field(default=None, ge=15, le=900)
     api_keys: list[str] | None = Field(
         default=None,
-        description="Pool optionnel de clés API Gemini Free Tier (jamais persisté dans l'état ni les exports).",
+        description="Optional pool of Gemini Free Tier API keys (never persisted in state or exports).",
     )
     use_paid_api: bool | None = Field(
         default=None,
-        description="Active le routage Tier 1 sur la clé API Gemini payante (ex. gemini-4-neon ou hydrogen payant).",
+        description="Enable Tier 1 routing on the paid Gemini API key (e.g. gemini-4-neon or paid hydrogen).",
     )
     paid_api_key: str | None = Field(
         default=None,
-        description="Clé API Gemini payante dédiée (jamais persistée dans l'état ni les exports).",
+        description="Dedicated paid Gemini API key (never persisted in state or exports).",
     )
     openrouter_api_keys: list[str] | None = Field(
         default=None,
-        description="Pool optionnel de clés API OpenRouter (jamais persisté dans l'état ni les exports).",
+        description="Optional pool of OpenRouter API keys (never persisted in state or exports).",
     )
 
 
 class ResolvedModelConfig(BaseModel):
-    """Configuration effective résolue pour une enquête donnée (sans aucun secret API)."""
+    """Effective resolved configuration for a given investigation (without any API secrets)."""
 
     reasoning_model: str
     fast_model: str
@@ -73,15 +73,15 @@ class ResolvedModelConfig(BaseModel):
 
 
 class DrilldownRequest(BaseModel):
-    """Requête interactive de fin de cycle : continuer dans la zone OU refaire le cycle en excluant les faux résultats."""
+    """Interactive end-of-cycle request: drill down into the zone OR retry the cycle excluding false positives."""
 
     mode: Literal["continue_zone", "retry_exclude"] = Field(
         default="continue_zone",
-        description="'continue_zone' affine dans la zone retenue ; 'retry_exclude' exclut les faux résultats et relance.",
+        description="'continue_zone' refines within the chosen zone; 'retry_exclude' excludes false results and retries.",
     )
     target_stage: Literal["city", "district", "street"] = Field(
         default="district",
-        description="Palier cible : 'city', 'district' (quartier) ou 'street' (rue/adresse exacte).",
+        description="Target stage: 'city', 'district', or 'street' (exact street/address).",
     )
     focus_label: str | None = Field(default=None, max_length=200)
     focus_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
@@ -89,7 +89,7 @@ class DrilldownRequest(BaseModel):
     focus_radius_m: float = Field(default=2500.0, ge=50.0, le=50000.0)
     exclude_current_candidates: bool = Field(
         default=False,
-        description="Si True, ajoute les candidats du dernier cycle à la liste noire d'exclusion.",
+        description="If True, adds candidates from the last cycle to the exclusion blacklist.",
     )
     thinking_level: ThinkingLevel = "high"
     time_budget_seconds: int | None = Field(default=None, ge=15, le=900)
@@ -97,25 +97,25 @@ class DrilldownRequest(BaseModel):
 
 
 class FinalizeRequest(BaseModel):
-    """Verrouille définitivement le résultat choisi par l'utilisateur."""
+    """Permanently lock the user-selected result."""
 
     candidate_id: str | None = None
 
 
 class ReverseSampleDecisionRequest(BaseModel):
-    """Confirmation ou rejet manuel par l'utilisateur d'un échantillon de recherche d'image inversée."""
+    """Manual user confirmation or rejection of a reverse image search sample."""
 
     decision: Literal["pending", "confirmed", "rejected"]
 
 
 class ExtraPhotoProximityRequest(BaseModel):
-    """Mise à jour de la contrainte de distance d'une photo supplémentaire."""
+    """Update the distance constraint for an additional photo."""
 
     proximity: Literal["exact_spot", "within_500m"]
 
 
 class GeoAreaOption(BaseModel):
-    """Région ou ville administrative résolue (avec polygone GeoJSON simplifié pour surbrillance carte)."""
+    """Resolved administrative region or city (with simplified GeoJSON polygon for map highlighting)."""
 
     id: str
     label: str
@@ -133,7 +133,7 @@ class GeoAreaOption(BaseModel):
 
 
 class GeoAreaSearchResponse(BaseModel):
-    """Réponse de GET /api/geo/search-areas."""
+    """Response for GET /api/geo/search-areas."""
 
     query: str
     scope: Literal["all", "region", "city"]
@@ -141,20 +141,20 @@ class GeoAreaSearchResponse(BaseModel):
 
 
 class GeoAreaPointResponse(BaseModel):
-    """Réponse de GET /api/geo/area-at."""
+    """Response for GET /api/geo/area-at."""
 
     area: GeoAreaOption | None = None
 
 
 class ModelsResponse(BaseModel):
-    """Réponse de GET /api/models."""
+    """Response for GET /api/models."""
 
     models: list[ModelInfo]
     defaults: ResolvedModelConfig
 
 
 class ProviderStatusItem(BaseModel):
-    """Statut opérationnel d'un provider externe ou local."""
+    """Operational status of an external or local provider."""
 
     id: Literal[
         "gemini",
@@ -174,6 +174,6 @@ class ProviderStatusItem(BaseModel):
 
 
 class ProvidersStatusResponse(BaseModel):
-    """Réponse de GET /api/providers/status."""
+    """Response for GET /api/providers/status."""
 
     providers: list[ProviderStatusItem]

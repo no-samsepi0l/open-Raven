@@ -1,4 +1,4 @@
-"""Agent 1 : ForensicExtractorAgent — Extraction EXIF, inventaire forensique exhaustif en 2 passes & bounding boxes [0, 1000]."""
+"""Agent 1: ForensicExtractorAgent — EXIF extraction, 2-pass exhaustive forensic inventory & [0, 1000] bounding boxes."""
 
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ from backend.schemas.investigation import (
     UrbanScale,
     VisualClue,
 )
-from backend.tools.image_utils import build_exhaustiveness_inspection_sheet
+from backend.tools.image_utils import build_exhaustiveness_inspection_sheet, build_high_res_bbox_crops_strip
+from backend.tools.local_ocr import extract_ocr_from_image_async, extract_ocr_on_crops_async, is_local_ocr_available
 from backend.tools.spatial_intersection import compute_clue_zone_intersections
 
 _TEXT_CLUE_CATEGORIES: frozenset[str] = frozenset(
@@ -49,11 +50,11 @@ class _RawVisualClue(BaseModel):
     confidence: float = Field(default=0.65, ge=0.0, le=1.0)
     bbox_2d: list[int] | None = Field(
         default=None,
-        description="Bounding box normalisée Gemini [ymin, xmin, ymax, xmax] sur l'échelle [0, 1000] de l'image complète.",
+        description="Gemini normalized bounding box [ymin, xmin, ymax, xmax] on the [0, 1000] scale of the full image.",
     )
     regional_zones: list[_RawClueFootprintZone] = Field(
         default_factory=list,
-        description="1 à 2 zones géographiques où cet élément précis est typique (pour calcul d'intersection).",
+        description="1 to 2 geographic zones where this specific feature is typical (for intersection calculation).",
     )
 
 
@@ -148,7 +149,7 @@ def _convert_raw_clue(raw_clue: _RawVisualClue, clue_id: str) -> VisualClue:
 
 
 class ForensicExtractorAgent(BaseAgent):
-    """Analyse l'image transposée + EXIF brut en 2 passes (globale + mosaïque HD 6 zones) pour extraire le maximum d'indices."""
+    """Analyze the EXIF-transposed image + raw EXIF in 2 passes (global + 6-zone HD mosaic) to extract maximum clues."""
 
     name = "ForensicExtractorAgent"
 
@@ -161,12 +162,12 @@ class ForensicExtractorAgent(BaseAgent):
             "agent_started",
             {
                 "agent": self.name,
-                "step": "Inventaire forensique rapide & bounding boxes [0, 1000]",
+                "step": "Fast forensic inventory & bounding boxes [0, 1000]",
                 "model": ctx.state.config.fast_model,
                 "thinking_level": "low",
                 "message": (
-                    "Extraction mécanique multi-couches sur modèle rapide (enseignes, OCR, marquages, architecture, "
-                    "véhicules, végétation) — 100 % du quota modèle fort réservé à la triangulation géographique."
+                    "Multi-layer mechanical extraction on fast model (signs, OCR, road markings, architecture, "
+                    "vehicles, vegetation) — 100% of strong model quota reserved for geographic triangulation."
                 ),
             },
             agent=self.name,
@@ -180,10 +181,10 @@ class ForensicExtractorAgent(BaseAgent):
             + ctx.build_additional_images_prompt_block(for_forensic=True)
         )
 
-        # Piste 3 (Répartition intelligente des rôles) :
-        # L'inventaire forensique & bounding boxes tourne sur `role="fast"` (ex. 3.5-flash-lite, quasi zéro 503
-        # et quota séparé), afin de ne JAMAIS consommer ni déclencher de 503 sur Hydrogen / 3.8-Flash avant
-        # l'étape critique de raisonnement géographique (`GeoHypothesizerAgent` + Venn).
+        # Track 3 (Smart role splitting):
+        # Forensic inventory & bounding boxes run on `role="fast"` (e.g. 3.5-flash-lite, near-zero 503s
+        # and separate quota), so we NEVER consume or trigger 503s on Hydrogen / 3.8-Flash before
+        # the critical geographic reasoning stage (`GeoHypothesizerAgent` + Venn).
         budget_s = ctx.state.config.time_budget_seconds
         pass1_slot_cap = 22.0 if (budget_s is not None and budget_s <= 120) else 32.0
 
@@ -210,7 +211,7 @@ class ForensicExtractorAgent(BaseAgent):
             if not raw_clue.label.strip():
                 continue
             cand_clue = _convert_raw_clue(raw_clue, f"clue_{len(clues) + 1:02d}")
-            # Évite uniquement les doublons exacts de Passe 1
+            # Avoid only exact duplicates from Pass 1
             duplicate = next(
                 (
                     ex
@@ -233,8 +234,8 @@ class ForensicExtractorAgent(BaseAgent):
 
         summary_text = raw_output.summary.strip()
 
-        # Passe 2 systématique sur toute vraie photo (>= 640px) uniquement si suffisamment de budget temps reste (>= 42s)
-        # pour ne jamais priver GeoHypothesizerAgent de son temps d'enquête dans les budgets serrés (30s-60s) !
+        # Systematic Pass 2 on any real photo (>= 640px) only if enough time budget remains (>= 42s)
+        # so GeoHypothesizerAgent is never starved of investigation time under tight budgets (30s-60s)!
         can_run_micro_sweep = (
             bool(ctx.full_res_image_bytes)
             and max(exif.width, exif.height) >= 640
@@ -246,11 +247,58 @@ class ForensicExtractorAgent(BaseAgent):
                 for c in sorted(clues, key=lambda item: item.confidence)
                 if c.bbox is not None and c.category in _TEXT_CLUE_CATEGORIES
             ]
+            # Dedicated HD multi-crop strip for the top 9 text/sign/plate boxes (with automatic mirror flip on reflections!)
+            hd_crop_boxes = [
+                (
+                    c.label,
+                    c.bbox.ymin,
+                    c.bbox.xmin,
+                    c.bbox.ymax,
+                    c.bbox.xmax,
+                    c.category == "reflection_interior",
+                )
+                for c in sorted(
+                    [cl for cl in clues if cl.bbox is not None and cl.category in _TEXT_CLUE_CATEGORIES],
+                    key=lambda item: (0 if item.category == "reflection_interior" else 1, item.confidence),
+                )[:9]
+                if c.bbox is not None
+            ]
             sheet_bytes = build_exhaustiveness_inspection_sheet(
                 ctx.full_res_image_bytes,
                 priority_boxes=priority_boxes,
             )
-            if sheet_bytes:
+            crops_strip_bytes = (
+                build_high_res_bbox_crops_strip(ctx.full_res_image_bytes, hd_crop_boxes)
+                if hd_crop_boxes
+                else None
+            )
+
+            # Local optical OCR via RapidOCR (PP-OCRv6 ONNX, $0 CPU) on HD crops / storefront reflections
+            local_ocr_hits: list[dict[str, object]] = []
+            if is_local_ocr_available():
+                try:
+                    if hd_crop_boxes:
+                        local_ocr_hits = await extract_ocr_on_crops_async(
+                            ctx.full_res_image_bytes,
+                            hd_crop_boxes,
+                            min_score=0.55,
+                            max_crops=6,
+                        )
+                    else:
+                        local_ocr_hits = await extract_ocr_from_image_async(
+                            ctx.full_res_image_bytes,
+                            try_mirror=False,
+                            min_score=0.62,
+                        )
+                    for hit in local_ocr_hits:
+                        txt_val = str(hit.get("text") or "").strip()
+                        sc_val = float(hit.get("score") or 0.0)
+                        if txt_val and sc_val >= 0.72 and txt_val not in ocr_seen:
+                            ocr_seen.append(txt_val)
+                except Exception:
+                    local_ocr_hits = []
+
+            if sheet_bytes or crops_strip_bytes:
                 existing_compact = [
                     {
                         "id": c.id,
@@ -261,21 +309,45 @@ class ForensicExtractorAgent(BaseAgent):
                     }
                     for c in clues
                 ]
+                micro_contents: list[object] = [image_part]
+                if sheet_bytes:
+                    micro_contents.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
+                if crops_strip_bytes:
+                    micro_contents.append(types.Part.from_bytes(data=crops_strip_bytes, mime_type="image/jpeg"))
+                local_ocr_hint = ""
+                if local_ocr_hits:
+                    formatted_hits = ", ".join(
+                        f"'{h['text']}' ({int(round(float(h['score']) * 100))}%"
+                        f"{' · mirrored' if h.get('mirrored') else ''})"
+                        for h in local_ocr_hits[:10]
+                    )
+                    local_ocr_hint = (
+                        f"\nLOCAL OPTICAL OCR READING (RapidOCR PP-OCRv6 on HD crops): {formatted_hits}. "
+                        "Visually verify and confirm these exact texts in `clue_ocr_updates` / `refined_ocr_strings`."
+                    )
+                micro_contents.append(
+                    build_micro_sweep_prompt(existing_compact)
+                    + (
+                        "\nNOTE: An additional zoomed HD crops strip (with horizontal mirror 'MIR:' "
+                        "already applied to storefront reflections) is attached — use it to read exact texts."
+                        if crops_strip_bytes
+                        else ""
+                    )
+                    + local_ocr_hint
+                )
                 try:
                     micro_deadline = ctx.sub_deadline(20.0, reserve_s=32.0, libre_max_s=38.0)
                     micro_out, _ = await ctx.gateway.generate_structured(
-                        contents=[
-                            image_part,
-                            types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"),
-                            build_micro_sweep_prompt(existing_compact),
-                        ],
+                        contents=micro_contents,
                         response_schema=_RawMicroSweepOutput,
                         config=ctx.state.config,
                         role="fast",
                         system_instruction=(
-                            "Tu es un inspecteur forensique micro-détails OSINT/GEOINT. "
-                            "Extrais tous les éléments visuels manquants et déchiffre les textes lointains, "
-                            "verticaux, droite->gauche ou reflétés dans les vitrines sans rien inventer."
+                            "You are an OSINT/GEOINT micro-detail forensic inspector. "
+                            "Extract all missed visual features and decipher distant, vertical, "
+                            "right-to-left, or storefront-reflected texts without inventing anything. "
+                            "Write all labels, descriptions, geographic implications, and micro-details in clear, concise English "
+                            "(preserving original native OCR/sign text verbatim)."
                         ),
                         thinking_level="low",
                         max_output_tokens=16384,
@@ -288,7 +360,7 @@ class ForensicExtractorAgent(BaseAgent):
                     )
                     ctx.check_cancelled()
 
-                    # 1. Applique les mises à jour OCR HD sur les indices existants
+                    # 1. Apply HD OCR updates to existing clues
                     clues_by_id = {c.id: c for c in clues}
                     for upd in micro_out.clue_ocr_updates:
                         target = clues_by_id.get(upd.clue_id.strip())
@@ -298,7 +370,7 @@ class ForensicExtractorAgent(BaseAgent):
                             if clean_ocr not in ocr_seen:
                                 ocr_seen.append(clean_ocr)
 
-                    # 2. Fusionne les nouveaux micro-indices non redondants
+                    # 2. Merge new non-redundant micro-clues
                     for raw_extra in micro_out.additional_clues:
                         if not raw_extra.label.strip():
                             continue
@@ -336,17 +408,17 @@ class ForensicExtractorAgent(BaseAgent):
                         if clean and clean not in ocr_seen:
                             ocr_seen.append(clean)
                     if micro_out.micro_details:
-                        summary_text += " | Micro-détails HD : " + "; ".join(micro_out.micro_details[:4])
+                        summary_text += " | HD micro-details: " + "; ".join(micro_out.micro_details[:4])
                 except Exception:
                     pass
 
-        # Calcul déterministe de l'intersection spatiale multi-indices sur la TOTALITÉ des indices extraits (Passe 1 + Passe 2)
+        # Deterministic multi-clue spatial intersection across ALL extracted clues (Pass 1 + Pass 2)
         convergence_zones = compute_clue_zone_intersections(clues, top_k=3)
         if convergence_zones:
             top_cz = convergence_zones[0]
             cz_geo = GeoZone(
                 level="region" if top_cz.effective_radius_km > 35.0 else "district",
-                label=f"Intersection {top_cz.matched_clues_count}/{top_cz.total_zoned_clues} indices · {top_cz.label}",
+                label=f"Intersection {top_cz.matched_clues_count}/{top_cz.total_zoned_clues} clues · {top_cz.label}",
                 center_lat=top_cz.center_lat,
                 center_lng=top_cz.center_lng,
                 radius_km=max(1.0, top_cz.effective_radius_km),
@@ -358,7 +430,7 @@ class ForensicExtractorAgent(BaseAgent):
                 agent=self.name,
             )
 
-        # Utilise l'azimut EXIF si Gemini n'a pas estimé la direction caméra
+        # Fall back to EXIF compass heading if Gemini did not estimate the camera heading
         cam_heading = raw_output.estimated_camera_heading_deg
         if cam_heading is None and exif.gps_img_direction_deg is not None:
             cam_heading = exif.gps_img_direction_deg
@@ -400,7 +472,7 @@ class ForensicExtractorAgent(BaseAgent):
         )
         ctx.state.forensic_report = report
 
-        # Synchronise l'ensemble des indices (avec et sans bbox, incluant les OCR mis à jour en Passe 2)
+        # Synchronize all clues (with and without bbox, including Pass 2 updated OCR)
         ctx.emit(
             "bbox_ready",
             {

@@ -24,6 +24,12 @@ function tierBadgeClass(tier: ModelInfo["tier"]): string {
   return "bg-white/[0.04] text-zinc-400 border border-white/10";
 }
 
+function tierBadgeLabel(tier: ModelInfo["tier"]): string {
+  if (tier === "free") return "Free";
+  if (tier === "paid") return "Paid";
+  return "Custom";
+}
+
 function isOpenRouterInfo(m: ModelInfo | undefined, id: string): boolean {
   return m?.provider === "openrouter" || id.includes("/");
 }
@@ -57,7 +63,7 @@ export function ModelQuickSelector({
     runtimeActiveModel &&
       runtimeActiveModel !== selectedModel &&
       runtimeActiveModel !== `${selectedModel} (OpenRouter)` &&
-      runtimeActiveModel !== `${selectedModel} (Payant · Tier 1)`
+      runtimeActiveModel !== `${selectedModel} (Paid · Tier 1)`
   );
 
   const openRouterFree = models.filter((m) => isOpenRouterInfo(m, m.id) && m.tier === "free");
@@ -102,7 +108,7 @@ export function ModelQuickSelector({
                       </span>
                     )}
                     <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${tierBadgeClass(m.tier)}`}>
-                      {m.badge_label}
+                      {tierBadgeLabel(m.tier)}
                     </span>
                   </div>
                 </div>
@@ -142,13 +148,13 @@ export function ModelQuickSelector({
               currentInfo?.tier ?? "custom"
             )}`}
           >
-            {currentInfo?.badge_label ?? "Custom"}
+            {currentInfo ? tierBadgeLabel(currentInfo.tier) : "Custom"}
           </span>
         )}
         {switched && (
           <span
             className="rounded border border-orange-400/35 bg-orange-500/10 px-1.5 py-0.5 font-mono text-[10px] text-orange-300 max-w-[190px] truncate"
-            title={`Actif en cours d'enquête : ${runtimeActiveModel}`}
+            title={`Active during investigation: ${runtimeActiveModel}`}
           >
             {runtimeActiveModel}
           </span>
@@ -160,14 +166,14 @@ export function ModelQuickSelector({
         <div className="absolute left-0 top-full z-50 mt-1.5 w-[355px] rounded-xl ocean-glass p-2">
           {!hasOpenRouterKey && (
             <div className="mb-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[10px] text-zinc-400 leading-snug">
-              Ajoutez une clé <span className="text-zinc-200 font-medium">OpenRouter</span> dans{" "}
-              <span className="text-zinc-200 font-medium">Paramètres IA</span> pour activer les modèles Vision{" "}
-              <span className="font-mono text-emerald-300">:free</span> (sans erreur 503 Google).
+              Add an <span className="text-zinc-200 font-medium">OpenRouter</span> key in{" "}
+              <span className="text-zinc-200 font-medium">AI Settings</span> to enable{" "}
+              <span className="font-mono text-emerald-300">:free</span> Vision models (no Google 503 errors).
             </div>
           )}
           <div className="max-h-80 overflow-y-auto pr-0.5">
             {renderGroup(
-              "OpenRouter Vision · Gratuit",
+              "OpenRouter Vision · Free",
               openRouterFree,
               onRefreshOpenRouter ? (
                 <button
@@ -178,22 +184,22 @@ export function ModelQuickSelector({
                   }}
                   disabled={refreshingOpenRouter}
                   className="flex items-center gap-1 rounded border border-white/12 bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9px] text-zinc-300 hover:bg-white/10 hover:text-white disabled:opacity-50 cursor-pointer"
-                  title="Récupérer la liste live des modèles Vision gratuits actifs sur OpenRouter"
+                  title="Fetch the live list of active free Vision models on OpenRouter"
                 >
                   <RefreshCw className={`h-2.5 w-2.5 ${refreshingOpenRouter ? "animate-spin" : ""}`} />
                   <span>Live</span>
                 </button>
               ) : undefined
             )}
-            {renderGroup("Gemini Direct · Gratuit", geminiFree)}
+            {renderGroup("Gemini Direct · Free", geminiFree)}
             {!hasPaidGeminiKey && frontierPaid.length > 0 && (
               <div className="mb-1.5 mt-1 rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-1.5 text-[10px] text-amber-200/85 leading-snug">
-                Ajoutez votre clé <span className="font-medium text-amber-100">Gemini Payante (Tier 1)</span> dans{" "}
-                <span className="font-medium text-amber-100">Paramètres IA</span> pour activer{" "}
-                <span className="font-mono">Gemini 4 Neon</span> (sans 503 Free Tier).
+                Add your <span className="font-medium text-amber-100">Paid Gemini (Tier 1)</span> key in{" "}
+                <span className="font-medium text-amber-100">AI Settings</span> to unlock{" "}
+                <span className="font-mono">Gemini 4 Neon</span> (no Free Tier 503s).
               </div>
             )}
-            {renderGroup("Modèles Frontier · Payant (Tier 1)", frontierPaid)}
+            {renderGroup("Frontier Models · Paid (Tier 1)", frontierPaid)}
           </div>
         </div>
       )}

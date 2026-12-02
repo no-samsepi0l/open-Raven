@@ -1,1 +1,1 @@
-"""Outils métier GEOINT : EXIF, normalisation image, validation Overpass QL et liens externes."""
+"""GEOINT domain tools: EXIF, image normalization, Overpass QL validation, and external links."""

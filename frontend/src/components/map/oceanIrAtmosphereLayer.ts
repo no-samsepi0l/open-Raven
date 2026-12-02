@@ -1,7 +1,7 @@
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MapLibreMap } from "maplibre-gl";
 
 /**
- * Inversion exacte d'une matrice 4x4 column-major (convention WebGL / gl-matrix).
+ * Exact inversion of a column-major 4x4 matrix (WebGL / gl-matrix convention).
  */
 function invertMat4(m: ArrayLike<number>, out: Float32Array): boolean {
   const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
@@ -81,12 +81,12 @@ void main() {
   float perpDist = sqrt(d2);
   float rho = perpDist / u_globe_radius;
 
-  // Au-delà de la couronne atmosphérique externe -> laisse le ciel étoilé #353535 intact
+  // Beyond the outer atmospheric corona -> leave the #353535 starfield untouched
   if (rho >= 1.055) {
     discard;
   }
 
-  // Direction d'éclairage studio OceanIR (haut-gauche avant en espace caméra)
+  // OceanIR studio lighting direction (upper-left front in camera space)
   vec3 lightDir = normalize(vec3(-0.62, 0.64, 0.45));
 
   if (rho <= 1.0) {
@@ -102,11 +102,11 @@ void main() {
     float fresnel = 1.0 - mu;
     float ndotl = dot(N, lightDir);
 
-    // 1. Illumination directionnelle douce haut-gauche + ombre profonde bas-droite
+    // 1. Soft upper-left directional illumination + deep lower-right shadow
     float keyLit = smoothstep(-0.15, 0.92, ndotl);
     float shadowSide = smoothstep(0.18, -0.78, ndotl);
 
-    // 2. Voile atmosphérique interne concentrique OceanIR (mêlant gradient lisse et paliers subtils)
+    // 2. OceanIR concentric inner atmospheric veil (blending smooth gradient and subtle steps)
     float limbZone = smoothstep(0.56, 1.0, rho);
     float steppedLimb = floor(limbZone * 7.0 + 0.35) / 7.0;
     float concentricHaze = mix(pow(fresnel, 2.15), steppedLimb * limbZone, 0.34);
@@ -116,30 +116,30 @@ void main() {
     float litAlpha = keyLit * (0.048 + 0.055 * pow(fresnel, 1.4)) * u_inner_strength;
     float shadowAlpha = shadowSide * 0.21 * (1.0 - 0.55 * limbZone) * u_inner_strength;
 
-    // 3. Liseré argenté fin et net sur la circonférence exacte du globe (rho ~ 0.992..1.000)
+    // 3. Fine crisp silver rim along the exact globe circumference (rho ~ 0.992..1.000)
     float innerRim = smoothstep(0.985, 0.999, rho) * (0.72 + 0.28 * smoothstep(-0.4, 0.8, ndotl));
     float rimAlpha = innerRim * 0.34;
 
-    // Composition prémultipliée sur le globe (préserve alpha de destination = 1.0)
+    // Premultiplied compositing over the globe (preserves destination alpha = 1.0)
     vec3 accumRgb = vec3(0.0);
     float remain = 1.0;
 
-    // Ombre d'abord (assombrit vers le noir profond #080808 côté mer d'Arabie / océan Indien)
+    // Shadow first (darkens toward deep black #080808 on the Arabian Sea / Indian Ocean side)
     float aShadow = shadowAlpha * u_blend;
     remain *= (1.0 - aShadow);
 
-    // Lumière diffuse argentée haut-gauche
+    // Soft silver diffuse light from upper-left
     float aLit = litAlpha * u_blend;
     accumRgb += vec3(0.82, 0.82, 0.83) * aLit * remain;
     remain *= (1.0 - aLit);
 
-    // Brume atmosphérique concentrique grise vers le limbe
+    // Concentric gray atmospheric haze toward the limb
     float aHaze = hazeAlpha * u_blend;
     vec3 hazeTone = mix(vec3(0.28, 0.28, 0.28), vec3(0.46, 0.46, 0.47), smoothstep(0.72, 1.0, rho));
     accumRgb += hazeTone * aHaze * remain;
     remain *= (1.0 - aHaze);
 
-    // Liseré horizon argenté
+    // Silver horizon rim
     float aRim = rimAlpha * u_blend;
     accumRgb += vec3(0.62, 0.62, 0.63) * aRim * remain;
     remain *= (1.0 - aRim);
@@ -149,7 +149,7 @@ void main() {
     return;
   }
 
-  // Halo atmosphérique externe subtil juste autour du limbe (1.000 < rho < 1.055)
+  // Subtle outer atmospheric halo just outside the limb (1.000 < rho < 1.055)
   vec3 closestPt = rd * tClosest - u_globe_position;
   vec3 edgeNormal = normalize(closestPt);
   float edgeLight = 0.68 + 0.32 * smoothstep(-0.5, 0.85, dot(edgeNormal, lightDir));
@@ -264,9 +264,9 @@ export interface OceanIrAtmosphereLayer extends CustomLayerInterface {
 }
 
 /**
- * Couche WebGL personnalisée MapLibre v5 reproduisant l'éclairage directionnel monochrome,
- * les anneaux atmosphériques concentriques internes et le liseré argenté du globe OceanIR.
- * Insérée sous les labels (`symbol`) pour que les noms de pays/océans restent parfaitement nets.
+ * Custom MapLibre v5 WebGL layer reproducing monochrome directional lighting,
+ * concentric inner atmospheric rings, and the silver rim of the OceanIR globe.
+ * Inserted below labels (`symbol`) so country and ocean names stay razor-sharp.
  */
 export function createOceanIrAtmosphereLayer(): OceanIrAtmosphereLayer {
   let mapInstance: MapLibreMap | null = null;
@@ -341,7 +341,7 @@ export function createOceanIrAtmosphereLayer(): OceanIrAtmosphereLayer {
 
       if (!invertMat4(options.projectionMatrix, invProj)) return;
 
-      // Position exacte du centre du globe (0, 0, 0) dans le repère caméra MapLibre
+      // Exact position of the globe center (0, 0, 0) in MapLibre camera space
       const mvp = options.modelViewProjectionMatrix;
       const clipW = mvp[15];
       if (!Number.isFinite(clipW) || Math.abs(clipW) < 1e-9) return;

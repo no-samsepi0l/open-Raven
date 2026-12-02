@@ -1,4 +1,4 @@
-"""Fabrique d'agrégateur street-level enregistrant tous les providers gratuits configurés."""
+"""Street-level imagery aggregator factory registering all configured free providers."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from backend.providers.wikimedia import WikimediaCommonsProvider
 
 
 def build_default_imagery_aggregator(settings: Settings | None = None) -> StreetImageryAggregator:
-    """Enregistre Panoramax STAC, KartaView, Mapillary v4 (si token), Wikimedia Commons et le squelette GSV."""
+    """Register Panoramax STAC, KartaView, Mapillary v4 (if token set), Wikimedia Commons, and the GSV stub."""
     cfg = settings or get_settings()
     providers = [
         PanoramaxProvider(user_agent=cfg.http_user_agent),

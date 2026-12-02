@@ -1,4 +1,4 @@
-"""Provider gratuit Wikimedia Commons Geosearch API (monuments, places et façades, 0 clé)."""
+"""Free Wikimedia Commons Geosearch API provider (landmarks, squares, and facades, no key)."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ _NON_STREET_TITLE_KEYWORDS = (
 
 
 class WikimediaCommonsProvider(StreetImageryProvider):
-    """Recherche les photographies géolocalisées sur Wikimedia Commons (namespace 6, gratuit, 0 clé)."""
+    """Search geotagged photographs on Wikimedia Commons (namespace 6, free, no API key)."""
 
     name = "wikimedia"
 
@@ -131,7 +131,7 @@ class WikimediaCommonsProvider(StreetImageryProvider):
             license_short = str((extmeta.get("LicenseShortName") or {}).get("value") or "").strip()[:40]
             attribution = " — ".join(p for p in ("Wikimedia Commons", artist_clean, license_short) if p)
 
-            # Azimut optionnel parfois présent dans GPSImgDirection (extmetadata)
+            # Optional azimuth sometimes present in GPSImgDirection (extmetadata)
             heading_raw = (extmeta.get("GPSImgDirection") or {}).get("value")
             compass_deg = None
             if heading_raw is not None:

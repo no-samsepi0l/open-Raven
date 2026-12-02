@@ -1,4 +1,4 @@
-"""Interface abstraite StreetImageryProvider et utilitaires géodésiques."""
+"""Abstract StreetImageryProvider interface and geodesic utilities."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from backend.schemas.investigation import StreetPhoto
 
 
 def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    """Calcule la distance géodésique en mètres entre deux coordonnées WGS84."""
+    """Compute the geodesic distance in meters between two WGS84 coordinates."""
     r = 6371000.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     d_phi = math.radians(lat2 - lat1)
@@ -19,7 +19,7 @@ def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def azimuth_delta(angle_a: float | None, angle_b: float | None) -> float | None:
-    """Écart angulaire minimal [0..180] degrés entre deux azimuts."""
+    """Minimum angular difference [0..180] degrees between two azimuths."""
     if angle_a is None or angle_b is None:
         return None
     diff = abs((angle_a - angle_b + 180.0) % 360.0 - 180.0)
@@ -27,7 +27,7 @@ def azimuth_delta(angle_a: float | None, angle_b: float | None) -> float | None:
 
 
 def bbox_from_radius(lat: float, lng: float, radius_m: float) -> tuple[float, float, float, float]:
-    """Calcule [min_lng, min_lat, max_lng, max_lat] pour un rayon en mètres."""
+    """Compute [min_lng, min_lat, max_lng, max_lat] for a radius in meters."""
     d_lat = radius_m / 111320.0
     cos_lat = max(0.05, math.cos(math.radians(lat)))
     d_lng = radius_m / (111320.0 * cos_lat)
@@ -40,13 +40,13 @@ def bbox_from_radius(lat: float, lng: float, radius_m: float) -> tuple[float, fl
 
 
 class StreetImageryProvider(ABC):
-    """Contrat abstrait pour tous les providers street-level (Panoramax, Mapillary, Wikimedia, futur GSV)."""
+    """Abstract contract for all street-level providers (Panoramax, Mapillary, Wikimedia, future GSV)."""
 
     name: str
 
     @abstractmethod
     def is_available(self) -> bool:
-        """Indique si le provider est actif et utilisable."""
+        """Return whether the provider is active and ready to use."""
 
     @abstractmethod
     async def search_nearby(
@@ -58,4 +58,4 @@ class StreetImageryProvider(ABC):
         preferred_azimuth_deg: float | None = None,
         limit: int = 6,
     ) -> list[StreetPhoto]:
-        """Recherche les photos de rue réelles dans un rayon donné."""
+        """Search for real street-level photos within a given radius."""

@@ -1,4 +1,4 @@
-"""Connecteur gratuit sans clé KartaView / OpenStreetCam (API v2.0 publique) pour l'imagerie street-level."""
+"""Free keyless KartaView / OpenStreetCam (public v2.0 API) connector for street-level imagery."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ KARTAVIEW_NEARBY_URL = "https://api.openstreetcam.org/2.0/photo/"
 
 
 class KartaViewProvider(StreetImageryProvider):
-    """Recherche d'images street-level ouvertes mondiales via KartaView (0 € / aucune clé API)."""
+    """Search worldwide open street-level imagery via KartaView ($0 / no API key)."""
 
     name = "kartaview"
 
@@ -137,5 +137,5 @@ class KartaViewProvider(StreetImageryProvider):
                     p.azimuth_delta_deg = azimuth_delta(p.compass_angle_deg, preferred_azimuth_deg)
                 return photos[:limit]
         except Exception as exc:
-            logger.debug("KartaView indisponible autour de (%s,%s) : %s", lat, lng, exc)
+            logger.debug("KartaView unavailable around (%s,%s): %s", lat, lng, exc)
             return []

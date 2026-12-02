@@ -1,4 +1,4 @@
-"""Résolution rapide de zones administratives (Régions & Villes) avec polygones GeoJSON simplifiés et cache spatial."""
+"""Fast administrative area resolution (Regions & Cities) with simplified GeoJSON polygons and a spatial cache."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ _REGION_TYPES = {
 
 
 def clear_admin_boundary_caches() -> None:
-    """Vide les caches mémoire (utile pour les tests unitaires)."""
+    """Clear in-memory caches (useful for unit tests)."""
     _SEARCH_CACHE.clear()
     for bucket in _SPATIAL_CACHE.values():
         bucket.clear()
@@ -78,7 +78,7 @@ def _haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def _ring_signed_area(ring: list[list[float]]) -> float:
-    """Aire signée (formule de Gauss) : > 0 = sens anti-horaire (CCW, RFC 7946 extérieur)."""
+    """Signed area (shoelace formula): > 0 = counter-clockwise (CCW, RFC 7946 exterior ring)."""
     if len(ring) < 3:
         return 0.0
     acc = 0.0
@@ -130,7 +130,7 @@ def _bbox_area_of_ring(ring: list[list[float]]) -> float:
 
 
 def simplify_geojson_geometry(raw_geojson: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Nettoie, décime et garantit l'orientation RFC 7946 (CCW extérieur) pour MapLibre Globe 3D."""
+    """Clean, decimate, and enforce RFC 7946 winding order (CCW exterior) for MapLibre Globe 3D."""
     if not isinstance(raw_geojson, dict):
         return None
     gtype = raw_geojson.get("type")
@@ -164,7 +164,7 @@ def simplify_geojson_geometry(raw_geojson: dict[str, Any] | None) -> dict[str, A
             polys.append((_bbox_area_of_ring(outer), rings))
         if not polys:
             return None
-        # Conserve les plus grands polygones (évite d'envoyer des milliers de micro-îlots)
+        # Keep the largest polygons (avoids sending thousands of tiny islets)
         polys.sort(key=lambda item: item[0], reverse=True)
         top_polys = [rings for _, rings in polys[:12]]
         if len(top_polys) == 1:
@@ -175,7 +175,7 @@ def simplify_geojson_geometry(raw_geojson: dict[str, Any] | None) -> dict[str, A
 
 
 def build_geodesic_polygon(lat: float, lng: float, radius_m: float, steps: int = 48) -> dict[str, Any]:
-    """Construit un polygone circulaire géodésique CCW (fallback propre si l'API ne renvoie pas de polygone)."""
+    """Build a CCW circular geodesic polygon (clean fallback when the API returns no polygon)."""
     earth_r = 6371000.0
     clamped_m = max(500.0, min(650_000.0, float(radius_m)))
     ang = clamped_m / earth_r
@@ -217,7 +217,7 @@ def _point_in_ring(lng: float, lat: float, ring: list[list[float]]) -> bool:
 
 
 def point_in_geojson(lng: float, lat: float, geometry: dict[str, Any] | None) -> bool:
-    """Teste rapidement si (lng, lat) appartient à un Polygon ou MultiPolygon GeoJSON."""
+    """Quickly test whether (lng, lat) lies inside a GeoJSON Polygon or MultiPolygon."""
     if not isinstance(geometry, dict):
         return False
     gtype = geometry.get("type")
@@ -249,7 +249,7 @@ def _bbox_and_radius(
     lng: float,
     area_type: AreaType,
 ) -> tuple[list[float], float]:
-    """Convertit la boundingbox Nominatim [south, north, west, east] en [min_lng, min_lat, max_lng, max_lat] + rayon."""
+    """Convert a Nominatim boundingbox [south, north, west, east] to [min_lng, min_lat, max_lng, max_lat] plus radius."""
     if isinstance(raw_bbox, list) and len(raw_bbox) == 4:
         try:
             south, north, west, east = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
@@ -394,7 +394,7 @@ async def search_admin_areas(
     limit: int = 6,
     user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)",
 ) -> list[dict[str, Any]]:
-    """Recherche des régions ou villes par texte et retourne leurs polygones GeoJSON prêts pour la carte."""
+    """Search regions or cities by text and return map-ready GeoJSON polygons."""
     cleaned = " ".join(query.strip().split())
     if len(cleaned) < 2:
         return []
@@ -406,11 +406,11 @@ async def search_admin_areas(
     if cached is not None and (now - cached[0]) < _CACHE_TTL_SECONDS:
         return cached[1][:clamped_limit]
 
-    headers = {"User-Agent": user_agent, "Accept-Language": "fr,en"}
+    headers = {"User-Agent": user_agent, "Accept-Language": "en"}
     results: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0), headers=headers) as client:
-        # 1. Nominatim (fournit les vrais contours administratifs polygon_geojson=1)
+        # 1. Nominatim (provides true administrative boundaries via polygon_geojson=1)
         try:
             await _acquire_nominatim_slot()
             params: dict[str, Any] = {
@@ -428,7 +428,7 @@ async def search_admin_areas(
 
             resp = await client.get(NOMINATIM_SEARCH_URL, params=params)
             raw_items = resp.json() if resp.status_code == 200 else []
-            # Si featureType="state" est trop strict (ex. pays ou département), retente sans filtre featureType
+            # If featureType="state" is too strict (e.g., country or department), retry without featureType filter
             if (not isinstance(raw_items, list) or not raw_items) and "featureType" in params:
                 await _acquire_nominatim_slot()
                 params.pop("featureType", None)
@@ -447,7 +447,7 @@ async def search_admin_areas(
                     if normalized is None or normalized["id"] in seen_ids:
                         continue
                     if scope != "all" and normalized["area_type"] != scope:
-                        # Garde uniquement si aucun résultat exact n'est trouvé plus loin
+                        # Keep only if no exact match is found further down
                         continue
                     seen_ids.add(normalized["id"])
                     results.append(normalized)
@@ -456,7 +456,7 @@ async def search_admin_areas(
                     if len(results) >= clamped_limit:
                         break
 
-                # Si le filtre strict a tout éliminé (ex. recherche d'une métropole en mode région), assouplit
+                # If the strict filter eliminated everything (e.g., searching a metropolitan area in region mode), relax it
                 if not results:
                     for item in raw_items:
                         if not isinstance(item, dict):
@@ -469,9 +469,9 @@ async def search_admin_areas(
                         if len(results) >= clamped_limit:
                             break
         except Exception as exc:
-            logger.warning("Nominatim search_admin_areas échec pour %r (%s) — fallback Photon", cleaned, exc)
+            logger.warning("Nominatim search_admin_areas failed for %r (%s) — falling back to Photon", cleaned, exc)
 
-        # 2. Fallback Photon (sans contour administratif -> polygone géodésique propre)
+        # 2. Photon fallback (no administrative boundary -> clean geodesic polygon)
         if not results:
             try:
                 resp = await client.get(PHOTON_SEARCH_URL, params={"q": cleaned, "limit": clamped_limit + 2})
@@ -528,7 +528,7 @@ async def search_admin_areas(
                         if len(results) >= clamped_limit:
                             break
             except Exception as exc:
-                logger.warning("Photon search_admin_areas échec pour %r : %s", cleaned, exc)
+                logger.warning("Photon search_admin_areas failed for %r: %s", cleaned, exc)
 
     if results:
         if len(_SEARCH_CACHE) >= _MAX_SEARCH_CACHE:
@@ -548,26 +548,26 @@ async def resolve_area_at_point(
     user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)",
 ) -> dict[str, Any] | None:
     """
-    Résout la région ou la ville administrative sous le pointeur (lat, lng) avec son polygone GeoJSON.
-    Utilise un cache spatial point-dans-polygone en O(k) (< 1 ms) avant tout appel Nominatim.
+    Resolve the administrative region or city under the cursor (lat, lng) with its GeoJSON polygon.
+    Uses an O(k) point-in-polygon spatial cache (< 1 ms) before making any Nominatim call.
     """
     clamped_lat = max(-85.0, min(85.0, float(lat)))
-    # Normalise la longitude dans [-180, 180]
+    # Normalize longitude to [-180, 180]
     norm_lng = ((float(lng) + 180.0) % 360.0) - 180.0
 
     is_country_zoom = scope == "region" and map_zoom < 3.2
     cache_bucket = "country" if is_country_zoom else scope
 
-    # 1. Cache spatial instantané (< 1 ms si la souris reste dans la même région ou ville déjà connue)
+    # 1. Instant spatial cache (< 1 ms while the pointer stays inside an already known region or city)
     cached = _lookup_spatial_cache(cache_bucket, clamped_lat, norm_lng)
     if cached is not None:
         return cached
 
-    headers = {"User-Agent": user_agent, "Accept-Language": "fr,en"}
+    headers = {"User-Agent": user_agent, "Accept-Language": "en"}
     nominatim_zoom = 3 if is_country_zoom else (5 if scope == "region" else 10)
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(9.0, connect=4.5), headers=headers) as client:
-        # 2. Nominatim /reverse avec polygon_geojson=1
+        # 2. Nominatim /reverse with polygon_geojson=1
         try:
             await _acquire_nominatim_slot()
             resp = await client.get(
@@ -583,11 +583,11 @@ async def resolve_area_at_point(
                 },
             )
             data = resp.json() if resp.status_code == 200 else None
-            # Si on clique en plein océan -> Nominatim renvoie {"error": "Unable to geocode"}
+            # If clicking in open ocean -> Nominatim returns {"error": "Unable to geocode"}
             if isinstance(data, dict) and data.get("error"):
                 return None
 
-            # Si zoom=5 (région) ne renvoie pas de polygone ou rien de clair, essaie zoom=3 (pays)
+            # If zoom=5 (region) returns no polygon or nothing clear, try zoom=3 (country)
             if (
                 scope == "region"
                 and not is_country_zoom
@@ -611,14 +611,14 @@ async def resolve_area_at_point(
             if isinstance(data, dict) and not data.get("error"):
                 normalized = _normalize_nominatim_item(data, preferred_scope=scope, source="nominatim")
                 if normalized is not None:
-                    # Force le type cohérent avec la portée sélectionnée pour l'UI
+                    # Force area_type to match the UI-selected scope
                     normalized["area_type"] = scope
                     _store_in_spatial_cache(cache_bucket, normalized)
                     return normalized
         except Exception as exc:
-            logger.warning("Nominatim resolve_area_at_point échec (%s) — fallback Photon", exc)
+            logger.warning("Nominatim resolve_area_at_point failed (%s) — falling back to Photon", exc)
 
-        # 3. Fallback Photon /reverse
+        # 3. Photon /reverse fallback
         try:
             resp = await client.get(
                 PHOTON_REVERSE_URL,
@@ -670,6 +670,6 @@ async def resolve_area_at_point(
                         _store_in_spatial_cache(cache_bucket, fallback_area)
                         return fallback_area
         except Exception as exc:
-            logger.warning("Photon reverse fallback échec : %s", exc)
+            logger.warning("Photon reverse fallback failed: %s", exc)
 
     return None

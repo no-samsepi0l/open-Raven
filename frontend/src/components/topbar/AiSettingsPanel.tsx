@@ -38,12 +38,18 @@ const TIME_BUDGET_OPTIONS: Array<{ value: number | null; label: string }> = [
   { value: 60, label: "1m" },
   { value: 120, label: "2m" },
   { value: 180, label: "3m" },
-  { value: null, label: "Libre" },
+  { value: null, label: "No limit" },
 ];
 
 function maskKey(k: string): string {
   if (k.length <= 10) return "••••••••";
   return `${k.slice(0, 6)}••••${k.slice(-4)}`;
+}
+
+function tierBadgeLabel(tier: ModelInfo["tier"]): string {
+  if (tier === "free") return "Free";
+  if (tier === "paid") return "Paid";
+  return "Custom";
 }
 
 export function AiSettingsPanel({
@@ -143,7 +149,7 @@ export function AiSettingsPanel({
         }`}
       >
         <SlidersHorizontal className={`h-3.5 w-3.5 ${config.use_paid_api ? "text-amber-300" : "text-zinc-300"}`} />
-        <span className="hidden sm:inline">Paramètres IA</span>
+        <span className="hidden sm:inline">AI Settings</span>
         {config.use_paid_api && (
           <span className="rounded border border-amber-400/35 bg-amber-500/20 px-1 py-0.2 font-mono text-[9px] text-amber-200">
             TIER 1
@@ -161,9 +167,9 @@ export function AiSettingsPanel({
           <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-100">
-                Paramètres IA &amp; Clés Multi-API
+                AI Settings &amp; Multi-API Keys
               </h3>
-              <p className="text-[11px] text-zinc-400">Persisté localement dans localStorage</p>
+              <p className="text-[11px] text-zinc-400">Stored locally in localStorage</p>
             </div>
             <button
               type="button"
@@ -177,7 +183,7 @@ export function AiSettingsPanel({
           <div className="mt-3 space-y-3.5 text-xs">
             <div>
               <div className="mb-1 flex items-center justify-between">
-                <label className="block text-[11px] font-medium text-zinc-300">Modèle principal</label>
+                <label className="block text-[11px] font-medium text-zinc-300">Primary Model</label>
                 {onRefreshOpenRouter && (
                   <button
                     type="button"
@@ -186,7 +192,7 @@ export function AiSettingsPanel({
                     className="flex items-center gap-1 text-[10px] font-mono text-emerald-300 hover:text-emerald-200 disabled:opacity-50 cursor-pointer"
                   >
                     <RefreshCw className={`h-2.5 w-2.5 ${refreshingOpenRouter ? "animate-spin" : ""}`} />
-                    <span>Rafraîchir OpenRouter</span>
+                    <span>Refresh OpenRouter</span>
                   </button>
                 )}
               </div>
@@ -206,34 +212,34 @@ export function AiSettingsPanel({
                 className="w-full rounded-lg border border-white/12 bg-black/70 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-white/35 focus:outline-none"
               >
                 {openRouterFreeModels.length > 0 && (
-                  <optgroup label="OpenRouter Vision (Gratuit — 0 €)">
+                  <optgroup label="OpenRouter Vision (Free — $0)">
                     {openRouterFreeModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.display_name} [Gratuit · OR]
+                        {m.display_name} [Free · OR]
                       </option>
                     ))}
                   </optgroup>
                 )}
                 {geminiFreeModels.length > 0 && (
-                  <optgroup label="Gemini Direct (Gratuit — 0 €)">
+                  <optgroup label="Gemini Direct (Free — $0)">
                     {geminiFreeModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.display_name} [{m.badge_label}]
+                        {m.display_name} [{tierBadgeLabel(m.tier)}]
                       </option>
                     ))}
                   </optgroup>
                 )}
                 {paidFrontierModels.length > 0 && (
-                  <optgroup label="Modèles Frontier (Payant)">
+                  <optgroup label="Frontier Models (Paid)">
                     {paidFrontierModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.display_name} [{m.badge_label}]
+                        {m.display_name} [{tierBadgeLabel(m.tier)}]
                       </option>
                     ))}
                   </optgroup>
                 )}
                 {!models.some((m) => m.id === config.reasoning_model) && (
-                  <option value="__custom__">Personnalisé : {config.reasoning_model}</option>
+                  <option value="__custom__">Custom: {config.reasoning_model}</option>
                 )}
               </select>
 
@@ -243,7 +249,7 @@ export function AiSettingsPanel({
                   value={customId}
                   onChange={(e) => setCustomId(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && applyCustomModel()}
-                  placeholder="ID perso (ex. nvidia/nemotron-3.5-super-vl:free)"
+                  placeholder="Custom ID (e.g. nvidia/nemotron-3.5-super-vl:free)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/60 px-2.5 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:border-white/35 focus:outline-none"
                 />
                 <button
@@ -259,7 +265,7 @@ export function AiSettingsPanel({
 
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-300">Modèle rapide</label>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-300">Fast Model</label>
                 <input
                   type="text"
                   value={config.fast_model}
@@ -268,7 +274,7 @@ export function AiSettingsPanel({
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-zinc-300">Modèle secours</label>
+                <label className="mb-1 block text-[11px] font-medium text-zinc-300">Fallback Model</label>
                 <input
                   type="text"
                   value={config.fallback_model}
@@ -278,13 +284,13 @@ export function AiSettingsPanel({
               </div>
             </div>
 
-            {/* Option dédiée API Gemini Payante (Tier 1 + Gemini 4 Neon) */}
+            {/* Dedicated Paid Gemini API option (Tier 1 + Gemini 4 Neon) */}
             <div className="rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <Sparkles className="h-3.5 w-3.5 text-amber-300 shrink-0" />
                   <span className="text-[11px] font-semibold text-amber-100">
-                    Option API Gemini Payante (Tier 1)
+                    Paid Gemini API Option (Tier 1)
                   </span>
                 </div>
                 <button
@@ -299,8 +305,8 @@ export function AiSettingsPanel({
                   }`}
                   title={
                     config.use_paid_api
-                      ? "Désactiver l'API Payante (retour 0 € Free Tier)"
-                      : "Activer l'API Payante Tier 1 avec Gemini 4 Neon"
+                      ? "Disable Paid API (return to $0 Free Tier)"
+                      : "Enable Tier 1 Paid API with Gemini 4 Neon"
                   }
                 >
                   <span
@@ -327,7 +333,7 @@ export function AiSettingsPanel({
                       <Check className="h-3 w-3 text-amber-300 shrink-0" />
                     )}
                   </div>
-                  <div className="mt-0.5 font-mono text-[9px] text-amber-200/80">$3/$15 · Précision max</div>
+                  <div className="mt-0.5 font-mono text-[9px] text-amber-200/80">$3/$15 · Max precision</div>
                 </button>
                 <button
                   type="button"
@@ -344,7 +350,7 @@ export function AiSettingsPanel({
                       <Check className="h-3 w-3 text-amber-300 shrink-0" />
                     )}
                   </div>
-                  <div className="mt-0.5 font-mono text-[9px] text-zinc-400">$1.5/$7.5 · 2× éco, 0×503</div>
+                  <div className="mt-0.5 font-mono text-[9px] text-zinc-400">$1.5/$7.5 · 2× cheaper, 0×503</div>
                 </button>
               </div>
 
@@ -354,7 +360,7 @@ export function AiSettingsPanel({
                   value={newPaidApiKey}
                   onChange={(e) => setNewPaidApiKey(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && savePaidApiKey()}
-                  placeholder="AIzaSy... (clé projet Google Cloud Tier 1)"
+                  placeholder="AIzaSy... (Google Cloud Tier 1 project key)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/50 focus:outline-none"
                 />
                 <button
@@ -363,48 +369,48 @@ export function AiSettingsPanel({
                   disabled={!newPaidApiKey.trim()}
                   className="rounded-lg border border-amber-400/35 bg-amber-500/18 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/28 disabled:opacity-40 cursor-pointer"
                 >
-                  {hasSavedPaidKey ? "Remplacer" : "Enregistrer"}
+                  {hasSavedPaidKey ? "Replace" : "Save"}
                 </button>
               </div>
 
               {hasSavedPaidKey ? (
                 <div className="flex items-center justify-between rounded-lg border border-amber-400/20 bg-black/45 px-2 py-1 font-mono text-[10px]">
-                  <span className="text-amber-200">Clé Tier 1 · {maskKey(config.paid_api_key.trim())}</span>
+                  <span className="text-amber-200">Tier 1 Key · {maskKey(config.paid_api_key.trim())}</span>
                   <button
                     type="button"
                     onClick={() => onUpdate({ paid_api_key: "" })}
                     className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
-                    title="Supprimer la clé API payante"
+                    title="Remove paid API key"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
                 </div>
               ) : backendHasPaidKey ? (
                 <div className="rounded-lg border border-amber-400/20 bg-black/40 px-2 py-1 font-mono text-[10px] text-amber-200/90">
-                  GEMINI_PAID_API_KEY active depuis .env
+                  GEMINI_PAID_API_KEY active from .env
                 </div>
               ) : null}
 
               <p className="text-[10px] text-zinc-400 leading-snug">
-                Strictement isolée : facturée uniquement pour le raisonnement quand l&apos;option est active (ou
-                si <span className="font-mono text-amber-200">Neon</span> est choisi). Tes clés gratuites gardent
-                Forensics / Triage / Verdict à <span className="text-zinc-200 font-medium">0 €</span>.
+                Strictly isolated: billed only for reasoning when enabled (or if{" "}
+                <span className="font-mono text-amber-200">Neon</span> is selected). Your free keys keep
+                Forensics / Triage / Verdict at <span className="text-zinc-200 font-medium">$0 Free Tier</span>.
               </p>
             </div>
 
-            {/* Pool Multi-Clés API OpenRouter */}
+            {/* OpenRouter Multi-API Key Pool */}
             <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/[0.04] p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-200">
                   <KeyRound className="h-3.5 w-3.5 text-emerald-300" />
-                  <span>Clés API OpenRouter (Vision :free &amp; frontier)</span>
+                  <span>OpenRouter API Keys (Vision :free &amp; frontier)</span>
                 </span>
                 <span className="font-mono text-[9px] text-emerald-300/80">Anti-503</span>
               </div>
               <p className="text-[10px] text-zinc-400 leading-snug">
-                Clé gratuite sur <span className="font-mono text-zinc-200">openrouter.ai/keys</span>. Sert soit en
-                modèle principal, soit en relais automatique dès que Gemini 4 Hydrogen / 3.8-Flash saturent en 503
-                (avant <span className="font-mono">flash-lite</span>).
+                Free key at <span className="font-mono text-zinc-200">openrouter.ai/keys</span>. Used either as
+                the primary model or as an automatic relay whenever Gemini 4 Hydrogen / 3.8-Flash hit 503
+                saturation (before <span className="font-mono">flash-lite</span>).
               </p>
 
               <div className="flex gap-1.5">
@@ -413,7 +419,7 @@ export function AiSettingsPanel({
                   value={newOpenRouterKey}
                   onChange={(e) => setNewOpenRouterKey(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addOpenRouterKey()}
-                  placeholder="sk-or-v1-... (clé OpenRouter)"
+                  placeholder="sk-or-v1-... (OpenRouter key)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-400/45 focus:outline-none"
                 />
                 <button
@@ -423,7 +429,7 @@ export function AiSettingsPanel({
                   className="flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-40 cursor-pointer"
                 >
                   <Plus className="h-3 w-3" />
-                  <span>Ajouter</span>
+                  <span>Add</span>
                 </button>
               </div>
 
@@ -454,18 +460,18 @@ export function AiSettingsPanel({
               )}
             </div>
 
-            {/* Pool Multi-Clés API Gemini */}
+            {/* Gemini Multi-API Key Pool */}
             <div className="rounded-xl border border-white/10 bg-black/50 p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-200">
                   <KeyRound className="h-3.5 w-3.5 text-zinc-300" />
-                  <span>Pool Multi-Clés API Gemini</span>
+                  <span>Gemini Multi-API Key Pool</span>
                 </span>
-                <span className="font-mono text-[9px] text-zinc-400">Handoff auto</span>
+                <span className="font-mono text-[9px] text-zinc-400">Auto handoff</span>
               </div>
               <p className="text-[10px] text-zinc-400 leading-snug">
-                En mode hybride, Gemini Flash-Lite garde l&apos;extraction forensique ultra-rapide pendant que le
-                raisonnement bascule sur OpenRouter ou Hydrogen.
+                In hybrid mode, Gemini Flash-Lite handles ultra-fast forensic extraction while reasoning
+                routes to OpenRouter or Hydrogen.
               </p>
 
               <div className="flex gap-1.5">
@@ -474,7 +480,7 @@ export function AiSettingsPanel({
                   value={newApiKey}
                   onChange={(e) => setNewApiKey(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addApiKey()}
-                  placeholder="AIzaSy... (clé supplémentaire)"
+                  placeholder="AIzaSy... (additional key)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-white/35 focus:outline-none"
                 />
                 <button
@@ -484,7 +490,7 @@ export function AiSettingsPanel({
                   className="flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/18 disabled:opacity-40 cursor-pointer"
                 >
                   <Plus className="h-3 w-3" />
-                  <span>Ajouter</span>
+                  <span>Add</span>
                 </button>
               </div>
 
@@ -496,7 +502,7 @@ export function AiSettingsPanel({
                       className="flex items-center justify-between rounded-lg border border-white/8 bg-white/[0.03] px-2 py-1 font-mono text-[10px]"
                     >
                       <span className="text-zinc-300">
-                        Clé #{idx + 1} · {maskKey(k)}
+                        Key #{idx + 1} · {maskKey(k)}
                       </span>
                       <button
                         type="button"
@@ -513,7 +519,7 @@ export function AiSettingsPanel({
 
             <div>
               <label className="mb-1.5 block text-[11px] font-medium text-zinc-300">
-                Niveau de réflexion par défaut
+                Default Thinking Level
               </label>
               <div className="grid grid-cols-4 gap-1.5">
                 {THINKING_LEVELS.map((lvl) => (
@@ -536,7 +542,7 @@ export function AiSettingsPanel({
             <div>
               <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
                 <Timer className="h-3.5 w-3.5 text-zinc-400" />
-                <span>Durée par défaut d&apos;un cycle</span>
+                <span>Default Cycle Time Budget</span>
               </label>
               <div className="grid grid-cols-5 gap-1">
                 {TIME_BUDGET_OPTIONS.map((opt) => (
@@ -562,7 +568,7 @@ export function AiSettingsPanel({
                   <Globe className="h-3.5 w-3.5 text-zinc-400" />
                   <span>Google Search Grounding</span>
                 </div>
-                <p className="text-[10px] text-zinc-500">Off par défaut (0 € via DuckDuckGo)</p>
+                <p className="text-[10px] text-zinc-500">Off by default ($0 Free Tier via DuckDuckGo)</p>
               </div>
               <button
                 type="button"
@@ -601,7 +607,7 @@ export function AiSettingsPanel({
                 className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white cursor-pointer"
               >
                 <RotateCcw className="h-3 w-3" />
-                <span>Réinitialiser défauts</span>
+                <span>Reset defaults</span>
               </button>
             </div>
           </div>

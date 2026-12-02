@@ -249,7 +249,7 @@ export function TacticalGlobeMap({
     return m;
   }, [verifications]);
 
-  // 1. Initialisation du Globe 3D OceanIR (monochrome argenté & noir sans traits oranges)
+  // 1. Initialize the OceanIR 3D Globe (silver & black monochrome without orange accents)
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     let cancelled = false;
@@ -331,7 +331,7 @@ export function TacticalGlobeMap({
     };
   }, []);
 
-  // 2. Rotation lente du globe en veille (désactivée en mode Recherche Spécifique pour un survol précis)
+  // 2. Slow idle globe rotation (disabled in Specific Search mode for accurate hovering)
   useEffect(() => {
     if (
       !mapReady ||
@@ -357,7 +357,7 @@ export function TacticalGlobeMap({
     return () => window.cancelAnimationFrame(rafId);
   }, [mapReady, status, hasPendingFile, specificSearchMode, verdict, zoneHistory.length, isGlobe]);
 
-  // 2b. Mode Recherche Spécifique : surbrillance de la région ou de la ville au passage de la souris + clic de sélection
+  // 2b. Specific Search mode: highlight region or city on hover + click to select
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -376,7 +376,7 @@ export function TacticalGlobeMap({
     const canvas = map.getCanvas();
     canvas.style.cursor = "crosshair";
 
-    // Met légèrement en relief les frontières régionales pendant la sélection interactive
+    // Slightly accentuate regional borders during interactive selection
     const stateBorderLayers = (map.getStyle()?.layers ?? [])
       .filter((l) => l.id.startsWith("boundary_state"))
       .map((l) => l.id);
@@ -428,7 +428,7 @@ export function TacticalGlobeMap({
         );
         const f = feats[0];
         if (!f || !f.properties) return null;
-        const name = String(f.properties["name:fr"] || f.properties.name || f.properties["name:en"] || "").trim();
+        const name = String(f.properties["name:en"] || f.properties.name || f.properties["name:fr"] || "").trim();
         if (!name || f.geometry.type !== "Point") return null;
         const [fLng, fLat] = f.geometry.coordinates as [number, number];
         return {
@@ -451,7 +451,7 @@ export function TacticalGlobeMap({
       const lng = ((e.lngLat.lng + 180) % 360 + 360) % 360 - 180;
       const bucket = hoverScope === "region" && zoom < 3.2 ? "country" : hoverScope;
 
-      // 1. Vérifie d'abord le cache spatial client en 0 ms (polygone déjà connu)
+      // 1. Check client-side spatial cache first in 0 ms (already-known polygon)
       const cachedList = areaSpatialCacheRef.current.get(bucket) ?? [];
       for (const cached of cachedList) {
         const [minLng, minLat, maxLng, maxLat] = cached.bbox;
@@ -473,7 +473,7 @@ export function TacticalGlobeMap({
         }
       }
 
-      // 2. Indice instantané depuis les tuiles vectorielles OpenMapTiles (0 ms)
+      // 2. Instant hint from OpenMapTiles vector tiles (0 ms)
       const hint = queryInstantVectorHint(e.point, zoom);
       if (hint) {
         setHoverPendingLabel(hint.name);
@@ -483,7 +483,7 @@ export function TacticalGlobeMap({
         setHoverQuickCircle(null);
       }
 
-      // 3. Résolution administrative exacte (polygone GeoJSON) debounced à 220 ms
+      // 3. Exact administrative boundary resolution (GeoJSON polygon) debounced to 220 ms
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       activeAbort?.abort();
       const targetLat = hint ? hint.lat : lat;
@@ -546,7 +546,7 @@ export function TacticalGlobeMap({
         return;
       }
 
-      // Si l'utilisateur clique rapidement avant la fin du debounce, résout et sélectionne immédiatement
+      // If the user clicks quickly before the debounce completes, resolve and select immediately
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
         debounceTimer = null;
@@ -598,7 +598,7 @@ export function TacticalGlobeMap({
     };
   }, [mapReady, specificSearchMode, status, hoverScope, cacheAreaPolygon, handleSelectAreaAndFly]);
 
-  // 2c. Rendu des polygones de surbrillance (survol + zone sélectionnée) sur la carte 3D
+  // 2c. Render highlight polygons (hover + selected area) on the 3D map
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -643,7 +643,7 @@ export function TacticalGlobeMap({
     predefinedArea,
   ]);
 
-  // 3. Bascule OceanIR <-> Satellite Esri
+  // 3. Toggle OceanIR <-> Esri Satellite
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -660,14 +660,14 @@ export function TacticalGlobeMap({
     atmosphereLayerRef.current?.setSatelliteMode(isSat);
   }, [baseMode, mapReady]);
 
-  // 4. Bascule Globe 3D <-> Plan 2D
+  // 4. Toggle 3D Globe <-> 2D Flat Map
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
     map.setProjection({ type: isGlobe ? "globe" : "mercator" });
   }, [isGlobe, mapReady]);
 
-  // 5. Rayon d'incertitude du candidat de fin de cycle (disparaît proprement au Résultat Final !)
+  // 5. End-of-cycle candidate uncertainty radius (cleanly hidden on Final Result)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -675,7 +675,7 @@ export function TacticalGlobeMap({
     const activeSrc = map.getSource("search-zone-active") as maplibregl.GeoJSONSource | undefined;
     if (!activeSrc) return;
 
-    // En cours de chargement OU résultat final verrouillé -> aucun cercle affiché !
+    // While loading OR when final result is locked -> hide uncertainty circle
     if (status !== "completed" || isFinalLocked || !focusedCandidate) {
       activeSrc.setData({ type: "FeatureCollection", features: [] });
       return;
@@ -687,7 +687,7 @@ export function TacticalGlobeMap({
     );
   }, [status, isFinalLocked, focusedCandidate, mapReady]);
 
-  // 5b. Couches Venn d'intersection Cycle 2 (ellipses violettes par élément, recouvrements verts, noyau rouge)
+  // 5b. Cycle 2 Venn intersection layers (element zones, partial overlaps, core intersection)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -701,7 +701,7 @@ export function TacticalGlobeMap({
     vennSrc.setData(intersectionOverlay.geojson);
   }, [intersectionOverlay, showVennZones, isFinalLocked, mapReady]);
 
-  // 6. Marqueurs candidats argentés sobres (wrapper neutre MapLibre sans saut au survol)
+  // 6. Subtle silver candidate markers (neutral MapLibre wrapper with no hover jump)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -747,7 +747,7 @@ export function TacticalGlobeMap({
     }
   }, [status, isFinalLocked, latestCycleCandidates, verifByCandidate, focusedCandidate, onSelectCandidate, mapReady]);
 
-  // 7. Fin de cycle : zoom fluide sur le 1er candidat du cycle (ou sur le candidat cliqué)
+  // 7. End of cycle: smooth zoom to top cycle candidate (or clicked candidate)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || status !== "completed" || isFinalLocked || !focusedCandidate) return;
@@ -768,7 +768,7 @@ export function TacticalGlobeMap({
     });
   }, [status, isFinalLocked, currentCycle, focusedCandidate, mapReady]);
 
-  // 8. Verrouillage du Résultat Final : réticule épuré + plongée cinématique lente Raven
+  // 8. Final Result lock: minimal reticle + slow Raven cinematic dive
   const triggerFinalCinematicZoom = useCallback((target: FinalVerdict, startFromOrbit = false) => {
     const map = mapRef.current;
     if (!map) return;
@@ -831,7 +831,7 @@ export function TacticalGlobeMap({
       />
       <div ref={mapContainerRef} className="relative z-10 h-full w-full" />
 
-      {/* Info-bulle flottante qui suit la souris lors du survol en mode Recherche Spécifique */}
+      {/* Floating tooltip following the cursor during Specific Search hover */}
       {specificSearchMode &&
         status === "idle" &&
         cursorScreenPos &&
@@ -850,8 +850,8 @@ export function TacticalGlobeMap({
               </div>
               <div className="font-mono text-[9px] text-sky-200/90 whitespace-nowrap">
                 {hoveredArea
-                  ? `${hoveredArea.area_type === "city" ? "Ville" : "Région"}${hoveredArea.country && hoveredArea.country !== hoveredArea.short_name ? ` · ${hoveredArea.country}` : ""} · Cliquer`
-                  : "Chargement du contour..."}
+                  ? `${hoveredArea.area_type === "city" ? "City" : "Region"}${hoveredArea.country && hoveredArea.country !== hoveredArea.short_name ? ` · ${hoveredArea.country}` : ""} · Click`
+                  : "Loading boundary..."}
               </div>
             </div>
           </div>

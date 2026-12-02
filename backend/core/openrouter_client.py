@@ -1,4 +1,4 @@
-"""Client asynchrone OpenRouter (API OpenAI-compatible) pour modèles Vision multimodaux gratuits & payants."""
+"""Asynchronous OpenRouter client (OpenAI-compatible API) for free & paid multimodal Vision models."""
 
 from __future__ import annotations
 
@@ -25,19 +25,19 @@ OPENROUTER_DEFAULT_HEADERS = {
     "X-Title": "Open-Raven GEOINT",
 }
 
-# Modèle vision multimodal retenu sur OpenRouter (uniquement Nemotron 3.5 Super VL)
+# Curated multimodal vision model on OpenRouter (Nemotron 3.5 Super VL only)
 CURATED_OPENROUTER_VISION_MODELS: list[ModelInfo] = [
     ModelInfo(
         id="nvidia/nemotron-3.5-super-vl:free",
         display_name="Nemotron 3.5 Super VL (OpenRouter)",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         provider="openrouter",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high"],
         disallow_sampling_params=False,
         recommended_roles=["reasoning", "fallback"],
-        description="Modèle vision multimodal haute capacité NVIDIA via OpenRouter (0 €), bascule directe sur la chaîne horizontale Gemini si timeout/indisponible.",
+        description="High-capacity NVIDIA multimodal vision model via OpenRouter ($0), falls back directly to the horizontal Gemini chain on timeout/unavailability.",
     ),
 ]
 
@@ -51,7 +51,7 @@ _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def is_openrouter_model(model_id: str) -> bool:
-    """Tout identifiant `org/modele` (ex. `google/gemma-4-31b-it:free`, `openrouter/free`) passe par OpenRouter."""
+    """Any `org/model` identifier (e.g. `google/gemma-4-31b-it:free`, `openrouter/free`) routes through OpenRouter."""
     return "/" in model_id.strip()
 
 
@@ -61,7 +61,7 @@ def clear_openrouter_models_cache() -> None:
 
 
 def get_cached_openrouter_vision_models() -> list[ModelInfo] | None:
-    """Retourne les modèles OpenRouter Vision déjà en cache (sans appel réseau)."""
+    """Return cached OpenRouter Vision models (no network request)."""
     if _LIVE_MODELS_CACHE is None:
         return None
     if (time.monotonic() - _LIVE_MODELS_CACHE[0]) >= _MODELS_CACHE_TTL_S:
@@ -70,7 +70,7 @@ def get_cached_openrouter_vision_models() -> list[ModelInfo] | None:
 
 
 class OpenRouterAPIError(RuntimeError):
-    """Erreur HTTP OpenRouter exposant `.code` et `.retry_after` pour le circuit-breaker unifié."""
+    """OpenRouter HTTP error exposing `.code` and `.retry_after` for the unified circuit breaker."""
 
     def __init__(self, message: str, *, code: int | None = None, retry_after: float | None = None) -> None:
         super().__init__(message)
@@ -96,7 +96,7 @@ class OpenRouterResponse:
 
 
 def strip_think_tags(text: str) -> str:
-    """Supprime les blocs <think>...</think> éventuellement renvoyés par certains modèles de raisonnement."""
+    """Strip any <think>...</think> blocks emitted by reasoning models."""
     if not text:
         return ""
     cleaned = _THINK_TAG_RE.sub("", text).strip()
@@ -109,8 +109,8 @@ def convert_gemini_contents_to_messages(
     system_instruction: str | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Convertit des `contents` Gemini (`str`, `types.Part`, ou historique multi-tours `types.Content`
-    avec `function_call` / `function_response`) en `messages` OpenAI/OpenRouter.
+    Convert Gemini `contents` (`str`, `types.Part`, or multi-turn `types.Content` history
+    with `function_call` / `function_response`) into OpenAI/OpenRouter `messages`.
     """
     messages: list[dict[str, Any]] = []
     if system_instruction and system_instruction.strip():
@@ -151,7 +151,7 @@ def convert_gemini_contents_to_messages(
         return False
 
     for item in items:
-        # Cas d'un objet multi-tour types.Content (role + parts)
+        # Multi-turn types.Content object (role + parts)
         content_parts = getattr(item, "parts", None)
         content_role = getattr(item, "role", None)
         if content_parts is not None and isinstance(content_role, str):
@@ -193,7 +193,7 @@ def convert_gemini_contents_to_messages(
                     messages.append(assistant_msg)
                 continue
 
-            # role == "user" : peut contenir des function_response (role="tool") et/ou du texte/images
+            # role == "user": may contain function_response (role="tool") and/or text/images
             turn_user_parts: list[dict[str, Any]] = []
             turn_has_img = False
             for p in content_parts:
@@ -236,7 +236,7 @@ def convert_gemini_contents_to_messages(
 
 
 def _gemini_schema_to_json_schema(schema_obj: Any) -> dict[str, Any]:
-    """Convertit récursivement un `google.genai.types.Schema` en JSON Schema standard OpenAI/OpenRouter."""
+    """Recursively convert a `google.genai.types.Schema` into standard OpenAI/OpenRouter JSON Schema."""
     if isinstance(schema_obj, dict):
         return schema_obj
     out: dict[str, Any] = {}
@@ -268,7 +268,7 @@ def _gemini_schema_to_json_schema(schema_obj: Any) -> dict[str, Any]:
 
 
 def convert_gemini_tools_to_openai(tools: list[Any] | None) -> list[dict[str, Any]] | None:
-    """Convertit les déclarations de fonctions Gemini (`types.Tool`) au format OpenAI/OpenRouter `tools`."""
+    """Convert Gemini function declarations (`types.Tool`) into OpenAI/OpenRouter `tools` format."""
     if not tools:
         return None
     converted: list[dict[str, Any]] = []
@@ -299,14 +299,14 @@ def convert_gemini_tools_to_openai(tools: list[Any] | None) -> list[dict[str, An
 
 
 def build_schema_instruction_block(response_schema: type[BaseModel]) -> str:
-    """Produit une consigne JSON compacte dérivée du schéma Pydantic pour maximiser la fiabilité inter-modèles."""
+    """Produce a compact JSON schema instruction derived from the Pydantic model to maximize cross-model reliability."""
     schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
     if len(schema_json) > 6500:
         schema_json = schema_json[:6500] + "..."
     return (
-        "\n\n=== FORMAT DE SORTIE JSON STRICTEMENT OBLIGATOIRE ===\n"
-        "Réponds UNIQUEMENT par un objet JSON valide (sans texte avant/après, sans balises markdown) "
-        f"respectant strictement ce schéma JSON ({response_schema.__name__}) :\n"
+        "\n\n=== STRICTLY REQUIRED JSON OUTPUT FORMAT ===\n"
+        "Respond ONLY with a valid JSON object (no surrounding text, no markdown fences) "
+        f"strictly conforming to this JSON schema ({response_schema.__name__}):\n"
         f"{schema_json}\n"
     )
 
@@ -407,8 +407,8 @@ async def call_openrouter_chat(
     http_client: httpx.AsyncClient | None = None,
 ) -> OpenRouterResponse:
     """
-    Exécute un appel Chat Completions OpenRouter multimodal avec adaptation automatique des paramètres
-    (`reasoning`, `response_format`, `tools`) selon les capacités du provider amont.
+    Execute a multimodal OpenRouter Chat Completions request with automatic parameter adaptation
+    (`reasoning`, `response_format`, `tools`) based on upstream provider capabilities.
     """
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -416,7 +416,7 @@ async def call_openrouter_chat(
         **OPENROUTER_DEFAULT_HEADERS,
     }
 
-    # Injecte le contrat de schéma JSON dans les messages si structuré
+    # Inject the JSON schema contract into messages when structured output is requested
     effective_messages = [dict(m) for m in messages]
     if response_schema is not None:
         schema_block = build_schema_instruction_block(response_schema)
@@ -442,8 +442,8 @@ async def call_openrouter_chat(
             if temperature is not None:
                 payload["temperature"] = float(temperature)
             if use_reasoning and thinking_level is not None:
-                # Sur les modèles OpenRouter :free (ex. Nemotron 3.5 Super VL), plafonne l'effort à "medium"
-                # pour éviter les boucles de réflexion silencieuses > 45s qui déclenchent des timeouts systématiques.
+                # On OpenRouter :free models (e.g. Nemotron 3.5 Super VL), cap effort at "medium"
+                # to prevent silent >45s reasoning loops that trigger systematic timeouts.
                 if model_id.endswith(":free"):
                     effort = "low" if thinking_level == "low" else "medium"
                 else:
@@ -463,7 +463,7 @@ async def call_openrouter_chat(
                     err_code = err_obj.get("code") if isinstance(err_obj, dict) else 503
                     err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
                     raise OpenRouterAPIError(
-                        f"OpenRouter erreur ({model_id}) : {err_msg}",
+                        f"OpenRouter error ({model_id}): {err_msg}",
                         code=int(err_code) if str(err_code).isdigit() else 503,
                     )
                 return _parse_chat_completion(data, model_id)
@@ -471,7 +471,7 @@ async def call_openrouter_chat(
             err_msg = _extract_error_message(resp)
             err_lower = err_msg.lower()
 
-            # Adaptation transparente si un modèle :free spécifique rejette `reasoning`, `response_format` ou `tools`
+            # Transparent fallback if a specific :free model rejects `reasoning`, `response_format`, or `tools`
             if resp.status_code == 400:
                 changed = False
                 if use_reasoning and ("reasoning" in err_lower or "effort" in err_lower):
@@ -485,7 +485,7 @@ async def call_openrouter_chat(
                     changed = True
                 if changed:
                     logger.info(
-                        "OpenRouter %s rejette un paramètre optionnel (%s) -> relance adaptée",
+                        "OpenRouter %s rejected an optional parameter (%s) -> retrying with adapted payload",
                         model_id,
                         err_msg[:120],
                     )
@@ -493,16 +493,16 @@ async def call_openrouter_chat(
 
             if resp.status_code == 404 and use_tools and "tool" in err_lower:
                 use_tools = False
-                logger.info("OpenRouter %s sans endpoint tool-calling -> relance en mode texte", model_id)
+                logger.info("OpenRouter %s lacks tool-calling endpoint -> retrying in text mode", model_id)
                 continue
 
             raise OpenRouterAPIError(
-                f"OpenRouter HTTP {resp.status_code} ({model_id}) : {err_msg}",
+                f"OpenRouter HTTP {resp.status_code} ({model_id}): {err_msg}",
                 code=resp.status_code,
                 retry_after=_parse_retry_after_header(resp),
             )
 
-        raise OpenRouterAPIError(f"OpenRouter échec compatibilité ({model_id})", code=400)
+        raise OpenRouterAPIError(f"OpenRouter compatibility failure ({model_id})", code=400)
 
     if http_client is not None:
         return await _send(http_client)
@@ -518,7 +518,7 @@ def _rank_live_openrouter_vision_model(raw: dict[str, Any], is_free: bool) -> tu
     has_tools = "tools" in params
     ctx_len = int(raw.get("context_length") or 0)
 
-    # Priorité aux modèles phares vision + raisonnement
+    # Prioritize flagship vision + reasoning models
     family_bonus = 0
     if mid == "openrouter/free":
         family_bonus = 95
@@ -540,8 +540,8 @@ async def fetch_openrouter_vision_models(
     http_client: httpx.AsyncClient | None = None,
 ) -> list[ModelInfo]:
     """
-    Récupère en direct les modèles multimodaux (image -> texte) disponibles sur OpenRouter
-    via GET https://openrouter.ai/api/v1/models (cache 15 min + repli sur la sélection intégrée).
+    Fetch live multimodal (image -> text) models available on OpenRouter
+    via GET https://openrouter.ai/api/v1/models (15-min cache + fallback to curated list).
     """
     global _LIVE_MODELS_CACHE
     now = time.monotonic()
@@ -595,7 +595,7 @@ async def fetch_openrouter_vision_models(
 
             tags: list[str] = []
             if is_free:
-                tags.append("0 €")
+                tags.append("$0")
             else:
                 tags.append(f"${p_in * 1_000_000:.2f}/M in")
             if supports_reasoning:
@@ -609,7 +609,7 @@ async def fetch_openrouter_vision_models(
                 id=mid,
                 display_name=name,
                 tier="free" if is_free else "paid",
-                badge_label="Gratuit" if is_free else "Payant",
+                badge_label="Free" if is_free else "Paid",
                 provider="openrouter",
                 supports_thinking_level=supports_reasoning,
                 allowed_thinking_levels=["low", "medium", "high"] if supports_reasoning else [],
@@ -625,7 +625,7 @@ async def fetch_openrouter_vision_models(
             free_list = [info for key, info in vision_candidates if key[0] == 0][:18]
             paid_list = [info for key, info in vision_candidates if key[0] == 1][:12]
             merged = free_list + paid_list
-            # Garantit que openrouter/free est toujours présent en filet dynamique
+            # Ensure openrouter/free is always present as a dynamic fallback
             if not any(m.id == "openrouter/free" for m in merged):
                 auto_spec = next((m for m in CURATED_OPENROUTER_VISION_MODELS if m.id == "openrouter/free"), None)
                 if auto_spec is not None:
@@ -633,6 +633,6 @@ async def fetch_openrouter_vision_models(
             _LIVE_MODELS_CACHE = (now, merged)
             return [m.model_copy(deep=True) for m in merged[:limit]]
     except Exception as exc:
-        logger.debug("Catalogue live OpenRouter indisponible (%s) — repli sélection intégrée", exc)
+        logger.debug("Live OpenRouter catalog unavailable (%s) — falling back to curated selection", exc)
 
     return [m.model_copy(deep=True) for m in CURATED_OPENROUTER_VISION_MODELS[:limit]]

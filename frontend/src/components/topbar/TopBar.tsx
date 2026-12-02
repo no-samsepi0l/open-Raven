@@ -110,15 +110,15 @@ export function TopBar({
           </button>
         )}
 
-        {/* Bouton Graphe Dynamique des Agents */}
+        {/* Live Agent Graph button */}
         <button
           type="button"
           onClick={onOpenAgentGraph}
           className="flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-white/25 hover:bg-white/10 transition-colors cursor-pointer"
-          title="Ouvrir le graphe dynamique des agents et méthodes OSINT"
+          title="Open the live agent graph and OSINT methods"
         >
           <Network className="h-3.5 w-3.5 text-zinc-300" />
-          <span className="hidden md:inline">Graphe Agents</span>
+          <span className="hidden md:inline">Agent Graph</span>
         </button>
 
         <AiSettingsPanel
@@ -131,7 +131,7 @@ export function TopBar({
         />
         <ExportMenu investigationId={investigationId} />
 
-        {/* Tiroir droit optionnel (masqué par défaut) */}
+        {/* Optional right drawer (hidden by default) */}
         <button
           type="button"
           onClick={onToggleDrawer}
@@ -140,7 +140,7 @@ export function TopBar({
               ? "border-white/35 bg-white/15 text-white"
               : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200 hover:bg-white/8"
           }`}
-          title={drawerOpen ? "Masquer le tiroir d'inspection" : "Ouvrir le comparateur Street-Level / Logs"}
+          title={drawerOpen ? "Hide inspection drawer" : "Open Street-Level Comparator / Logs"}
         >
           <Columns2 className="h-3.5 w-3.5" />
         </button>

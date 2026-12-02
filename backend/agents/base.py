@@ -1,4 +1,4 @@
-"""Contexte partagé et classe de base des agents multi-états Open-Raven."""
+"""Shared context and base class for Open-Raven multi-state agents."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ AsyncToolFn = Callable[[dict[str, Any], "AgentContext"], Awaitable[dict[str, Any
 
 @dataclass
 class ExtraQueryImage:
-    """Photo supplémentaire chargée en mémoire pour les agents Gemini et le moteur PyTorch local."""
+    """Additional photo loaded in memory for Gemini agents and the local PyTorch engine."""
 
     item: AdditionalPhotoItem
     gemini_bytes: bytes
@@ -33,7 +33,7 @@ class ExtraQueryImage:
 
 @dataclass
 class ToolBundle:
-    """Registre d'outils OSINT/OSM branchables dynamiquement dans GeoHypothesizerAgent (Phase 2)."""
+    """Registry of OSINT/OSM tools dynamically pluggable into GeoHypothesizerAgent (Phase 2)."""
 
     declarations: list[types.FunctionDeclaration] = field(default_factory=list)
     handlers: dict[str, AsyncToolFn] = field(default_factory=dict)
@@ -45,7 +45,7 @@ class ToolBundle:
 
 @dataclass
 class AgentContext:
-    """Dépendances et état partagés par tous les agents durant une enquête."""
+    """Shared dependencies and state used by all agents during an investigation."""
 
     state: InvestigationState
     event_bus: InvestigationEventBus
@@ -69,7 +69,7 @@ class AgentContext:
 
     def check_cancelled(self) -> None:
         if self.cancel_event.is_set():
-            raise asyncio.CancelledError("Enquête annulée par l'utilisateur.")
+            raise asyncio.CancelledError("Investigation cancelled by user.")
 
     def remaining_seconds(self) -> float | None:
         if self.deadline_monotonic is None:
@@ -88,7 +88,7 @@ class AgentContext:
         reserve_s: float = 0.0,
         share: float = 1.0,
     ) -> float:
-        """Borne strictement chaque appel HTTP/Gemini à l'intérieur du budget temps restant de l'utilisateur."""
+        """Strictly bounds every HTTP/Gemini call within the user's remaining time budget."""
         rem = self.remaining_seconds()
         if rem is None:
             return ceiling_s
@@ -103,10 +103,10 @@ class AgentContext:
         libre_max_s: float | None = None,
     ) -> float | None:
         """
-        Retourne une échéance pour une sous-étape OPTIONNELLE (ex. Passe 2 HD ou boucle d'outils).
-        En mode Libre (`deadline_monotonic is None`), retourne TOUJOURS `None` afin de ne jamais
-        déclencher de faux `GeminiBudgetExceededError` ni activer les plafonds serrés (32s/18s)
-        sur les modèles à réflexion (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`).
+        Return a deadline for an OPTIONAL sub-step (e.g., HD Pass 2 or tool loop).
+        In Unlimited mode (`deadline_monotonic is None`), ALWAYS returns `None` so it never
+        triggers a false `GeminiBudgetExceededError` or activates tight caps (32s/18s)
+        on thinking models (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`).
         """
         _ = libre_max_s
         if self.deadline_monotonic is None:
@@ -118,7 +118,7 @@ class AgentContext:
         return min(now + max_s, self.deadline_monotonic - reserve_s)
 
     def resolve_cycle_stage(self) -> str:
-        """Détermine l'étape exacte de l'entonnoir 3 cycles : 'region_city' -> 'district' -> 'street'."""
+        """Determine the exact stage of the 3-cycle funnel: 'region_city' -> 'district' -> 'street'."""
         fc_stage = (self.focus_constraint or {}).get("target_stage")
         if fc_stage == "city":
             return "region_city"
@@ -138,7 +138,7 @@ class AgentContext:
         *,
         minimum: ThinkingLevel | None = None,
     ) -> ThinkingLevel:
-        """Ajuste dynamiquement la profondeur de réflexion selon le budget temps choisi et le temps restant."""
+        """Dynamically adjust thinking depth based on the chosen time budget and remaining time."""
         target = elevate_thinking_level(desired, minimum) if minimum is not None else desired
         budget = self.state.config.time_budget_seconds
         rem = self.remaining_seconds()
@@ -150,91 +150,91 @@ class AgentContext:
         return target
 
     def build_handoff_context(self) -> str:
-        """Résumé factuel injecté automatiquement si une clé API ou un modèle prend le relais en cours d'enquête."""
-        parts: list[str] = [f"Cycle actif : {self.state.current_cycle}/{self.state.config.max_cycles}"]
+        """Factual summary injected automatically if an API key or model takes over mid-investigation."""
+        parts: list[str] = [f"Active cycle: {self.state.current_cycle}/{self.state.config.max_cycles}"]
         if self.state.forensic_report:
             fr = self.state.forensic_report
-            parts.append(f"Résumé forensique déjà établi : {fr.summary[:280]}")
+            parts.append(f"Established forensic summary: {fr.summary[:280]}")
             if fr.ocr_strings:
-                parts.append(f"Textes OCR déjà extraits : {', '.join(fr.ocr_strings[:10])}")
+                parts.append(f"Already extracted OCR strings: {', '.join(fr.ocr_strings[:10])}")
         if self.state.predefined_area is not None:
             pa = self.state.predefined_area
             parts.append(
-                f"ZONE PRÉDÉFINIE (RECHERCHE SPÉCIFIQUE) : {pa.label} "
-                f"({'Ville' if pa.area_type == 'city' else 'Région'}, centre {pa.lat:.5f}, {pa.lng:.5f}, rayon ±{pa.radius_m / 1000.0:.1f} km)."
+                f"PREDEFINED AREA (TARGETED SEARCH): {pa.label} "
+                f"({'City' if pa.area_type == 'city' else 'Region'}, center {pa.lat:.5f}, {pa.lng:.5f}, radius ±{pa.radius_m / 1000.0:.1f} km)."
             )
         if self.focus_constraint:
             fc = self.focus_constraint
             parts.append(
-                f"ZONE VERROUILLÉE PAR L'UTILISATEUR ({fc.get('target_stage')}) : {fc.get('focus_label')} "
-                f"autour de ({fc.get('focus_lat')}, {fc.get('focus_lng')}), rayon ±{fc.get('focus_radius_m')} m."
+                f"USER-LOCKED ZONE ({fc.get('target_stage')}): {fc.get('focus_label')} "
+                f"around ({fc.get('focus_lat')}, {fc.get('focus_lng')}), radius ±{fc.get('focus_radius_m')} m."
             )
         if self.state.web_searches:
             recent_q = [ws.query for ws in self.state.web_searches[-8:]]
-            parts.append(f"Recherches web déjà exécutées (ne pas répéter) : {', '.join(recent_q)}")
+            parts.append(f"Web searches already executed (do not repeat): {', '.join(recent_q)}")
         if self.state.candidates:
             c_txt = [
                 f"{c.name} ({c.lat:.5f}, {c.lng:.5f}, ±{c.uncertainty_radius_m:.0f}m)"
                 for c in self.state.candidates[-5:]
             ]
-            parts.append(f"Candidats déjà explorés : {'; '.join(c_txt)}")
+            parts.append(f"Already explored candidates: {'; '.join(c_txt)}")
         if self.state.verifications:
             v_txt = [f"{v.candidate_id}={v.visual_match_score}/100" for v in self.state.verifications[-5:]]
-            parts.append(f"Scores de vérification visuelle obtenus : {', '.join(v_txt)}")
+            parts.append(f"Visual verification scores obtained: {', '.join(v_txt)}")
         rem = self.remaining_seconds()
         if rem is not None:
-            parts.append(f"Temps imparti restant : {int(rem)}s.")
+            parts.append(f"Remaining time budget: {int(rem)}s.")
         if self.additional_images:
             extra_desc = [
-                f"Photo #{idx + 2} ({img.item.filename} : {'MÊME ENDROIT PILE <= 30 m' if img.item.proximity == 'exact_spot' else 'ZONE < 500 m'})"
+                f"Photo #{idx + 2} ({img.item.filename}: {'EXACT SAME SPOT <= 30 m' if img.item.proximity == 'exact_spot' else 'AREA < 500 m'})"
                 for idx, img in enumerate(self.additional_images)
             ]
-            parts.append(f"Photos supplémentaires jointes : {', '.join(extra_desc)}")
+            parts.append(f"Attached additional photos: {', '.join(extra_desc)}")
         return "\n".join(parts)
 
     def build_predefined_area_prompt_block(self, *, for_forensic: bool = False) -> str:
-        """Construit une directive stricte lorsque l'utilisateur lance une Recherche Spécifique sur une région ou ville."""
+        """Build a strict directive when the user launches a Targeted Search on a region or city."""
         pa = self.state.predefined_area
         if pa is None:
             return ""
-        kind_fr = "VILLE / COMMUNE PRÉDÉFINIE" if pa.area_type == "city" else "RÉGION / ZONE PRÉDÉFINIE"
+        kind_fr = "PREDEFINED CITY / MUNICIPALITY" if pa.area_type == "city" else "PREDEFINED REGION / AREA"
         bbox_txt = (
-            f" | Emprise BBox [lng_min, lat_min, lng_max, lat_max] = "
+            f" | BBox extent [lng_min, lat_min, lng_max, lat_max] = "
             f"[{pa.bbox[0]:.4f}, {pa.bbox[1]:.4f}, {pa.bbox[2]:.4f}, {pa.bbox[3]:.4f}]"
             if pa.bbox and len(pa.bbox) == 4
             else ""
         )
         lines = [
             "",
-            f"=== RECHERCHE SPÉCIFIQUE · {kind_fr} (CONTRAINTE ABSOLUE DE L'ANALYSTE) ===",
-            f"- Zone imposée : {pa.label}",
-            f"- Centre : ({pa.lat:.5f}, {pa.lng:.5f}) | Rayon couvrant : ±{pa.radius_m / 1000.0:.1f} km{bbox_txt}",
+            f"=== TARGETED SEARCH · {kind_fr} (ABSOLUTE ANALYST CONSTRAINT) ===",
+            f"- Imposed area: {pa.label}",
+            f"- Center: ({pa.lat:.5f}, {pa.lng:.5f}) | Coverage radius: ±{pa.radius_m / 1000.0:.1f} km{bbox_txt}",
         ]
         if for_forensic:
             lines.append(
-                "- DIRECTIVE FORENSIQUE : la photo (ou pile de photos) a été prise STRICTEMENT dans cette zone. "
-                "Privilégie l'extraction d'indices discriminants À L'ÉCHELLE LOCALE (enseignes locales, noms de rues/quartiers, "
-                "mobilier urbain/transports typiques, styles d'immeubles ou matériaux propres à ce secteur, topographie locale). "
-                "Ancre `initial_region_hints` et tes empreintes géographiques exclusivement sur cette zone."
+                "- FORENSIC DIRECTIVE: the photo (or photo stack) was taken STRICTLY inside this area. "
+                "Prioritize extracting locally discriminating clues (local business signs, street/district names, "
+                "typical street furniture/transit, building styles or materials specific to this sector, local topography). "
+                "Anchor `initial_region_hints` and your geographic footprints exclusively within this area."
             )
         else:
             if pa.area_type == "city":
                 lines.append(
-                    "- DIRECTIVE TRIANGULATION VILLE : NE PERDS PAS de temps à identifier le pays ou la ville — la cible "
-                    f"EST STRICTEMENT dans **{pa.label}**. Concentre 100 % des recherches (DDG, Nominatim, Overpass) sur "
-                    "l'identification du QUARTIER, du carrefour ou de la RUE exacte à l'intérieur de cette ville. "
-                    "TOUT candidat hors de cette ville est STRICTEMENT INTERDIT."
+                    "- CITY TRIANGULATION DIRECTIVE: DO NOT waste time identifying the country or city — the target "
+                    f"IS STRICTLY inside **{pa.label}**. Focus 100% of searches (DDG, Nominatim, Overpass) on "
+                    "identifying the exact DISTRICT, intersection, or STREET within this city. "
+                    "ANY candidate outside this city is STRICTLY FORBIDDEN."
                 )
             else:
                 lines.append(
-                    f"- DIRECTIVE TRIANGULATION RÉGION : la cible se trouve STRICTEMENT à l'intérieur de **{pa.label}**. "
-                    "Concentre 100 % des recherches (DDG, Nominatim, Overpass) sur les villes, communes, routes et "
-                    "secteurs appartenant à cette région. TOUT candidat situé en dehors de cette région est STRICTEMENT INTERDIT."
+                    f"- REGION TRIANGULATION DIRECTIVE: the target is STRICTLY inside **{pa.label}**. "
+                    "Focus 100% of searches (DDG, Nominatim, Overpass) on cities, towns, roads, and "
+                    "sectors belonging to this region. ANY candidate outside this region is STRICTLY FORBIDDEN."
                 )
         return "\n".join(lines) + "\n"
 
     def gemini_all_image_parts(self) -> list[types.Part]:
-        """Retourne [PHOTO #1 (principale), PHOTO #2, ...] prêts pour Gemini multimodal (2048 px)."""
+        """Return [PHOTO #1 (primary), PHOTO #2, ...] ready for multimodal Gemini (2048 px)."""
         parts = [types.Part.from_bytes(data=self.gemini_image_bytes, mime_type="image/jpeg")]
         for extra in self.additional_images:
             parts.append(types.Part.from_bytes(data=extra.gemini_bytes, mime_type="image/jpeg"))
@@ -242,8 +242,8 @@ class AgentContext:
 
     def gemini_tool_loop_image_parts(self, max_side: int = GEMINI_TOOL_LOOP_MAX_SIDE_PX) -> list[types.Part]:
         """
-        Retourne les images redimensionnées à <= 1536 px pour la boucle multi-tours d'outils
-        (divise presque par 2 les tokens visuels ré-envoyés à chaque round sans perte après Forensics HD).
+        Return images resized to <= 1536 px for the multi-turn tool loop
+        (nearly halves visual tokens re-sent on each round without loss after HD Forensics).
         """
         parts = [
             types.Part.from_bytes(
@@ -261,47 +261,47 @@ class AgentContext:
         return parts
 
     def build_additional_images_prompt_block(self, *, for_forensic: bool = False) -> str:
-        """Construit les directives géographiques strictes pour l'exploitation des photos supplémentaires."""
+        """Build strict geographic directives for leveraging additional photos."""
         if not self.additional_images:
             return ""
         lines = [
-            "\n=== PHOTOS SUPPLÉMENTAIRES FOURNIES PAR L'ANALYSTE (TRIANGULATION MULTI-VUES) ===",
-            "IMAGE #1 = Photo principale cible à géolocaliser.",
+            "\n=== ADDITIONAL PHOTOS PROVIDED BY THE ANALYST (MULTI-VIEW TRIANGULATION) ===",
+            "IMAGE #1 = Primary target photo to geolocate.",
         ]
         for idx, extra in enumerate(self.additional_images, start=2):
             if extra.item.proximity == "exact_spot":
                 rel_desc = (
-                    "PRISE EXACTEMENT AU MÊME ENDROIT PILE (<= 30 m — autre angle, zoom ou façade voisine du MÊME point GPS exact)"
+                    "TAKEN AT THE EXACT SAME SPOT (<= 30 m — different angle, zoom, or adjacent facade of the EXACT same GPS point)"
                 )
             else:
                 rel_desc = (
-                    "PRISE DANS UNE ZONE DE MOINS DE 500 M (< 500 m autour de la photo principale — même quartier / rues voisines)"
+                    "TAKEN WITHIN A 500 M RADIUS (< 500 m around the primary photo — same neighborhood / adjacent streets)"
                 )
             gps_note = ""
             if extra.item.exif and extra.item.exif.gps_lat is not None and extra.item.exif.gps_lng is not None:
                 gps_note = (
-                    f" | GPS EXIF présent : ({extra.item.exif.gps_lat:.6f}, {extra.item.exif.gps_lng:.6f})"
+                    f" | EXIF GPS present: ({extra.item.exif.gps_lat:.6f}, {extra.item.exif.gps_lng:.6f})"
                 )
-            lines.append(f"IMAGE #{idx} [{extra.item.filename}] : {rel_desc}.{gps_note}")
+            lines.append(f"IMAGE #{idx} [{extra.item.filename}]: {rel_desc}.{gps_note}")
 
         if for_forensic:
             lines.append(
-                "CONSIGNE FORENSIQUE MULTI-PHOTOS :\n"
-                "- Extrais TOUS les indices visibles sur IMAGE #1 ET sur les IMAGES SUPPLÉMENTAIRES (#2+).\n"
-                "- Les `bbox_2d` [ymin, xmin, ymax, xmax] doivent rester strictement référencées sur IMAGE #1 ; "
-                "pour un indice provenant d'une image supplémentaire, préfixe son label par `[Photo #2]` (ou `#3`...) "
-                "et laisse `bbox_2d: null`.\n"
-                "- Fusionne leurs textes OCR, enseignes, panneaux, flore, relief et empreintes régionales pour "
-                "resserrer immédiatement l'intersection !"
+                "MULTI-PHOTO FORENSIC DIRECTIVE:\n"
+                "- Extract ALL visible clues from IMAGE #1 AND from the ADDITIONAL IMAGES (#2+).\n"
+                "- `bbox_2d` [ymin, xmin, ymax, xmax] must remain strictly referenced to IMAGE #1; "
+                "for a clue coming from an additional image, prefix its label with `[Photo #2]` (or `#3`...) "
+                "and leave `bbox_2d: null`.\n"
+                "- Merge their OCR texts, business signs, road signs, flora, terrain, and regional footprints to "
+                "tighten the intersection immediately!"
             )
         else:
             lines.append(
-                "CONSIGNE GÉOLOCALISATION MULTI-PHOTOS :\n"
-                "- Pour toute photo marquée `MÊME ENDROIT PILE (<= 30 m)` : tous les bâtiments/enseignes/routes des deux "
-                "images coexistent au MÊME point GPS exact (requêtes Overpass `around:40`).\n"
-                "- Pour toute photo marquée `MOINS DE 500 M` : utilise ses enseignes, repères, routes ou bâtiments pour "
-                "trianguler par proximité (`around:500` en Overpass QL) et éliminer toute rue qui n'a pas les éléments "
-                "de l'autre photo dans un rayon de 500 m ! La coordonnée finale reste centrée sur IMAGE #1."
+                "MULTI-PHOTO GEOLOCATION DIRECTIVE:\n"
+                "- For any photo marked `EXACT SAME SPOT (<= 30 m)`: all buildings/signs/roads across both "
+                "images coexist at the EXACT same GPS point (Overpass `around:40` queries).\n"
+                "- For any photo marked `WITHIN A 500 M RADIUS`: use its signs, landmarks, roads, or buildings to "
+                "triangulate by proximity (`around:500` in Overpass QL) and eliminate any street that lacks the elements "
+                "of the other photo within 500 m! The final coordinates remain centered on IMAGE #1."
             )
         return "\n".join(lines) + "\n"
 
@@ -321,7 +321,7 @@ class AgentContext:
         )
 
     def make_model_switch_callback(self, agent_name: str) -> Callable[[str, str, str, int | None, float | None], None]:
-        """Crée un callback anti-spam : n'émet model_switched que lors d'une vraie transition de modèle actif."""
+        """Create an anti-spam callback: only emit model_switched on an actual active-model transition."""
 
         def _on_switch(
             from_model: str,
@@ -350,6 +350,6 @@ class AgentContext:
 
 
 class BaseAgent:
-    """Classe de base commune à tous les agents GEOINT."""
+    """Common base class for all GEOINT agents."""
 
     name: str = "BaseAgent"

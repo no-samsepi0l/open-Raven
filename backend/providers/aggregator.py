@@ -1,4 +1,4 @@
-"""Agrégateur parallèle des StreetImageryProvider (rayon 50 m puis fallback 150 m + tri azimutal)."""
+"""Parallel StreetImageryProvider aggregator (50 m radius with 150 m fallback + azimuth ranking)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ class ImagerySearchOutcome:
 
 
 class StreetImageryAggregator:
-    """Interroge en parallèle tous les providers actifs dans 50 m puis 150 m en fallback."""
+    """Queries all active providers in parallel within 50 m, falling back to 150 m."""
 
     def __init__(self, providers: list[StreetImageryProvider] | None = None) -> None:
         self._providers: list[StreetImageryProvider] = list(providers or [])
@@ -60,7 +60,7 @@ class StreetImageryAggregator:
             collected: list[StreetPhoto] = []
             for provider, result in zip(providers, raw_results, strict=True):
                 if isinstance(result, Exception):
-                    logger.warning("Erreur provider %s (%dm) : %s", provider.name, radius_m, result)
+                    logger.warning("Provider %s error (%dm): %s", provider.name, radius_m, result)
                     continue
                 collected.extend(result)
 
@@ -86,12 +86,16 @@ class StreetImageryAggregator:
         radius_m: float = 1200.0,
         preferred_azimuth_deg: float | None = None,
         extra_hotspots: list[tuple[float, float]] | None = None,
+        street_waypoints: list[tuple[float, float]] | None = None,
         max_photos: int = 120,
         per_tile_limit: int = 30,
     ) -> ImagerySearchOutcome:
         """
-        Balayage multi-tuiles large (Cycle 3 Chasseur de Rue PyTorch) couvrant tout le quartier du Cycle 2
-        (jusqu'à 2,5 km de rayon) sur Panoramax / Mapillary / KartaView avec déduplication spatiale (~16 m).
+        OSM-guided uniform multi-tile sweep (Cycle 3 PyTorch Street Hunter) covering the entire Cycle 2
+        district (up to 2.5 km radius) across Panoramax / Mapillary / KartaView:
+          - Staggered dual-ring coverage beyond 1.55 km (no peripheral dead zones)
+          - Targeted OSM road waypoints (candidate road corridors and storefronts)
+          - Fine spatial deduplication (~16 m) + grid-stratified selection (zero peripheral starvation!)
         """
         providers = self.active_providers
         if not providers:
@@ -110,23 +114,42 @@ class StreetImageryAggregator:
         elif clamped_r <= 950.0:
             tile_r = min(480, int(round(clamped_r * 0.58)))
             tiles.append((lat, lng, tile_r))
-            ring_d = clamped_r * 0.52
+            ring_d = clamped_r * 0.55
             for deg in (0.0, 90.0, 180.0, 270.0):
                 rad = math.radians(deg)
                 tiles.append((lat + (math.cos(rad) * ring_d) / km_lat, lng + (math.sin(rad) * ring_d) / km_lng, tile_r))
-        else:
-            tile_r = 500
+        elif clamped_r <= 1550.0:
+            tile_r = 520
             tiles.append((lat, lng, tile_r))
-            ring_d = clamped_r * 0.54
+            ring_d = clamped_r * 0.62
             for deg in (0.0, 60.0, 120.0, 180.0, 240.0, 300.0):
                 rad = math.radians(deg)
                 tiles.append((lat + (math.cos(rad) * ring_d) / km_lat, lng + (math.sin(rad) * ring_d) / km_lng, tile_r))
+        else:
+            # Large district (1.55 - 2.5 km): center + inner ring (6) + staggered outer ring (6)
+            tile_r = 550
+            tiles.append((lat, lng, tile_r))
+            ring_inner = clamped_r * 0.44
+            for deg in (0.0, 60.0, 120.0, 180.0, 240.0, 300.0):
+                rad = math.radians(deg)
+                tiles.append((lat + (math.cos(rad) * ring_inner) / km_lat, lng + (math.sin(rad) * ring_inner) / km_lng, tile_r))
+            ring_outer = clamped_r * 0.78
+            for deg in (30.0, 90.0, 150.0, 210.0, 270.0, 330.0):
+                rad = math.radians(deg)
+                tiles.append((lat + (math.cos(rad) * ring_outer) / km_lat, lng + (math.sin(rad) * ring_outer) / km_lng, tile_r))
 
-        for hlat, hlng in (extra_hotspots or [])[:3]:
-            if all(haversine_m(hlat, hlng, tlat, tlng) > 180.0 for tlat, tlng, _ in tiles):
-                tiles.append((hlat, hlng, 320))
+        priority_anchors: list[tuple[float, float]] = []
+        for hlat, hlng in (extra_hotspots or [])[:5]:
+            priority_anchors.append((float(hlat), float(hlng)))
+            if all(haversine_m(hlat, hlng, tlat, tlng) > 160.0 for tlat, tlng, _ in tiles):
+                tiles.append((float(hlat), float(hlng), 300))
 
-        sem = asyncio.Semaphore(6)
+        for wlat, wlng in (street_waypoints or [])[:6]:
+            priority_anchors.append((float(wlat), float(wlng)))
+            if all(haversine_m(wlat, wlng, tlat, tlng) > 140.0 for tlat, tlng, _ in tiles):
+                tiles.append((float(wlat), float(wlng), 260))
+
+        sem = asyncio.Semaphore(8)
 
         async def _query_tile(provider: StreetImageryProvider, tlat: float, tlng: float, tr: int) -> list[StreetPhoto]:
             async with sem:
@@ -142,14 +165,14 @@ class StreetImageryAggregator:
                         timeout=8.5,
                     )
                 except Exception as exc:
-                    logger.debug("Sweep tile %s (%dm) ignoré : %s", provider.name, tr, exc)
+                    logger.debug("Sweep tile %s (%dm) skipped: %s", provider.name, tr, exc)
                     return []
 
         raw_batches = await asyncio.gather(
             *(_query_tile(p, tlat, tlng, tr) for p in street_providers for (tlat, tlng, tr) in tiles)
         )
 
-        # Déduplication par ID + recalcul de la distance au centre du quartier
+        # Deduplicate by ID + recompute distance to district center
         by_id: dict[str, StreetPhoto] = {}
         for batch in raw_batches:
             for photo in batch:
@@ -161,23 +184,71 @@ class StreetImageryAggregator:
 
         ranked_all = self._rank_photos(list(by_id.values()), preferred_azimuth_deg)
 
-        # Éclaircissement spatial (~16 m) pour couvrir un maximum de rues distinctes plutôt qu'une seule séquence dense
-        thinned: list[StreetPhoto] = []
+        # 1. Fine spatial thinning (~16 m, same orientation < 65°) across ALL photos
+        #    using an O(N) 16 m grid index — avoiding premature truncation near the center!
+        dup_cell_m = 16.0
+        dup_grid: dict[tuple[int, int], list[StreetPhoto]] = {}
+        deduped: list[StreetPhoto] = []
         for photo in ranked_all:
+            gx = int(math.floor(((photo.lng - lng) * km_lng) / dup_cell_m))
+            gy = int(math.floor(((photo.lat - lat) * km_lat) / dup_cell_m))
             is_near_dup = False
-            for kept in thinned:
-                if haversine_m(photo.lat, photo.lng, kept.lat, kept.lng) < 16.0:
-                    ang_diff = azimuth_delta(photo.compass_angle_deg, kept.compass_angle_deg)
-                    if ang_diff is None or ang_diff < 65.0:
-                        is_near_dup = True
+            for dx in (-1, 0, 1):
+                if is_near_dup:
+                    break
+                for dy in (-1, 0, 1):
+                    for kept in dup_grid.get((gx + dx, gy + dy), ()):
+                        if haversine_m(photo.lat, photo.lng, kept.lat, kept.lng) < dup_cell_m:
+                            ang_diff = azimuth_delta(photo.compass_angle_deg, kept.compass_angle_deg)
+                            if ang_diff is None or ang_diff < 65.0:
+                                is_near_dup = True
+                                break
+                    if is_near_dup:
                         break
             if not is_near_dup:
-                thinned.append(photo)
-            if len(thinned) >= max_photos:
-                break
+                deduped.append(photo)
+                dup_grid.setdefault((gx, gy), []).append(photo)
+
+        # 2. Spatially stratified selection (round-robin across grid cells) to ensure uniform
+        #    coverage of ALL streets in the district (center + periphery + OSM waypoints)!
+        if len(deduped) <= max_photos:
+            selected = deduped
+        else:
+            cell_m = max(45.0, min(180.0, clamped_r / 11.0))
+            buckets: dict[tuple[int, int], list[StreetPhoto]] = {}
+            for photo in deduped:
+                cx = int(math.floor(((photo.lng - lng) * km_lng) / cell_m))
+                cy = int(math.floor(((photo.lat - lat) * km_lat) / cell_m))
+                buckets.setdefault((cx, cy), []).append(photo)
+
+            # Rank cells: cells near an OSM waypoint/hotspot first, then balanced radial order
+            def _cell_priority(item: tuple[tuple[int, int], list[StreetPhoto]]) -> tuple[int, float]:
+                _coord, photos_in_cell = item
+                rep = photos_in_cell[0]
+                near_anchor = (
+                    0
+                    if any(haversine_m(rep.lat, rep.lng, alat, alng) <= 180.0 for alat, alng in priority_anchors)
+                    else 1
+                )
+                return (near_anchor, rep.distance_m)
+
+            ordered_cells = [photos_list for _, photos_list in sorted(buckets.items(), key=_cell_priority)]
+            selected = []
+            round_idx = 0
+            while len(selected) < max_photos:
+                progressed = False
+                for cell_photos in ordered_cells:
+                    if round_idx < len(cell_photos):
+                        selected.append(cell_photos[round_idx])
+                        progressed = True
+                        if len(selected) >= max_photos:
+                            break
+                if not progressed:
+                    break
+                round_idx += 1
 
         return ImagerySearchOutcome(
-            photos=thinned,
+            photos=selected,
             radius_used_m=int(round(clamped_r)),
             providers_queried=provider_names,
         )
@@ -190,9 +261,9 @@ class StreetImageryAggregator:
         def sort_key(photo: StreetPhoto) -> tuple[int, float, float]:
             delta = azimuth_delta(photo.compass_angle_deg, preferred_azimuth_deg)
             photo.azimuth_delta_deg = delta
-            # Priorise l'imagerie street-level dédiée (Panoramax / KartaView / Mapillary) avant Wikimedia Commons
+            # Prioritize dedicated street-level imagery (Panoramax / KartaView / Mapillary) over Wikimedia Commons
             provider_tier = 0 if photo.provider in ("panoramax", "kartaview", "mapillary") else 1
-            # Les panoramas 360° couvrent tous les azimuts
+            # 360° panoramas cover all azimuths
             angle_penalty = 0.0 if photo.is_panorama_360 else (delta if delta is not None else 90.0)
             return (provider_tier, photo.distance_m + angle_penalty * 0.6, photo.distance_m)
 

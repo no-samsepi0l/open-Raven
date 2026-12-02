@@ -34,7 +34,7 @@
   }
 }
 
-/* Panneaux verre noir flouté & reflets argentés façon OceanIR */
+/* Frosted black glass panels & silver highlights in OceanIR style */
 .ocean-glass {
   background: linear-gradient(180deg, rgba(24, 25, 30, 0.62) 0%, rgba(8, 9, 12, 0.72) 100%);
   backdrop-filter: blur(24px) saturate(120%);

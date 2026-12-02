@@ -1,4 +1,4 @@
-"""Point d'entrée FastAPI Open-Raven (prêt pour sidecar Desktop Tauri/Electron)."""
+"""Open-Raven FastAPI entry point (ready for Tauri/Electron desktop sidecar)."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ def create_app(
     app = FastAPI(
         title="Open-Raven GEOINT Multi-Agent API",
         version="0.1.0",
-        description="Backend local OSINT/GEOINT multi-agents propulsé par Gemini (Free Tier 0 €).",
+        description="Local multi-agent OSINT/GEOINT backend powered by Gemini (Free Tier $0).",
         lifespan=lifespan,
     )
 

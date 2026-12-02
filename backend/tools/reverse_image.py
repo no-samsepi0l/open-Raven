@@ -1,4 +1,4 @@
-"""Recherche visuelle inversée multi-sources : tri par score IA pour validation utilisateur + seuil automatique >= 95 %."""
+"""Multi-source reverse image search: AI similarity ranking for user review + >= 95% automatic acceptance gate."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ class _RawReverseImageAuditOutput(BaseModel):
 
 
 def _crop_target_for_reverse(image_bytes: bytes, bbox_0_1000: list[int] | None) -> bytes:
-    """Découpe optionnellement le bâtiment/monument d'intérêt sur [0, 1000] pour isoler le sujet."""
+    """Optionally crops the target building/landmark on [0, 1000] to isolate the subject."""
     if not bbox_0_1000 or len(bbox_0_1000) != 4:
         return image_bytes
     try:
@@ -76,7 +76,7 @@ def _crop_target_for_reverse(image_bytes: bytes, bbox_0_1000: list[int] | None) 
 
 
 def _normalize_candidate_thumb(raw_bytes: bytes) -> bytes | None:
-    """Valide et normalise une vignette distante en JPEG compact (<= 768px) pour comparaison Gemini & UI."""
+    """Validates and normalizes a remote thumbnail to a compact JPEG (<= 768px) for Gemini comparison and UI display."""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as img:
             rgb = img.convert("RGB")
@@ -109,7 +109,7 @@ def _ddgs_images_sync(query: str, max_results: int = 5) -> list[_CandidateVisual
                     )
                 )
     except Exception as exc:
-        logger.debug("DDGS images indisponible (%s): %s", query, exc)
+        logger.debug("DDGS images unavailable (%s): %s", query, exc)
     return hits
 
 
@@ -163,7 +163,7 @@ async def _search_wikimedia_visual_candidates(
                     )
                 )
     except Exception as exc:
-        logger.debug("Wikimedia visual search indisponible (%s): %s", query, exc)
+        logger.debug("Wikimedia visual search unavailable (%s): %s", query, exc)
     return hits
 
 
@@ -171,32 +171,95 @@ async def _search_serpapi_google_lens_optional(
     query: str,
     api_key: str,
     client: httpx.AsyncClient,
+    *,
+    image_url_for_lens: str | None = None,
 ) -> list[_CandidateVisualHit]:
-    if not api_key.strip():
+    """
+    Queries SerpApi (optional):
+      - If a public `image_url_for_lens` is provided: true pixel-based `engine=google_lens` + `engine=yandex_images`.
+      - Otherwise: dual visual search via `google_images` + `yandex_images` (Yandex excels on facades/Europe/Asia).
+    """
+    clean_key = api_key.strip()
+    if not clean_key:
         return []
     hits: list[_CandidateVisualHit] = []
-    try:
-        resp = await client.get(
-            SERPAPI_SEARCH_URL,
-            params={"engine": "google_images", "q": query, "api_key": api_key.strip(), "num": 4},
-        )
-        if resp.status_code != 200:
-            return []
-        for item in (resp.json().get("images_results") or [])[:4]:
-            thumb = str(item.get("thumbnail") or item.get("original") or "").strip()
-            link = str(item.get("link") or "").strip()
-            title = str(item.get("title") or "").strip()
-            if thumb and title:
-                hits.append(
-                    _CandidateVisualHit(
-                        source="google_lens_serpapi",
-                        title=title,
-                        page_url=link,
-                        image_url=thumb,
+
+    if image_url_for_lens and image_url_for_lens.startswith(("http://", "https://")):
+        # True pixel-based Google Lens + Yandex Reverse Image search
+        try:
+            r_lens = await client.get(
+                SERPAPI_SEARCH_URL,
+                params={"engine": "google_lens", "url": image_url_for_lens, "api_key": clean_key},
+            )
+            if r_lens.status_code == 200:
+                for item in (r_lens.json().get("visual_matches") or [])[:4]:
+                    thumb = str(item.get("thumbnail") or "").strip()
+                    link = str(item.get("link") or "").strip()
+                    title = str(item.get("title") or "").strip()
+                    if thumb and title:
+                        hits.append(
+                            _CandidateVisualHit(
+                                source="google_lens_serpapi",
+                                title=title,
+                                page_url=link,
+                                image_url=thumb,
+                            )
+                        )
+        except Exception:
+            pass
+
+        try:
+            r_yan = await client.get(
+                SERPAPI_SEARCH_URL,
+                params={"engine": "yandex_images", "url": image_url_for_lens, "api_key": clean_key},
+            )
+            if r_yan.status_code == 200:
+                data_y = r_yan.json()
+                for item in (data_y.get("similar_images") or data_y.get("images_results") or [])[:3]:
+                    thumb = str(item.get("thumbnail") or item.get("original") or "").strip()
+                    link = str(item.get("link") or "").strip()
+                    title = str(item.get("title") or "Yandex visual match").strip()
+                    if thumb:
+                        hits.append(
+                            _CandidateVisualHit(
+                                source="yandex_serpapi",
+                                title=title,
+                                page_url=link,
+                                image_url=thumb,
+                            )
+                        )
+        except Exception:
+            pass
+        if hits:
+            return hits
+
+    # Multi-engine text-to-image fallback (Google Images + Yandex Images)
+    for engine, src_label, q_param in (
+        ("google_images", "google_lens_serpapi", "q"),
+        ("yandex_images", "yandex_serpapi", "text"),
+    ):
+        try:
+            params: dict[str, Any] = {"engine": engine, q_param: query, "api_key": clean_key}
+            if engine == "google_images":
+                params["num"] = 4
+            resp = await client.get(SERPAPI_SEARCH_URL, params=params)
+            if resp.status_code != 200:
+                continue
+            for item in (resp.json().get("images_results") or [])[:3]:
+                thumb = str(item.get("thumbnail") or item.get("original") or "").strip()
+                link = str(item.get("link") or "").strip()
+                title = str(item.get("title") or "").strip()
+                if thumb and title:
+                    hits.append(
+                        _CandidateVisualHit(
+                            source=src_label,
+                            title=title,
+                            page_url=link,
+                            image_url=thumb,
+                        )
                     )
-                )
-    except Exception:
-        pass
+        except Exception:
+            continue
     return hits
 
 
@@ -207,7 +270,7 @@ def filter_verified_reverse_matches(
     min_score: int = REVERSE_IMAGE_MIN_IDENTITY_SCORE,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Filtre déterministe strict pour l'IA : rejette automatiquement tout résultat < `min_score` (95 %).
+    Strict deterministic filter for the AI: automatically rejects any result below `min_score` (95%).
     """
     verified: list[dict[str, Any]] = []
     best_raw_score = 0
@@ -246,15 +309,15 @@ async def reverse_image_search_and_verify(
     user_agent: str = "OpenRaven-GEOINT/1.0",
 ) -> tuple[dict[str, Any], int]:
     """
-    Récupère des échantillons visuels candidats, les trie par score de similarité IA (0..100 %),
-    les enregistre dans `ctx.state.reverse_image_samples` (avec vignettes proxy pour que l'utilisateur
-    puisse confirmer/rejeter manuellement chaque échantillon), et n'autorise l'IA à exploiter d'office
-    QUE ceux atteignant >= 95 %.
+    Fetches candidate visual samples, ranks them by AI similarity score (0..100%),
+    stores them in `ctx.state.reverse_image_samples` (with proxied thumbnails so the user
+    can manually confirm or reject each sample), and only allows the AI to use samples
+    scoring >= 95% automatically.
     """
     t0 = time.monotonic()
     clean_query = visual_query.strip()
     if not clean_query:
-        return {"accepted": False, "error": "Descripteur visuel vide.", "verified_matches": []}, 0
+        return {"accepted": False, "error": "Empty visual query.", "verified_matches": []}, 0
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(8.5, connect=4.5),
@@ -306,7 +369,7 @@ async def reverse_image_search_and_verify(
                 "threshold_required": REVERSE_IMAGE_MIN_IDENTITY_SCORE,
                 "best_score": 0,
                 "verified_matches": [],
-                "message": "Aucune image candidate récupérée — ne pas en tenir compte.",
+                "message": "No candidate images retrieved — disregard.",
             },
             elapsed,
         )
@@ -326,24 +389,24 @@ async def reverse_image_search_and_verify(
         )
 
     contents: list[Any] = [types.Part.from_bytes(data=target_crop, mime_type="image/jpeg")]
-    desc_lines = ["IMAGE #0 = Photo cible (ou découpe du bâtiment/lieu recherché)."]
+    desc_lines = ["IMAGE #0 = Target photo (or crop of the searched building/place)."]
     for idx, cand in enumerate(downloaded, start=1):
         assert cand.jpeg_bytes is not None
         contents.append(types.Part.from_bytes(data=cand.jpeg_bytes, mime_type="image/jpeg"))
-        desc_lines.append(f"CANDIDAT #{idx} ({cand.source}) — Titre: {cand.title} | URL: {cand.page_url}")
+        desc_lines.append(f"CANDIDATE #{idx} ({cand.source}) — Title: {cand.title} | URL: {cand.page_url}")
 
     audit_prompt = (
         "\n".join(desc_lines)
-        + "\n\nMISSION D'AUDIT ET DE TRI VISUEL (ÉCHANTILLONS RECHERCHE INVERSÉE) :\n"
-        "Évalue CHAQUE candidat #1..#N (fournis obligatoirement 1 entrée `audits` par candidat) en comparant ses pixels "
-        "et son architecture exacte à IMAGE #0 :\n"
-        "- 0 à 45 : Lieu clairement différent.\n"
-        "- 46 à 74 : Style architectural ou ambiance proche (sosie régional), mais autre bâtiment -> is_exact_same_physical_place=false.\n"
-        "- 75 à 94 : Ressemblance forte (angle différent, saison différente ou même rue possible) mais non prouvé à 95 % -> "
-        "is_exact_same_physical_place=false (sera présenté à l'utilisateur humain pour confirmation manuelle !).\n"
-        "- 95 à 100 UNIQUEMENT : Certitude >= 95 % qu'il s'agit DU MÊME BÂTIMENT / MONUMENT PHYSIQUE EXACT -> "
+        + "\n\nVISUAL AUDIT AND RANKING MISSION (REVERSE IMAGE SAMPLES):\n"
+        "Evaluate EACH candidate #1..#N (you must provide 1 `audits` entry per candidate) by comparing its pixels "
+        "and exact architecture against IMAGE #0:\n"
+        "- 0 to 45: Clearly a different place.\n"
+        "- 46 to 74: Similar architectural style or regional lookalike, but a different building -> is_exact_same_physical_place=false.\n"
+        "- 75 to 94: Strong resemblance (different angle, different season, or possibly the same street) but not proven at 95% -> "
+        "is_exact_same_physical_place=false (will be shown to the human user for manual confirmation).\n"
+        "- 95 to 100 ONLY: >= 95% certainty that it is THE EXACT SAME PHYSICAL BUILDING / LANDMARK -> "
         "is_exact_same_physical_place=true.\n"
-        "Renseigne `extracted_location_name` (ville + rue/monument mentionné dans le titre/URL) et `critical_justification` en français."
+        "Fill in `extracted_location_name` (city + street/landmark mentioned in the title/URL) and `critical_justification` in English."
     )
     contents.append(audit_prompt)
 
@@ -394,13 +457,13 @@ async def reverse_image_search_and_verify(
                 ai_rationale=(
                     aud.critical_justification.strip()
                     if aud and aud.critical_justification
-                    else "Échantillon visuel candidat évalué."
+                    else "Candidate visual sample evaluated."
                 ),
                 user_decision="confirmed" if exact_95 else "pending",
             )
         )
 
-    # Trie tous les échantillons par pertinence visuelle IA décroissante
+    # Sort all samples by descending AI visual similarity
     merged_samples = [*ctx.state.reverse_image_samples, *new_samples]
     merged_samples.sort(key=lambda s: s.similarity_score, reverse=True)
     ctx.state.reverse_image_samples = merged_samples[:10]
@@ -427,9 +490,9 @@ async def reverse_image_search_and_verify(
                 "samples_presented_to_user": len(new_samples),
                 "verified_matches": [],
                 "message": (
-                    f"SEUIL < 95 % (meilleur score {best_score}%) : aucun échantillon n'est validé d'office pour l'IA "
-                    "(ils ont été triés et affichés à l'utilisateur pour confirmation manuelle éventuelle). "
-                    "Pour ce cycle, ignore-les totalement afin d'éviter tout faux positif."
+                    f"THRESHOLD < 95% (best score {best_score}%): no sample auto-approved for the AI "
+                    "(samples were ranked and shown to the user for optional manual confirmation). "
+                    "Ignore them completely for this cycle to prevent false positives."
                 ),
             },
             elapsed,
@@ -442,8 +505,8 @@ async def reverse_image_search_and_verify(
             "best_score": best_score,
             "verified_matches": verified_matches,
             "message": (
-                f"MATCH EXACT CONFIRMÉ (>= {REVERSE_IMAGE_MIN_IDENTITY_SCORE}%) : bâtiment identique reconnu. "
-                "Verrouille ses coordonnées exactes via geocode_place."
+                f"EXACT MATCH CONFIRMED (>= {REVERSE_IMAGE_MIN_IDENTITY_SCORE}%): identical building verified. "
+                "Lock its exact coordinates via geocode_place."
             ),
         },
         elapsed,

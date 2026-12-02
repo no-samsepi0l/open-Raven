@@ -1,4 +1,4 @@
-"""Tests d'intégration & cas limites (Phase 4) : multi-clés API + handoff contexte, drilldown, temps imparti, sans EXIF, sans couverture."""
+"""Integration & edge-case tests (Phase 4): multi-key API + context handoff, drilldown, time budget, no EXIF, no coverage."""
 
 from __future__ import annotations
 
@@ -31,11 +31,11 @@ def _make_jpeg(w: int = 320, h: int = 240) -> bytes:
 @pytest.mark.asyncio
 async def test_parallel_key_probing_short_circuits_and_ranks_strongest_fastest_first() -> None:
     """
-    Vérifie le sondage parallèle par paliers :
-      - Palier 1 (Hydrogen) envoyé en simultané à TOUTES les clés.
-      - Clé #3 (Hydrogen rapide) classée #1, Clé #2 (Hydrogen lent) classée #2 -> NE SONT JAMAIS sondées sur les sous-modèles !
-      - Palier 2 (3.8-flash) envoyé UNIQUEMENT aux clés restantes (#1 et #4) : Clé #1 répond -> classée #3 et court-circuitée.
-      - Palier 3 (3.5-flash-lite) envoyé UNIQUEMENT à Clé #4 -> classée #4.
+    Verify tiered parallel key probing:
+      - Tier 1 (Hydrogen) sent simultaneously to ALL keys.
+      - Key #3 (fast Hydrogen) ranked #1, Key #2 (slow Hydrogen) ranked #2 -> NEVER probed on lower-tier models!
+      - Tier 2 (3.8-flash) sent ONLY to remaining keys (#1 and #4): Key #1 responds -> ranked #3 and short-circuited.
+      - Tier 3 (3.5-flash-lite) sent ONLY to Key #4 -> ranked #4.
     """
     probed_models_by_key: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
     in_flight_tier1 = 0
@@ -80,17 +80,17 @@ async def test_parallel_key_probing_short_circuits_and_ranks_strongest_fastest_f
 
     plan = await gw.probe_and_rank_keys(config=settings.resolve_model_config())
     assert plan is not None
-    # Parallélisme confirmé sur le Palier 1 (les 4 clés interrogées en simultané)
+    # Confirmed parallelism on Tier 1 (all 4 keys probed simultaneously)
     assert max_concurrent_tier1 == 4
 
-    # Classement : Clé #3 (Hydrogen rapide) -> Clé #2 (Hydrogen) -> Clé #1 (3.8-flash) -> Clé #4 (3.5-flash-lite)
+    # Ranking: Key #3 (fast Hydrogen) -> Key #2 (Hydrogen) -> Key #1 (3.8-flash) -> Key #4 (3.5-flash-lite)
     assert [(e.key_index, e.best_model) for e in plan.entries] == [
         (3, "gemini-4-hydrogen"),
         (2, "gemini-4-hydrogen"),
         (1, "gemini-3.8-flash"),
         (4, "gemini-3.5-flash-lite"),
     ]
-    # Court-circuit strict vérifié : les clés ayant répondu sur Hydrogen ne testent AUCUN sous-modèle !
+    # Strict short-circuit verified: keys that succeeded on Hydrogen NEVER probe any lower-tier model!
     assert probed_models_by_key[3] == ["gemini-4-hydrogen"]
     assert probed_models_by_key[2] == ["gemini-4-hydrogen"]
     assert probed_models_by_key[1] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
@@ -100,11 +100,11 @@ async def test_parallel_key_probing_short_circuits_and_ranks_strongest_fastest_f
 @pytest.mark.asyncio
 async def test_horizontal_key_rotation_stays_on_hydrogen_then_drops_tier_with_handoff() -> None:
     """
-    Vérifie la descente HORIZONTALE guidée par le sondage parallèle :
-      - Sondage : Clé #3 (Hydrogen rapide) -> Clé #2 (Hydrogen) -> Clé #1 (3.8-flash, Hydrogen déjà 429).
-      - Appel 1 : Clé #3 touche 429 sur Hydrogen -> passe HORIZONTALEMENT à Clé #2 EN RESTANT SUR HYDROGEN + handoff !
-      - Appel 2 : Clé #2 touche aussi 429 sur Hydrogen -> aucune clé ne peut plus faire Hydrogen -> descend sur 3.8-flash
-        en ciblant directement Clé #1 (déjà validée sur 3.8-flash lors du sondage) + handoff !
+    Verify HORIZONTAL key rotation guided by parallel probing:
+      - Probe: Key #3 (fast Hydrogen) -> Key #2 (Hydrogen) -> Key #1 (3.8-flash, Hydrogen already 429).
+      - Call 1: Key #3 hits 429 on Hydrogen -> rotates HORIZONTALLY to Key #2 STAYING ON HYDROGEN + handoff!
+      - Call 2: Key #2 also hits 429 on Hydrogen -> no key can run Hydrogen anymore -> drops to 3.8-flash
+        directly targeting Key #1 (already validated on 3.8-flash during probing) + handoff!
     """
     received_calls: list[tuple[int, str, str]] = []
     phase = "probe"
@@ -115,7 +115,7 @@ async def test_horizontal_key_rotation_stays_on_hydrogen_then_drops_tier_with_ha
     def _make_client(key_num: int, probe_delay_s: float):
         class _Models:
             async def generate_content(self, *, model: str, contents, config):
-                if contents == "Réponds uniquement OK.":
+                if contents == "Reply ONLY OK.":
                     await asyncio.sleep(probe_delay_s)
                     if key_num == 1 and model == "gemini-4-hydrogen":
                         raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
@@ -125,12 +125,12 @@ async def test_horizontal_key_rotation_stays_on_hydrogen_then_drops_tier_with_ha
                 received_calls.append((key_num, model, sys_txt))
 
                 if phase == "call1":
-                    # Clé #3 atteint 429 sur Hydrogen -> doit basculer sur Clé #2 Hydrogen !
+                    # Key #3 hits 429 on Hydrogen -> must switch to Key #2 Hydrogen!
                     if key_num == 3 and model == "gemini-4-hydrogen":
                         raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute")
                     return SimpleNamespace(text='{"status": "ok_k2_hydro"}', parsed=None, candidates=[], function_calls=[])
 
-                # phase == "call2" : Clé #2 atteint aussi 429 sur Hydrogen -> descend sur 3.8-flash (Clé #1 d'abord !)
+                # phase == "call2": Key #2 also hits 429 on Hydrogen -> drops to 3.8-flash (Key #1 first!)
                 if model == "gemini-4-hydrogen":
                     raise _RateLimit429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
                 return SimpleNamespace(text='{"status": "ok_k1_38"}', parsed=None, candidates=[], function_calls=[])
@@ -155,47 +155,47 @@ async def test_horizontal_key_rotation_stays_on_hydrogen_then_drops_tier_with_ha
         (1, "gemini-3.8-flash"),
     ]
 
-    # Appel 1 : Clé #3 (Hydrogen) -> 429 -> rotation HORIZONTALE vers Clé #2 (Hydrogen) avec handoff !
+    # Call 1: Key #3 (Hydrogen) -> 429 -> HORIZONTAL rotation to Key #2 (Hydrogen) with handoff!
     phase = "call1"
     switches_1: list[tuple[str, str, str]] = []
     resp1, used1, _ = await gw._invoke_raw(  # noqa: SLF001
         contents="step1",
         config=settings.resolve_model_config(),
         system_instruction="Base system prompt.",
-        handoff_context="Textes OCR déjà extraits : GYD sport, IL RITROVO, 45.",
+        handoff_context="OCR texts already extracted: GYD sport, IL RITROVO, 45.",
         on_model_switch=lambda fr, to, reason, st, ra: switches_1.append((fr, to, reason)),
     )
     assert resp1.text == '{"status": "ok_k2_hydro"}'
-    assert used1 == "gemini-4-hydrogen (Clé #2)"
-    assert switches_1 == [("gemini-4-hydrogen (Clé #3)", "gemini-4-hydrogen (Clé #2)", "429_key_rotated")]
-    assert "REPRISE DE CONTEXTE" in received_calls[-1][2]
+    assert used1 == "gemini-4-hydrogen (Key #2)"
+    assert switches_1 == [("gemini-4-hydrogen (Key #3)", "gemini-4-hydrogen (Key #2)", "429_key_rotated")]
+    assert "CONTEXT HANDOFF" in received_calls[-1][2]
     assert "GYD sport, IL RITROVO, 45" in received_calls[-1][2]
 
-    # Appel 2 : Clé #2 (Hydrogen) -> 429 -> toutes les clés Hydrogen épuisées (Clé #1 déjà sautée sur Hydrogen !)
-    # -> descend au palier gemini-3.8-flash en attaquant directement Clé #1 (validée au sondage) + handoff !
+    # Call 2: Key #2 (Hydrogen) -> 429 -> all Hydrogen keys exhausted (Key #1 already skipped on Hydrogen!)
+    # -> drops to gemini-3.8-flash targeting Key #1 directly (validated during probe) + handoff!
     phase = "call2"
     switches_2: list[tuple[str, str, str]] = []
     resp2, used2, _ = await gw._invoke_raw(  # noqa: SLF001
         contents="step2",
         config=settings.resolve_model_config(),
         system_instruction="Base system prompt.",
-        handoff_context="Piste en cours : Via Michele Amari, Rome.",
+        handoff_context="Active lead: Via Michele Amari, Rome.",
         on_model_switch=lambda fr, to, reason, st, ra: switches_2.append((fr, to, reason)),
     )
     assert resp2.text == '{"status": "ok_k1_38"}'
-    assert used2 == "gemini-3.8-flash (Clé #1)"
-    # Clé #1 n'a JAMAIS été rappelée inutilement sur Hydrogen !
+    assert used2 == "gemini-3.8-flash (Key #1)"
+    # Key #1 was NEVER redundantly called on Hydrogen!
     assert not any(k == 1 and m == "gemini-4-hydrogen" for k, m, _ in received_calls)
-    assert any(to == "gemini-3.8-flash (Clé #1)" for _, to, _ in switches_2)
-    assert "REPRISE DE CONTEXTE" in received_calls[-1][2]
+    assert any(to == "gemini-3.8-flash (Key #1)" for _, to, _ in switches_2)
+    assert "CONTEXT HANDOFF" in received_calls[-1][2]
     assert "Via Michele Amari, Rome" in received_calls[-1][2]
 
 
 @pytest.mark.asyncio
 async def test_timeout_steps_down_thinking_level_on_same_key_without_tripping_quota() -> None:
     """
-    Un simple timeout NE déclenche PAS la bascule quota : on baisse d'abord le niveau de réflexion
-    sur la MÊME clé et le MÊME modèle (`high` -> `medium`), et le circuit-breaker quota reste fermé !
+    A simple timeout does NOT trigger a quota switch: it first steps down the thinking level
+    on the SAME key and SAME model (`high` -> `medium`), keeping the quota circuit-breaker closed!
     """
     seen_thinking: list[str | None] = []
 
@@ -227,23 +227,23 @@ async def test_timeout_steps_down_thinking_level_on_same_key_without_tripping_qu
     assert used_model == "gemini-4-hydrogen"
     assert used_thinking == "medium"
     assert seen_thinking == ["high", "medium"]
-    # Le quota d'Hydrogen sur Clé #1 n'a PAS été grillé par le simple timeout !
+    # Hydrogen quota on Key #1 was NOT tripped by the simple timeout!
     assert gw.circuit_breaker.is_open("gemini-4-hydrogen@key1") is False
 
 
 @pytest.mark.asyncio
 async def test_503_retries_politely_then_rotates_horizontally_across_distinct_keys() -> None:
     """
-    Nouvelle stratégie anti-503 (sans auto-sabotage) :
-      1. Un 503 transitoire isolé sur Hydrogen Clé #1 fait 1 retry poli -> réussit directement sur Hydrogen Clé #1.
-      2. Si Clé #1 reste en 503 après retry, bascule horizontalement sur Hydrogen Clé #2 (sans bannir les autres clés !).
-      3. Seulement si 3 projets/clés distincts échouent en 503 sur Hydrogen, applique une pause douce (60s) et relaie vers 3.8-flash.
+    Anti-503 strategy (without self-sabotage):
+      1. An isolated transient 503 on Hydrogen Key #1 does 1 polite retry -> succeeds directly on Hydrogen Key #1.
+      2. If Key #1 stays in 503 after retry, rotates horizontally to Hydrogen Key #2 (without banning other keys!).
+      3. Only when distinct keys fail with persistent 503 on Hydrogen does it apply a soft cooldown (60s) and fall back to 3.8-flash.
     """
 
     class _Error503(Exception):
         code = 503
 
-    # Cas 1 : 503 transitoire sur Clé #1 -> récupère au retry poli sur la même clé
+    # Case 1: transient 503 on Key #1 -> recovers on polite retry using the same key
     transient_attempts = 0
 
     class _TransientOnceModels:
@@ -269,11 +269,11 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         config=settings1.resolve_model_config(),
     )
     assert resp_rec.text == '{"status": "recovered_key1"}'
-    assert used_rec == "gemini-4-hydrogen (Clé #1)"
+    assert used_rec == "gemini-4-hydrogen (Key #1)"
     assert transient_attempts == 2
     assert gw1._is_model_overloaded("gemini-4-hydrogen") is False  # noqa: SLF001
 
-    # Cas 2 : Clé #1 en 503 persistant, Clé #2 saine -> reste sur Hydrogen via Clé #2 !
+    # Case 2: Key #1 persistent 503, Key #2 healthy -> stays on Hydrogen via Key #2!
     called_case2: list[tuple[int, str]] = []
 
     def _make_case2_cli(key_num: int):
@@ -299,12 +299,12 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         on_model_switch=lambda fr, to, reason, _st, _ra: switches2.append((fr, to, reason)),
     )
     assert resp2.text == '{"status": "ok_hydrogen_key2"}'
-    assert used2 == "gemini-4-hydrogen (Clé #2)"
-    assert switches2 == [("gemini-4-hydrogen (Clé #1)", "gemini-4-hydrogen (Clé #2)", "503_key_rotated")]
+    assert used2 == "gemini-4-hydrogen (Key #2)"
+    assert switches2 == [("gemini-4-hydrogen (Key #1)", "gemini-4-hydrogen (Key #2)", "503_key_rotated")]
     assert gw2._is_model_overloaded("gemini-4-hydrogen") is False  # noqa: SLF001
 
-    # Cas 3 : 2 clés distinctes sur Hydrogen en 503 persistant -> sortie rapide (pas de 2e retry sur Clé #2,
-    # Clés #3/#4 non gaspillées) -> pause douce 60s et relais immédiat sur gemini-3.8-flash (Clé #1)
+    # Case 3: 2 distinct keys hit persistent 503 on Hydrogen -> fast exit (no 2nd retry on Key #2,
+    # Keys #3/#4 not wasted) -> soft 60s cooldown and immediate fallback to gemini-3.8-flash (Key #1)
     called_case3: list[tuple[int, str]] = []
 
     def _make_case3_cli(key_num: int):
@@ -329,8 +329,8 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         config=settings4.resolve_model_config(),
     )
     assert resp3.text == '{"status": "ok_flash"}'
-    assert used3 == "gemini-3.8-flash (Clé #1)"
-    # Clé #1 (2 essais : initial + 1 retry poli) + Clé #2 (1 seul essai) -> confirme la vague 503 et passe à 3.8-flash !
+    assert used3 == "gemini-3.8-flash (Key #1)"
+    # Key #1 (2 attempts: initial + 1 polite retry) + Key #2 (1 attempt only) -> confirms 503 wave and switches to 3.8-flash!
     assert called_case3 == [
         (1, "gemini-4-hydrogen"),
         (1, "gemini-4-hydrogen"),
@@ -343,12 +343,12 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
 @pytest.mark.asyncio
 async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536_resize() -> None:
     """
-    Vérifie les 3 optimisations anti-503 / anti-timeout sans perte de précision :
-      1. `generate_content_stream` fusionne texte + `function_call` en préservant intégralement `thought_signature`,
-         `grounding_metadata` et transmet `HttpOptions(timeout=...)` (`X-Server-Timeout`).
-      2. `_select_declarations_for_stage` allège le Cycle 1 (5 outils macro au lieu de 11) tout en gardant 100 % des
-         11 outils aux Cycles 2 (`district`) et 3 (`street`).
-      3. `resize_jpeg_bytes_max_side` ramène les images > 1536 px à <= 1536 px pour la boucle d'outils multi-tours.
+    Verify the 3 anti-503 / anti-timeout optimizations without precision loss:
+      1. `generate_content_stream` merges text + `function_call` while fully preserving `thought_signature`,
+         `grounding_metadata`, and passing `HttpOptions(timeout=...)` (`X-Server-Timeout`).
+      2. `_select_declarations_for_stage` trims Cycle 1 (6 macro + active-zoom tools) while keeping 100% of
+         all 12 tools in Cycles 2 (`district`) and 3 (`street`).
+      3. `resize_jpeg_bytes_max_side` downsizes images > 1536 px to <= 1536 px for the multi-turn tool loop.
     """
     from google.genai import types as genai_types
 
@@ -364,14 +364,14 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
             seen_http_timeouts.append(getattr(http_opts, "timeout", None))
 
             async def _gen():
-                # Chunk 1 : pensée interne (doit être ignorée du texte final) + début texte
+                # Chunk 1: internal thought (must be excluded from final text) + start of text
                 yield SimpleNamespace(
                     candidates=[
                         SimpleNamespace(
                             content=genai_types.Content(
                                 role="model",
                                 parts=[
-                                    genai_types.Part(text="raisonnement interne", thought=True),
+                                    genai_types.Part(text="internal reasoning", thought=True),
                                     genai_types.Part.from_text(text='{"city": '),
                                 ],
                             ),
@@ -384,7 +384,7 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
                     prompt_feedback=None,
                     usage_metadata=None,
                 )
-                # Chunk 2 : suite texte + appel d'outil portant une thought_signature Google
+                # Chunk 2: remaining text + tool call carrying a Google thought_signature
                 signed_fc_part = genai_types.Part(
                     function_call=genai_types.FunctionCall(id="fc_1", name="geocode_place", args={"query": "Bled"}),
                     thought_signature=b"signed-bytes-xyz",
@@ -415,7 +415,7 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
         client=SimpleNamespace(aio=SimpleNamespace(models=_StreamingModels())),
     )
     resp, used_model, _ = await gw._invoke_raw(  # noqa: SLF001
-        contents="Analyse streamée",
+        contents="Streamed analysis",
         config=settings.resolve_model_config(),
         timeout_override_s=45.0,
     )
@@ -424,29 +424,30 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
     assert seen_http_timeouts == [45000]
     assert resp.function_calls is not None and len(resp.function_calls) == 1
     assert resp.function_calls[0].name == "geocode_place"
-    # Vérifie que la thought_signature Google a été intégralement conservée sur la Part du candidat !
+    # Verify that the Google thought_signature was fully preserved on the candidate Part!
     fc_parts = [p for p in resp.candidates[0].content.parts if getattr(p, "function_call", None) is not None]
     assert len(fc_parts) == 1
     assert fc_parts[0].thought_signature == b"signed-bytes-xyz"
     assert resp.candidates[0].grounding_metadata.grounding_chunks[0].web.uri == "https://example.org/clue"
 
-    # 2. Filtrage d'outils par étape (Cycle 1 = 5 outils macro, Cycles 2 & 3 = 11 outils complets)
+    # 2. Per-stage tool filtering (Cycle 1 = 6 macro + active zoom tools, Cycles 2 & 3 = all 12 tools)
     bundle = build_default_tool_bundle(settings)
     c1_tools = _select_declarations_for_stage(bundle.declarations, "region_city")
     c2_tools = _select_declarations_for_stage(bundle.declarations, "district")
     c3_tools = _select_declarations_for_stage(bundle.declarations, "street")
-    assert len(c1_tools) == 5
+    assert len(c1_tools) == 6
     assert {t.name for t in c1_tools} == {
         "web_search",
         "wiki_lookup",
         "geocode_place",
         "osm_regional_brand_search",
         "reverse_image_search",
+        "zoom_inspect_image",
     }
-    assert len(c2_tools) == len(bundle.declarations) == 11
-    assert len(c3_tools) == len(bundle.declarations) == 11
+    assert len(c2_tools) == len(bundle.declarations) == 12
+    assert len(c3_tools) == len(bundle.declarations) == 12
 
-    # 3. Redimensionnement <= 1536 px pour la boucle d'outils multi-tours
+    # 3. Downsizing <= 1536 px for the multi-turn tool loop
     big_jpg = _make_jpeg(2048, 1536)
     small_jpg = _make_jpeg(1024, 768)
     resized = resize_jpeg_bytes_max_side(big_jpg, max_side=1536)
@@ -458,13 +459,13 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
 @pytest.mark.asyncio
 async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_and_tool_schemas() -> None:
     """
-    Vérifie tous les correctifs de restauration des modèles Gemini forts :
-      1. `_is_daily_quota_error` ne classe PLUS un simple 429 RPM ('Quota exceeded for metric ... limit: 5') en quota 15 min.
-      2. Le sondage burst `probe_and_rank_keys` est désactivé par défaut en production.
-      3. `sub_deadline(..., libre_max_s=140)` renvoie `None` en mode Libre.
-      4. Les exceptions `httpx2` (backend réel google-genai 3.6.1) sont rattrapées et déclenchent la bascule propre.
-      5. Une réponse vide sur Hydrogen en thinking='low' ne désactive PAS thinking_config (évite la remontée en HIGH/8192).
-      6. `convert_gemini_tools_to_openai` sérialise les vrais paramètres `types.Schema` de nos outils OSINT/OSM.
+    Verify all recovery fixes for strong Gemini models:
+      1. `_is_daily_quota_error` NO LONGER classifies a simple RPM 429 ('Quota exceeded for metric ... limit: 5') as a 15-min daily quota block.
+      2. Burst key probing (`probe_and_rank_keys`) is disabled by default in production.
+      3. `sub_deadline(..., libre_max_s=140)` returns `None` in Unlimited (Free) time mode.
+      4. `httpx2` exceptions (real google-genai 3.6.1 transport) are caught and trigger a clean fallback.
+      5. An empty response on Hydrogen with thinking='low' does NOT disable thinking_config (prevents jumping back to HIGH/8192).
+      6. `convert_gemini_tools_to_openai` serializes real `types.Schema` parameters of our OSINT/OSM tools.
     """
     import httpx2
     from google.genai import types as genai_types
@@ -473,7 +474,7 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     from backend.core.openrouter_client import convert_gemini_tools_to_openai
     from backend.tools.tool_registry import build_default_tool_bundle
 
-    # 1. Faux positif daily 429 corrigé
+    # 1. Fixed daily 429 false positive
     rpm_err = RuntimeError(
         "429 RESOURCE_EXHAUSTED: Quota exceeded for metric: "
         "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 5. Please retry in 14.2s."
@@ -482,16 +483,16 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     assert _is_daily_quota_error(RuntimeError("429 Quota exceeded: GenerateRequestsPerDayPerProjectPerModel")) is True
     assert _is_daily_quota_error(RuntimeError("429 Quota exceeded for metric ..., limit: 0")) is True
 
-    # 2. Sondage en rafale désactivé par défaut en production
+    # 2. Burst probing disabled by default in production
     prod_gw = GeminiGateway(settings=Settings(GEMINI_API_KEY="k1", _env_file=None))
     assert prod_gw._enable_key_probing is False  # noqa: SLF001
 
-    # 3. Mode Libre : sub_deadline renvoie toujours None même avec libre_max_s
+    # 3. Unlimited mode: sub_deadline always returns None even when libre_max_s is provided
     settings = Settings(GEMINI_API_KEY="k1", _env_file=None)
     store = SessionStore(ttl_seconds=600)
     prep = prepare_investigation_image(_make_jpeg())
     sess = store.create_session(
-        filename="libre.jpg",
+        filename="unlimited.jpg",
         config=settings.resolve_model_config(),
         original_bytes=prep.original_bytes,
         original_ext=prep.original_ext,
@@ -507,7 +508,7 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     )
     assert ctx_libre.sub_deadline(55.0, reserve_s=16.0, libre_max_s=140.0) is None
 
-    # 4. Exceptions httpx2 (TimeoutException & TransportError) rattrapées proprement
+    # 4. httpx2 exceptions (TimeoutException & TransportError) cleanly caught
     class _Httpx2FailingPrimary:
         async def generate_content(self, *, model: str, contents, config):
             if model == "gemini-4-hydrogen":
@@ -528,7 +529,7 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     assert resp_hx2.text == '{"ok": true}'
     assert used_hx2 == "gemini-3.8-flash"
 
-    # 5. Réponse vide sur Hydrogen à thinking='low' ne doit PAS relancer Hydrogen sans thinking_config
+    # 5. Empty response on Hydrogen with thinking='low' must NOT retry Hydrogen without thinking_config
     hydrogen_configs: list[object] = []
 
     class _EmptyHydrogenLow:
@@ -553,7 +554,7 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     assert used_emp == "gemini-3.8-flash"
     assert len(hydrogen_configs) == 1 and hydrogen_configs[0] is not None
 
-    # 6. Conversion des schémas types.Schema pour OpenRouter (plus de properties vides {})
+    # 6. Conversion of types.Schema definitions for OpenRouter (no more empty properties {})
     bundle = build_default_tool_bundle(settings)
     converted_tools = convert_gemini_tools_to_openai([genai_types.Tool(function_declarations=bundle.declarations)])
     assert converted_tools is not None and len(converted_tools) == len(bundle.declarations)
@@ -565,23 +566,23 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
 
 @pytest.mark.asyncio
 async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
-    """Vérifie que le sondage parallèle tourne au début de chaque nouvelle photo (Cycle 1), jamais sur /drilldown (Cycles 2+)."""
+    """Verify parallel probing runs at the start of each new photo (Cycle 1), never on /drilldown (Cycles 2+)."""
     probe_calls = 0
 
     class _ProbeAwareFakeModels:
         async def generate_content(self, *, model: str, contents, config):
             nonlocal probe_calls
-            if contents == "Réponds uniquement OK.":
+            if contents == "Reply ONLY OK.":
                 probe_calls += 1
                 return SimpleNamespace(text="OK", parsed=None, candidates=[], function_calls=[])
             schema = getattr(config, "response_schema", None)
             name = schema.__name__ if schema is not None else "text"
             if name == "_RawForensicOutput":
                 data = {
-                    "summary": "Rue européenne.",
+                    "summary": "European street.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["français"],
+                    "detected_languages": ["French"],
                     "ocr_strings": [],
                     "initial_region_hints": ["Lyon, France"],
                     "clues": [],
@@ -643,7 +644,7 @@ async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Photo #1 -> 1 sondage parallèle sur les 2 clés (2 requêtes Tier 1 qui court-circuitent)
+        # Photo #1 -> 1 parallel probe across the 2 keys (2 Tier 1 requests that short-circuit)
         r1 = await client.post("/api/investigate", files={"image": ("p1.jpg", _make_jpeg(), "image/jpeg")})
         assert r1.status_code == 202
         inv1 = r1.json()["investigation_id"]
@@ -652,7 +653,7 @@ async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
         await s1.task
         assert probe_calls == 2
 
-        # Cycle 2 (drilldown) sur la MÊME photo -> AUCUN re-sondage !
+        # Cycle 2 (drilldown) on the SAME photo -> NO re-probing!
         r_drill = await client.post(
             f"/api/investigations/{inv1}/drilldown",
             json={
@@ -669,7 +670,7 @@ async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
         await s1.task
         assert probe_calls == 2
 
-        # Photo #2 (nouvelle analyse) -> re-sondage frais sur les 2 clés (+2 requêtes Tier 1 = 4) !
+        # Photo #2 (new investigation) -> fresh probe across the 2 keys (+2 Tier 1 requests = 4)!
         r2 = await client.post("/api/investigate", files={"image": ("p2.jpg", _make_jpeg(), "image/jpeg")})
         assert r2.status_code == 202
         s2 = store.get(r2.json()["investigation_id"])
@@ -680,7 +681,7 @@ async def test_probe_runs_only_per_new_photo_and_not_between_cycles() -> None:
 
 @pytest.mark.asyncio
 async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_street() -> None:
-    """Vérifie le workflow interactif complet : Enquête initiale (Ville) -> POST /drilldown (Quartier -> Rue) sans refaire le forensique."""
+    """Verify the full interactive workflow: Initial investigation (City) -> POST /drilldown (District -> Street) without re-running forensics."""
     forensic_calls = 0
     hypothesizer_prompts: list[str] = []
 
@@ -693,19 +694,19 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
             if name == "_RawForensicOutput":
                 forensic_calls += 1
                 data = {
-                    "summary": "Immeuble romain cortina, enseigne GYD sport 45 et IL RITROVO.",
+                    "summary": "Roman cortina-brick building, GYD sport 45 and IL RITROVO signs.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["italien"],
+                    "detected_languages": ["Italian"],
                     "ocr_strings": ["GYD sport", "IL RITROVO", "45"],
-                    "initial_region_hints": ["Rome, Italie"],
+                    "initial_region_hints": ["Rome, Italy"],
                     "clues": [
                         {
                             "category": "business_sign",
                             "label": "GYD sport",
-                            "description": "Magasin de sport",
+                            "description": "Sports shop",
                             "ocr_text": "GYD sport",
-                            "geo_implication": "Commerce à Rome",
+                            "geo_implication": "Shop in Rome",
                             "confidence": 0.94,
                             "bbox_2d": [720, 510, 850, 820],
                         }
@@ -714,12 +715,12 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
             elif name == "_RawHypothesesOutput":
                 prompt_text = str(contents[-1]) if isinstance(contents, list) else str(contents)
                 hypothesizer_prompts.append(prompt_text)
-                is_street = "RUE ET L'ADRESSE EXACTE" in prompt_text
+                is_street = "FIND THE EXACT ROAD, STREET, OR SPOT" in prompt_text
                 data = {
                     "funnel_zones": [
                         {
                             "level": "street" if is_street else "city",
-                            "label": "Via Michele Amari 45, Rome" if is_street else "Rome, Italie",
+                            "label": "Via Michele Amari 45, Rome" if is_street else "Rome, Italy",
                             "center_lat": 41.8744 if is_street else 41.8933,
                             "center_lng": 12.5159 if is_street else 12.4829,
                             "radius_km": 0.05 if is_street else 12.0,
@@ -727,15 +728,15 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
                     ],
                     "candidates": [
                         {
-                            "name": "Via Michele Amari 45, Rome" if is_street else "Rome (centre)",
-                            "country": "Italie",
+                            "name": "Via Michele Amari 45, Rome" if is_street else "Rome (center)",
+                            "country": "Italy",
                             "city": "Rome",
                             "street_hint": "Via Michele Amari 45" if is_street else None,
                             "lat": 41.8744 if is_street else 41.8933,
                             "lng": 12.5159 if is_street else 12.4829,
                             "uncertainty_radius_m": 25.0 if is_street else 10000.0,
                             "prior_confidence": 0.9 if is_street else 0.78,
-                            "rationale": "Ciblage drilldown" if is_street else "Estimation initiale ville",
+                            "rationale": "Drilldown targeting" if is_street else "Initial city estimate",
                             "supporting_clues": ["clue_01"],
                             "source": "overpass" if is_street else "visual_reasoning",
                         }
@@ -750,11 +751,11 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
                     "lng": 12.5159 if is_second else 12.4829,
                     "estimated_error_m": 25.0 if is_second else 10000.0,
                     "confidence_score": 88 if is_second else 65,
-                    "location_label": "Via Michele Amari 45, Rome" if is_second else "Rome, Italie",
-                    "country": "Italie",
+                    "location_label": "Via Michele Amari 45, Rome" if is_second else "Rome, Italy",
+                    "country": "Italy",
                     "city": "Rome",
                     "address_or_street": "Via Michele Amari 45" if is_second else None,
-                    "summary": "Localisation affinée par drilldown." if is_second else "Ville identifiée.",
+                    "summary": "Location refined via drilldown." if is_second else "City identified.",
                     "key_evidence": ["GYD sport", "IL RITROVO"],
                     "caveats": [],
                 }
@@ -775,7 +776,7 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Enquête initiale sans EXIF, sans couverture street-level, avec temps imparti 90s
+        # 1. Initial investigation without EXIF, without street-level coverage, with a 90s time budget
         resp = await client.post(
             "/api/investigate",
             files={"image": ("no_exif.jpg", _make_jpeg(), "image/jpeg")},
@@ -800,10 +801,10 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
 
         st1 = (await client.get(f"/api/investigations/{inv_id}")).json()
         assert st1["status"] == "completed"
-        assert st1["verdict"]["location_label"] == "Rome, Italie"
+        assert st1["verdict"]["location_label"] == "Rome, Italy"
         assert forensic_calls == 1
 
-        # 2. Drilldown interactif sur le quartier -> rue exacte avec thinking_level="xhigh" et budget 60s
+        # 2. Interactive drilldown on district -> exact street with thinking_level="xhigh" and 60s budget
         r_drill = await client.post(
             f"/api/investigations/{inv_id}/drilldown",
             json={
@@ -832,7 +833,7 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
         assert r_exp.status_code == 200
         assert "secret-key-should-never-leak" not in r_exp.text
 
-        # 3. Retry en excluant les faux résultats puis verrouillage final (/finalize)
+        # 3. Retry excluding false results then final lock (/finalize)
         r_retry = await client.post(
             f"/api/investigations/{inv_id}/drilldown",
             json={
@@ -854,7 +855,7 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
         assert r_fin.status_code == 200
         assert r_fin.json()["is_final_locked"] is True
 
-        # 4. Retour en arrière d'un cycle (/rollback-cycle) : déverrouille et revient de Cycle 3 -> 2 -> 1
+        # 4. Roll back one cycle (/rollback-cycle): unlocks and reverts from Cycle 3 -> 2 -> 1
         r_back1 = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
         assert r_back1.status_code == 200
         b1 = r_back1.json()
@@ -868,7 +869,7 @@ async def test_drilldown_endpoint_reuses_forensic_context_for_district_and_stree
         assert b2["current_cycle"] == 1
         assert all(c["cycle"] == 1 for c in b2["candidates"])
 
-        # Impossible de remonter avant le Cycle 1
+        # Cannot roll back before Cycle 1
         r_back3 = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
         assert r_back3.status_code == 400
 
@@ -897,7 +898,7 @@ def test_bellingcat_proximity_ql_zoom_ocr_strip_and_solar_calc() -> None:
     )
     assert strip is not None and len(strip) > 1000
 
-    # À midi UTC le 21 juin à Rome, le soleil est haut au Sud (~180° ±20°, élévation > 65°)
+    # At solar noon on June 21 in Rome, the sun is high in the South (~180° ±20°, elevation > 65°)
     az, el = compute_solar_position(41.9, 12.5, datetime(2026, 6, 21, 11, 10, tzinfo=timezone.utc))
     assert 150.0 <= az <= 210.0
     assert el > 65.0
@@ -905,7 +906,7 @@ def test_bellingcat_proximity_ql_zoom_ocr_strip_and_solar_calc() -> None:
 
 @pytest.mark.asyncio
 async def test_empty_http_200_response_downgrades_thinking_then_rotates_slot() -> None:
-    """Non-régression : une réponse HTTP 200 vide (MAX_TOKENS en pensée) abaisse thinking_level='low' puis bascule sur le fallback."""
+    """Regression: an empty HTTP 200 response (MAX_TOKENS spent on thinking) steps down to thinking_level='low' then switches to fallback."""
     from backend.agents.forensic_extractor import _RawForensicOutput
 
     key1_configs: list[object] = []
@@ -914,7 +915,7 @@ async def test_empty_http_200_response_downgrades_thinking_then_rotates_slot() -
         async def generate_content(self, *, model: str, contents, config):
             if model == "gemini-4-hydrogen":
                 key1_configs.append(config)
-                # Simule une réponse HTTP 200 dont tous les tokens sont passés en thought=True -> text=""
+                # Simulate an HTTP 200 response where all tokens went to thought=True -> text=""
                 return SimpleNamespace(
                     text="",
                     parsed=None,
@@ -928,12 +929,12 @@ async def test_empty_http_200_response_downgrades_thinking_then_rotates_slot() -
                     function_calls=[],
                 )
             valid_payload = {
-                "summary": "Enseigne GYD sport n°45 à Rome.",
+                "summary": "GYD sport sign #45 in Rome.",
                 "estimated_hemisphere": "north",
                 "driving_side": "right",
-                "detected_languages": ["italien"],
+                "detected_languages": ["Italian"],
                 "ocr_strings": ["GYD sport", "45"],
-                "initial_region_hints": ["Rome, Italie"],
+                "initial_region_hints": ["Rome, Italy"],
                 "clues": [],
             }
             return SimpleNamespace(text=json.dumps(valid_payload), parsed=None, candidates=[], function_calls=[])
@@ -956,14 +957,14 @@ async def test_empty_http_200_response_downgrades_thinking_then_rotates_slot() -
         on_model_switch=lambda fr, to, reason, st, ra: switches.append((fr, to, reason)),
     )
 
-    # 1) Plafond équilibré 16384 (assez large pour éviter MAX_TOKENS en pensée, sans réserver 65k tokens TPM Free Tier)
+    # 1) Balanced cap 16384 (large enough to avoid MAX_TOKENS in thinking without reserving 65k Free Tier TPM tokens)
     assert getattr(key1_configs[0], "max_output_tokens", None) == 16384
-    # 2) Une relance avec thinking_level="low" a bien été tentée sur Hydrogen avant de basculer
+    # 2) A retry with thinking_level="low" was attempted on Hydrogen before switching
     assert len(key1_configs) == 2
     assert getattr(key1_configs[1].thinking_config, "thinking_level", None) in ("low", "LOW")
-    # 3) Comme Hydrogen renvoyait toujours vide, bascule propre vers gemini-3.8-flash sans crash ValueError !
+    # 3) Since Hydrogen still returned empty, cleanly switches to gemini-3.8-flash without a ValueError crash!
     assert used_model == "gemini-3.8-flash"
-    assert parsed.summary == "Enseigne GYD sport n°45 à Rome."
+    assert parsed.summary == "GYD sport sign #45 in Rome."
     assert switches == [("gemini-4-hydrogen", "gemini-3.8-flash", "empty_response_fallback")]
 
 
@@ -978,7 +979,7 @@ def test_extract_retry_after_parses_google_rpc_retry_delay() -> None:
 
 @pytest.mark.asyncio
 async def test_google_search_grounding_429_auto_disables_grounding_and_succeeds_same_model() -> None:
-    """Non-régression critique : si enable_search_grounding=True renvoie 429 (quota 0 Free Tier), retire GoogleSearch et réussit sur le même modèle !"""
+    """Critical regression: if enable_search_grounding=True returns 429 (Free Tier 0 quota), drops GoogleSearch and succeeds on the same model!"""
     from google.genai import types
 
     seen_tools_per_call: list[list[object]] = []
@@ -1023,7 +1024,7 @@ async def test_google_search_grounding_429_auto_disables_grounding_and_succeeds_
 
 
 def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
-    """Vérifie que l'intersection multi-zones écarte une fausse capitale et que la recherche inversée bloque tout score < 95 %."""
+    """Verify multi-zone intersection rules out a false capital and reverse image search blocks any score < 95%."""
     from backend.providers.kartaview import KartaViewProvider
     from backend.schemas.investigation import ClueFootprintZone, VisualClue
     from backend.tools.reverse_image import (
@@ -1033,51 +1034,51 @@ def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
     )
     from backend.tools.spatial_intersection import compute_clue_zone_intersections
 
-    # 1. Scénario Bergame / Préalpes lombardes vs faux positif Rome
+    # 1. Bergamo / Lombard Prealps scenario vs Rome false positive
     clues = [
         VisualClue(
             id="c1",
             category="architecture",
-            label="Briques cortina",
-            description="Façade italienne",
-            geo_implication="Italie centrale ou du Nord",
+            label="Cortina bricks",
+            description="Italian facade",
+            geo_implication="Central or Northern Italy",
             confidence=0.85,
             regional_zones=[
-                ClueFootprintZone(label="Latium / Rome", center_lat=41.90, center_lng=12.49, radius_km=90, specificity_weight=0.6),
-                ClueFootprintZone(label="Lombardie Est", center_lat=45.69, center_lng=9.67, radius_km=110, specificity_weight=0.6),
+                ClueFootprintZone(label="Lazio / Rome", center_lat=41.90, center_lng=12.49, radius_km=90, specificity_weight=0.6),
+                ClueFootprintZone(label="Eastern Lombardy", center_lat=45.69, center_lng=9.67, radius_km=110, specificity_weight=0.6),
             ],
         ),
         VisualClue(
             id="c2",
             category="topography",
-            label="Piémont préalpin calcaire au Nord",
-            description="Relief préalpin abrupt",
-            geo_implication="Préalpes lombardes / vénitiennes",
+            label="Limestone pre-Alpine foothills to the North",
+            description="Steep pre-Alpine relief",
+            geo_implication="Lombard / Venetian Prealps",
             confidence=0.92,
             regional_zones=[
-                ClueFootprintZone(label="Préalpes Bergame-Brescia", center_lat=45.72, center_lng=9.70, radius_km=65, specificity_weight=0.95),
+                ClueFootprintZone(label="Bergamo-Brescia Prealps", center_lat=45.72, center_lng=9.70, radius_km=65, specificity_weight=0.95),
             ],
         ),
         VisualClue(
             id="c3",
             category="vegetation",
-            label="Flore continentale humide préalpine",
-            description="Châtaigniers et épicéas bas",
-            geo_implication="Nord Italie",
+            label="Humid continental pre-Alpine flora",
+            description="Chestnuts and low spruces",
+            geo_implication="Northern Italy",
             confidence=0.82,
             regional_zones=[
-                ClueFootprintZone(label="Arc préalpin italien", center_lat=45.75, center_lng=9.80, radius_km=140, specificity_weight=0.85),
+                ClueFootprintZone(label="Italian pre-Alpine arc", center_lat=45.75, center_lng=9.80, radius_km=140, specificity_weight=0.85),
             ],
         ),
         VisualClue(
             id="c4",
             category="bollard",
-            label="Borne SP provinciale lombarde",
-            description="Délinéateur italien route provinciale",
-            geo_implication="Province de Bergame",
+            label="Lombard provincial SP bollard",
+            description="Italian provincial road delineator",
+            geo_implication="Province of Bergamo",
             confidence=0.88,
             regional_zones=[
-                ClueFootprintZone(label="Province de Bergame (BG)", center_lat=45.70, center_lng=9.68, radius_km=45, specificity_weight=0.95),
+                ClueFootprintZone(label="Province of Bergamo (BG)", center_lat=45.70, center_lng=9.68, radius_km=45, specificity_weight=0.95),
             ],
         ),
     ]
@@ -1086,16 +1087,16 @@ def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
     assert len(hotspots) >= 1
     top = hotspots[0]
     assert top.matched_clues_count == 4
-    # Le pic #1 est bien centré sur Bergame (~45.7, ~9.7) et NON sur Rome (~41.9, ~12.5) !
+    # Peak #1 is centered on Bergamo (~45.7, ~9.7) and NOT on Rome (~41.9, ~12.5)!
     assert 45.2 <= top.center_lat <= 46.2
     assert 9.1 <= top.center_lng <= 10.3
 
-    # 2. Garde-fou strict >= 95 % sur la recherche d'image inversée
+    # 2. Strict >= 95% gate on reverse image search
     cands = [
-        _CandidateVisualHit(source="ddgs_images", title="Sosie Milan 91%", page_url="https://ex/1", image_url="https://ex/1.jpg"),
-        _CandidateVisualHit(source="wikimedia_commons", title="Église exacte Bergame", page_url="https://ex/2", image_url="https://ex/2.jpg", lat=45.704, lng=9.662),
+        _CandidateVisualHit(source="ddgs_images", title="Milan lookalike 91%", page_url="https://ex/1", image_url="https://ex/1.jpg"),
+        _CandidateVisualHit(source="wikimedia_commons", title="Exact church in Bergamo", page_url="https://ex/2", image_url="https://ex/2.jpg", lat=45.704, lng=9.662),
     ]
-    # Un match à 94 % doit être REJETÉ !
+    # A 94% match must be REJECTED!
     rejected_only, best_rej = filter_verified_reverse_matches(
         cands,
         [_RawSingleMatchAudit(candidate_number=1, is_exact_same_physical_place=True, identity_score=94)],
@@ -1103,7 +1104,7 @@ def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
     assert rejected_only == []
     assert best_rej == 94
 
-    # Un match à 97 % avec is_exact_same_physical_place=True est ACCEPTÉ !
+    # A 97% match with is_exact_same_physical_place=True is ACCEPTED!
     accepted, best_acc = filter_verified_reverse_matches(
         cands,
         [
@@ -1115,7 +1116,7 @@ def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
     assert best_acc == 97
     assert accepted[0]["lat"] == 45.704
 
-    # 3. Parsing KartaView gratuit sans clé
+    # 3. Free keyless KartaView parsing
     kv_photos = KartaViewProvider.parse_kartaview_response(
         {
             "result": {
@@ -1143,7 +1144,7 @@ def test_geospy_multi_zone_intersection_and_reverse_image_95_gate() -> None:
 
 
 def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> None:
-    """Valide mathématiquement les Pistes 1 (Orthophoto centrée), 2 (Azimut + Virage OSM) et 4 (Horizon 3D MNT)."""
+    """Mathematically validate Tracks 1 (Centered orthophoto), 2 (Azimuth + OSM curve) and 4 (3D DEM Horizon)."""
     import math
 
     from backend.tools.aerial_verifier import latlng_to_world_pixels, stitch_centered_orthophoto
@@ -1155,7 +1156,7 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
     )
     from backend.tools.osm_geometry_matcher import match_polylines_by_geometry
 
-    # --- Piste 1 : Assemblage orthophoto 560x560 centré au sous-pixel près ---
+    # --- Track 1: 560x560 orthophoto stitching centered to sub-pixel accuracy ---
     lat, lng, z = 45.7040, 9.6620, 18
     wx, wy = latlng_to_world_pixels(lat, lng, z)
     tx_c, ty_c = int(wx // 256), int(wy // 256)
@@ -1170,7 +1171,7 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
     with Image.open(io.BytesIO(ortho)) as ortho_img:
         assert ortho_img.size == (560, 560)
 
-    # --- Piste 2 : Matcher vectoriel OSM (route plein Nord ~0° qui tourne à DROITE vers le Nord-Est + carrefour) ---
+    # --- Track 2: OSM vector matcher (road heading due North ~0° curving RIGHT toward North-East + junction) ---
     osm_elements = [
         {
             "type": "way",
@@ -1179,15 +1180,15 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
             "tags": {"highway": "secondary", "ref": "D 42", "name": "Route de la Crête"},
             "geometry": [
                 {"lat": 45.0000, "lon": 5.0000},
-                {"lat": 45.0005, "lon": 5.0000},  # ~55 m plein Nord (cap 0°)
-                {"lat": 45.0010, "lon": 5.0003},  # commence à tourner à droite
-                {"lat": 45.0014, "lon": 5.0010},  # franc virage à droite (~50° ENE)
+                {"lat": 45.0005, "lon": 5.0000},  # ~55 m due North (heading 0°)
+                {"lat": 45.0010, "lon": 5.0003},  # begins curving right
+                {"lat": 45.0014, "lon": 5.0010},  # clear right curve (~50° ENE)
             ],
         },
         {
             "type": "way",
             "id": 102,
-            "nodes": [3, 99],  # partage le noeud 3 -> crée un vrai carrefour !
+            "nodes": [3, 99],  # shares node 3 -> creates a real junction!
             "tags": {"highway": "unclassified"},
             "geometry": [
                 {"lat": 45.0010, "lon": 5.0003},
@@ -1206,7 +1207,7 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
     assert matched_right[0]["curve"] == "right"
     assert matched_right[0]["has_junction_ahead"] is True
 
-    # Si l'on exige un virage à gauche ('left') au cap 2°, cette route ne doit PAS matcher
+    # If a left curve ('left') is required at heading 2°, this road must NOT match
     matched_left = match_polylines_by_geometry(
         osm_elements,
         target_azimuth_deg=2.0,
@@ -1214,8 +1215,8 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
     )
     assert matched_left == []
 
-    # --- Piste 4 : Triangulation d'horizon 3D sur grille MNT Terrarium ---
-    # (128 * 256 + 0 + 0) - 32768 = 0.0 m (niveau de la mer)
+    # --- Track 4: 3D horizon triangulation on a Terrarium DEM grid ---
+    # (128 * 256 + 0 + 0) - 32768 = 0.0 m (sea level)
     assert math.isclose(decode_terrarium_rgb(128, 0, 0), 0.0, abs_tol=1e-3)
     # (133 * 256 + 220 + 0) - 32768 = 1500.0 m
     assert math.isclose(decode_terrarium_rgb(133, 220, 0), 1500.0, abs_tol=1e-3)
@@ -1226,7 +1227,7 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
     w, h = 768, 768
     grid = [200.0] * (w * h)
 
-    # Place un pic montagneux culminant à 2100 m exactement 3 km au Nord (cap 0°) de l'observateur
+    # Place a mountain peak rising to 2100 m exactly 3 km due North (heading 0°) of the observer
     peak_lat = obs_lat + (3.0 / 111.32)
     pxf, pyf = _latlng_to_tile_float(peak_lat, obs_lng, 11)
     p_cx, p_cy = int((pxf - tx0) * 256.0), int((pyf - ty0) * 256.0)
@@ -1248,7 +1249,7 @@ def test_pistes_1_2_4_aerial_stitcher_osm_road_geometry_and_dem_horizon() -> Non
 
 @pytest.mark.asyncio
 async def test_reverse_sample_user_confirmation_and_rejection_endpoint() -> None:
-    """Vérifie l'API interactive permettant à l'utilisateur de confirmer ou rejeter un échantillon inversé trié par IA."""
+    """Verify the interactive API allowing the user to confirm or reject an AI-ranked reverse image sample."""
     from backend.schemas.investigation import ReverseImageSample
 
     settings = Settings(GEMINI_API_KEY="test-key")
@@ -1275,16 +1276,16 @@ async def test_reverse_sample_user_confirmation_and_rejection_endpoint() -> None
             lng=25.5948,
             similarity_score=84,
             is_exact_match_95=False,
-            ai_rationale="Même tourelle d'angle et façade jaune.",
+            ai_rationale="Same corner turret and yellow facade.",
         ),
         ReverseImageSample(
             id="rev_1_false",
             cycle=1,
             source="ddgs_images",
-            title="Sosie Lviv",
+            title="Lviv lookalike",
             page_url="https://example.org/lviv",
             image_url="https://example.org/lviv.jpg",
-            extracted_location="Lviv Centre",
+            extracted_location="Lviv Center",
             lat=49.8397,
             lng=24.0297,
             similarity_score=52,
@@ -1313,7 +1314,7 @@ async def test_reverse_sample_user_confirmation_and_rejection_endpoint() -> None
 
 @pytest.mark.asyncio
 async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
-    """Vérifie l'ajout de photos supplémentaires (même endroit pile vs < 500 m) avant Cycle 1, leur CRUD et leur injection dans les agents."""
+    """Verify uploading additional photos (exact same spot vs < 500 m) before Cycle 1, their CRUD, and forwarding to agents."""
     forensic_calls: list[tuple[int, str]] = []
     hypothesizer_calls: list[tuple[int, str]] = []
 
@@ -1321,7 +1322,7 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
         async def generate_content(self, *, model: str, contents, config):
             schema = getattr(config, "response_schema", None)
             name = getattr(schema, "__name__", "")
-            # Compte le nombre de Part image (inline_data) envoyés dans contents
+            # Count the number of image Parts (inline_data) sent in contents
             if isinstance(contents, list):
                 img_count = sum(1 for item in contents if getattr(item, "inline_data", None) is not None)
                 text_parts = [item for item in contents if isinstance(item, str)]
@@ -1333,17 +1334,17 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
             if name == "_RawForensicOutput":
                 forensic_calls.append((img_count, prompt_text))
                 data = {
-                    "summary": "Rue pavée européenne observée sous plusieurs angles.",
+                    "summary": "European cobblestone street observed from multiple angles.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["français"],
+                    "detected_languages": ["French"],
                     "ocr_strings": ["Boulangerie de la Croix"],
                     "initial_region_hints": ["Lyon, France"],
                     "clues": [
                         {
                             "category": "business_sign",
                             "label": "Boulangerie de la Croix",
-                            "description": "Enseigne visible sur Photo #2",
+                            "description": "Sign visible in Photo #2",
                             "ocr_text": "Boulangerie de la Croix",
                             "geo_implication": "France",
                             "confidence": 0.9,
@@ -1366,7 +1367,7 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
                     ],
                     "candidates": [
                         {
-                            "name": "Croix-Rousse, Lyon" if is_second else "Lyon (centre)",
+                            "name": "Croix-Rousse, Lyon" if is_second else "Lyon (center)",
                             "country": "France",
                             "city": "Lyon",
                             "street_hint": "Grande Rue de la Croix-Rousse" if is_second else None,
@@ -1374,7 +1375,7 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
                             "lng": 4.8278 if is_second else 4.8357,
                             "uncertainty_radius_m": 450.0 if is_second else 6000.0,
                             "prior_confidence": 0.86 if is_second else 0.78,
-                            "rationale": "Triangulation multi-photos.",
+                            "rationale": "Multi-photo triangulation.",
                             "supporting_clues": ["clue_01"],
                             "source": "visual_reasoning",
                         }
@@ -1393,7 +1394,7 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
                     "country": "France",
                     "city": "Lyon",
                     "address_or_street": "Grande Rue de la Croix-Rousse" if is_second else None,
-                    "summary": "Localisation triangulée avec les photos supplémentaires.",
+                    "summary": "Location triangulated with additional photos.",
                     "key_evidence": ["Boulangerie de la Croix"],
                     "caveats": [],
                 }
@@ -1414,13 +1415,13 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Envoi initial avec photo principale + 2 photos supplémentaires (exact_spot et within_500m)
+        # 1. Initial upload with main photo + 2 additional photos (exact_spot and within_500m)
         resp = await client.post(
             "/api/investigate",
             files=[
                 ("image", ("main.jpg", _make_jpeg(640, 480), "image/jpeg")),
-                ("extra_images", ("angle_oppose.jpg", _make_jpeg(640, 480), "image/jpeg")),
-                ("extra_images", ("carrefour_voisin.jpg", _make_jpeg(640, 480), "image/jpeg")),
+                ("extra_images", ("opposite_angle.jpg", _make_jpeg(640, 480), "image/jpeg")),
+                ("extra_images", ("nearby_intersection.jpg", _make_jpeg(640, 480), "image/jpeg")),
             ],
             data={
                 "model_config": json.dumps({"thinking_level": "low", "max_cycles": 1, "time_budget_seconds": 60}),
@@ -1439,24 +1440,24 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
         assert st1["additional_photos"][0]["proximity"] == "exact_spot"
         assert st1["additional_photos"][1]["proximity"] == "within_500m"
 
-        # Vérifie que les images supplémentaires sont bien servies par l'API
+        # Verify additional images are served by the API
         extra0_url = st1["additional_photos"][0]["image_url"]
         r_img = await client.get(extra0_url)
         assert r_img.status_code == 200
         assert r_img.headers["content-type"].startswith("image/")
 
-        # ForensicExtractor et GeoHypothesizer doivent avoir reçu les 3 images + les consignes de proximité
+        # ForensicExtractor and GeoHypothesizer must have received all 3 images + proximity instructions
         assert len(forensic_calls) == 1
         assert forensic_calls[0][0] == 3
-        assert "MÊME ENDROIT PILE" in forensic_calls[0][1]
-        assert "MOINS DE 500 M" in forensic_calls[0][1]
+        assert "EXACT SAME SPOT" in forensic_calls[0][1]
+        assert "WITHIN A 500 M RADIUS" in forensic_calls[0][1]
 
         assert len(hypothesizer_calls) == 1
         assert hypothesizer_calls[0][0] == 3
-        assert "MÊME ENDROIT PILE" in hypothesizer_calls[0][1]
-        assert "MOINS DE 500 M" in hypothesizer_calls[0][1]
+        assert "EXACT SAME SPOT" in hypothesizer_calls[0][1]
+        assert "WITHIN A 500 M RADIUS" in hypothesizer_calls[0][1]
 
-        # 2. CRUD entre cycles : ajout d'une 3e photo, changement de proximité, suppression de la 1re extra
+        # 2. Between-cycle CRUD: add a 3rd extra photo, update proximity, delete the 1st extra photo
         r_add = await client.post(
             f"/api/investigations/{inv_id}/extra-photos",
             files={"image": ("facade_detail.jpg", _make_jpeg(500, 400), "image/jpeg")},
@@ -1479,7 +1480,7 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
         assert r_del.json()["removed"] is True
         assert len(session.state.additional_photos) == 2
 
-        # 3. Relance Cycle 2 (/drilldown) -> doit transmettre la nouvelle photo avec sa proximité modifiée
+        # 3. Trigger Cycle 2 (/drilldown) -> must forward the new photo with its updated proximity
         r_drill = await client.post(
             f"/api/investigations/{inv_id}/drilldown",
             json={
@@ -1499,20 +1500,20 @@ async def test_multi_photo_upload_proximity_crud_and_agent_forwarding() -> None:
 
         assert len(hypothesizer_calls) >= 2
         last_img_count, last_prompt = hypothesizer_calls[-1]
-        assert last_img_count == 3  # principale + carrefour_voisin (within_500m) + facade_detail (exact_spot)
+        assert last_img_count == 3  # main + nearby_intersection (within_500m) + facade_detail (exact_spot)
         assert "facade_detail.jpg" in last_prompt
-        assert "angle_oppose.jpg" not in last_prompt
-        assert "MÊME ENDROIT PILE" in last_prompt
+        assert "opposite_angle.jpg" not in last_prompt
+        assert "EXACT SAME SPOT" in last_prompt
 
 
 @pytest.mark.asyncio
 async def test_admin_boundaries_search_hover_cache_and_winding(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Vérifie la recherche/survol de régions & villes (/api/geo/*), l'orientation CCW RFC 7946 et le cache spatial 0 ms."""
+    """Verify region & city search/hover (/api/geo/*), RFC 7946 CCW winding, and 0 ms spatial cache."""
     from backend.tools import admin_boundaries as ab
 
     ab.clear_admin_boundary_caches()
 
-    # 1. Orientation RFC 7946 : un anneau horaire (CW) doit être inversé en anti-horaire (CCW) pour le Globe 3D MapLibre
+    # 1. RFC 7946 winding: a clockwise (CW) ring must be reversed to counter-clockwise (CCW) for MapLibre 3D Globe
     cw_square = {
         "type": "Polygon",
         "coordinates": [[[4.75, 45.70], [4.75, 45.82], [4.92, 45.82], [4.92, 45.70], [4.75, 45.70]]],
@@ -1524,7 +1525,7 @@ async def test_admin_boundaries_search_hover_cache_and_winding(monkeypatch: pyte
     assert ab.point_in_geojson(4.83, 45.76, cleaned) is True
     assert ab.point_in_geojson(2.35, 48.85, cleaned) is False
 
-    # 2. Mock HTTP Nominatim pour tester /api/geo/search-areas et /api/geo/area-at + cache spatial
+    # 2. Mock Nominatim HTTP to test /api/geo/search-areas and /api/geo/area-at + spatial cache
     http_calls = {"search": 0, "reverse": 0}
 
     async def _no_wait() -> None:
@@ -1614,7 +1615,7 @@ async def test_admin_boundaries_search_hover_cache_and_winding(monkeypatch: pyte
         assert areas[0]["area_type"] == "city"
         assert areas[0]["geojson"]["type"] == "Polygon"
 
-        # 1er survol dans Auvergne-Rhône-Alpes -> appel Nominatim reverse
+        # 1st hover in Auvergne-Rhône-Alpes -> Nominatim reverse lookup
         r_hover1 = await client.get(
             "/api/geo/area-at",
             params={"lat": 45.75, "lng": 4.83, "scope": "region", "zoom": 6.0},
@@ -1624,7 +1625,7 @@ async def test_admin_boundaries_search_hover_cache_and_winding(monkeypatch: pyte
         assert area1 is not None and area1["short_name"] == "Auvergne-Rhône-Alpes"
         assert http_calls["reverse"] == 1
 
-        # 2e survol sur un autre point de la MÊME région -> doit taper le cache spatial (0 appel réseau !)
+        # 2nd hover on another point in the SAME region -> must hit spatial cache (0 network calls!)
         r_hover2 = await client.get(
             "/api/geo/area-at",
             params={"lat": 45.20, "lng": 5.70, "scope": "region", "zoom": 6.0},
@@ -1640,7 +1641,7 @@ async def test_admin_boundaries_search_hover_cache_and_winding(monkeypatch: pyte
 
 @pytest.mark.asyncio
 async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> None:
-    """Vérifie qu'une Recherche Spécifique (région ou ville prédéfinie + pile + temps Libre) démarre nativement au Cycle 2 (Venn) et passe au Cycle 3 ensuite."""
+    """Verify that a Specific Search (predefined region or city + photo stack + unlimited time) natively starts at Cycle 2 (Venn) and proceeds to Cycle 3."""
     forensic_prompts: list[tuple[int, str]] = []
     venn_calls: list[str] = []
     hypothesizer_prompts: list[str] = []
@@ -1659,17 +1660,17 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
             if name == "_RawForensicOutput":
                 forensic_prompts.append((img_count, prompt_text))
                 data = {
-                    "summary": "Façades ocre et traboule typique de la région.",
+                    "summary": "Ochre facades and traboule typical of the region.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["français"],
+                    "detected_languages": ["French"],
                     "ocr_strings": ["Rue Saint-Jean"],
                     "initial_region_hints": ["Auvergne-Rhône-Alpes, France"],
                     "clues": [
                         {
                             "category": "architecture",
-                            "label": "Façade Renaissance ocre",
-                            "description": "Architecture du Vieux Lyon",
+                            "label": "Ochre Renaissance facade",
+                            "description": "Old Lyon architecture",
                             "ocr_text": None,
                             "geo_implication": "Vieux Lyon",
                             "confidence": 0.92,
@@ -1683,10 +1684,10 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
                     "elements": [
                         {
                             "clue_id": "clue_01",
-                            "label": "Façades Renaissance ocre",
+                            "label": "Ochre Renaissance facades",
                             "category": "architecture",
                             "specificity_weight": 0.9,
-                            "rationale": "Secteur historique lyonnais",
+                            "rationale": "Historic Lyon district",
                             "lobes": [
                                 {
                                     "center_lat": 45.7625,
@@ -1713,7 +1714,7 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
                     ],
                     "candidates": [
                         {
-                            "name": "Vieux Lyon (5e arrondissement)",
+                            "name": "Vieux Lyon (5th arrondissement)",
                             "country": "France",
                             "region": "Auvergne-Rhône-Alpes",
                             "city": "Lyon",
@@ -1722,7 +1723,7 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
                             "lng": 4.8273,
                             "uncertainty_radius_m": 650.0,
                             "prior_confidence": 0.89,
-                            "rationale": "Ciblé dès le Cycle 2 dans la région prédéfinie.",
+                            "rationale": "Targeted from Cycle 2 inside the predefined region.",
                             "supporting_clues": ["clue_01"],
                             "source": "zone_intersection",
                         }
@@ -1741,8 +1742,8 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
                     "region": "Auvergne-Rhône-Alpes",
                     "city": "Lyon",
                     "address_or_street": "Rue Saint-Jean",
-                    "summary": "Localisé dans le Vieux Lyon via Recherche Spécifique (Cycle 2).",
-                    "key_evidence": ["Façade Renaissance ocre"],
+                    "summary": "Located in Vieux Lyon via Specific Search (Cycle 2).",
+                    "key_evidence": ["Ochre Renaissance facade"],
                     "caveats": [],
                 }
             else:
@@ -1763,8 +1764,8 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
         tool_bundle=ToolBundle(),
     )
 
-    # Teste explicitement une RÉGION (rayon > 100 km) en temps LIBRE (time_budget_seconds=None) :
-    # doit quand même démarrer directement au Cycle 2 avec le diagramme de Venn !
+    # Explicitly test a REGION (radius > 100 km) in UNLIMITED time mode (time_budget_seconds=None):
+    # must still start directly at Cycle 2 with the Venn diagram!
     predefined_region = {
         "id": "osm:relation:3792877",
         "label": "Auvergne-Rhône-Alpes, France",
@@ -1788,8 +1789,8 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
         resp = await client.post(
             "/api/investigate",
             files=[
-                ("image", ("pile_1.jpg", _make_jpeg(640, 480), "image/jpeg")),
-                ("extra_images", ("pile_2.jpg", _make_jpeg(640, 480), "image/jpeg")),
+                ("image", ("stack_1.jpg", _make_jpeg(640, 480), "image/jpeg")),
+                ("extra_images", ("stack_2.jpg", _make_jpeg(640, 480), "image/jpeg")),
             ],
             data={
                 "model_config": json.dumps({"thinking_level": "low", "max_cycles": 1, "time_budget_seconds": None}),
@@ -1806,29 +1807,29 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
 
         st = (await client.get(f"/api/investigations/{inv_id}")).json()
         assert st["status"] == "completed"
-        assert st["current_cycle"] == 2  # Recherche spécifique démarre TOUJOURS au Cycle 2 !
+        assert st["current_cycle"] == 2  # Specific Search ALWAYS starts at Cycle 2!
         assert st["predefined_area"]["short_name"] == "Auvergne-Rhône-Alpes"
         assert st["predefined_area"]["area_type"] == "region"
         assert len(st["additional_photos"]) == 1
         assert all(c["cycle"] == 2 for c in st["candidates"])
 
-        # Impossible de revenir au Cycle 1 (le Cycle 2 est le cycle initial de la Recherche Spécifique)
+        # Cannot roll back to Cycle 1 (Cycle 2 is the initial cycle for Specific Search)
         r_rb = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
         assert r_rb.status_code == 400
 
-        # ForensicExtractor doit avoir reçu les 2 photos + la directive Région Prédéfinie
+        # ForensicExtractor must have received both photos + the Predefined Region directive
         assert len(forensic_prompts) == 1
         assert forensic_prompts[0][0] == 2
-        assert "RÉGION / ZONE PRÉDÉFINIE" in forensic_prompts[0][1]
+        assert "PREDEFINED REGION / AREA" in forensic_prompts[0][1]
         assert "Auvergne-Rhône-Alpes, France" in forensic_prompts[0][1]
 
-        # Recherche spécifique => Cycle 2 Venn exécuté immédiatement dans la région !
+        # Specific Search => Cycle 2 Venn executed immediately inside the region!
         assert len(venn_calls) == 1
         assert "Auvergne-Rhône-Alpes, France" in venn_calls[0]
         assert len(hypothesizer_prompts) == 1
-        assert "DIRECTIVE TRIANGULATION RÉGION" in hypothesizer_prompts[0]
+        assert "REGION TRIANGULATION DIRECTIVE" in hypothesizer_prompts[0]
 
-        # L'export Markdown mentionne la zone prédéfinie
+        # Markdown export mentions the predefined area
         r_md = await client.get(f"/api/investigations/{inv_id}/export?format=markdown")
         assert r_md.status_code == 200
         assert "Auvergne-Rhône-Alpes, France" in r_md.text
@@ -1836,7 +1837,7 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
 
 @pytest.mark.asyncio
 async def test_libre_mode_never_raises_budget_exceeded_error_across_fallback_chain() -> None:
-    """Non-régression : en mode temps Libre (deadline_monotonic=None), même en prod (_injected_clients=None), aucune erreur 'Temps imparti du cycle atteint' ne survient."""
+    """Regression: in unlimited time mode (deadline_monotonic=None), even in prod (_injected_clients=None), no cycle time budget error occurs."""
     from backend.core.gemini_client import GeminiBudgetExceededError
     from backend.schemas.models import ModelConfigOverride
 
@@ -1867,14 +1868,14 @@ async def test_libre_mode_never_raises_budget_exceeded_error_across_fallback_cha
     )
     try:
         resp, model_used, _ = await gw._invoke_raw(  # noqa: SLF001
-            contents="test libre mode",
+            contents="test unlimited mode",
             config=cfg,
             role="reasoning",
             thinking_level="high",
             deadline_monotonic=None,
         )
     except GeminiBudgetExceededError as exc:
-        pytest.fail(f"Mode Libre ne doit JAMAIS lever GeminiBudgetExceededError : {exc}")
+        pytest.fail(f"Unlimited mode must NEVER raise GeminiBudgetExceededError: {exc}")
 
     assert resp.text == "ok-from-fallback"
     assert "gemini-3.8-flash" in model_used
@@ -1883,7 +1884,7 @@ async def test_libre_mode_never_raises_budget_exceeded_error_across_fallback_cha
 
 @pytest.mark.asyncio
 async def test_smart_role_split_reserves_reasoning_models_for_hypothesizer() -> None:
-    """Piste 3 : l'extraction forensique et le verdict final tournent sur fast_model, réservant 100 % du modèle fort à GeoHypothesizer."""
+    """Track 3: forensic extraction and final verdict run on fast_model, reserving 100% of the strong model for GeoHypothesizer."""
     calls_by_schema: list[tuple[str, str]] = []
 
     class _RoleTrackingModels:
@@ -1893,17 +1894,17 @@ async def test_smart_role_split_reserves_reasoning_models_for_hypothesizer() -> 
             calls_by_schema.append((name, model))
             if name == "_RawForensicOutput":
                 data = {
-                    "summary": "Rue urbaine française.",
+                    "summary": "French urban street.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["français"],
+                    "detected_languages": ["French"],
                     "ocr_strings": ["Pharmacie"],
                     "initial_region_hints": ["Bordeaux, France"],
                     "clues": [
                         {
                             "category": "business_sign",
                             "label": "Pharmacie",
-                            "description": "Croix verte",
+                            "description": "Green cross",
                             "ocr_text": "Pharmacie",
                             "geo_implication": "France",
                             "confidence": 0.9,
@@ -1918,14 +1919,14 @@ async def test_smart_role_split_reserves_reasoning_models_for_hypothesizer() -> 
                     ],
                     "candidates": [
                         {
-                            "name": "Bordeaux Centre",
+                            "name": "Bordeaux Center",
                             "country": "France",
                             "city": "Bordeaux",
                             "lat": 44.8378,
                             "lng": -0.5792,
                             "uncertainty_radius_m": 4500.0,
                             "prior_confidence": 0.82,
-                            "rationale": "Triangulation sur modèle fort.",
+                            "rationale": "Triangulation on strong model.",
                             "supporting_clues": ["clue_01"],
                             "source": "visual_reasoning",
                         }
@@ -1942,7 +1943,7 @@ async def test_smart_role_split_reserves_reasoning_models_for_hypothesizer() -> 
                     "location_label": "Bordeaux, France",
                     "country": "France",
                     "city": "Bordeaux",
-                    "summary": "Verdict consolidé.",
+                    "summary": "Consolidated verdict.",
                     "key_evidence": ["Pharmacie"],
                     "caveats": [],
                 }
@@ -1985,7 +1986,7 @@ async def test_smart_role_split_reserves_reasoning_models_for_hypothesizer() -> 
 
 @pytest.mark.asyncio
 async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> None:
-    """Valide une enquête complète 100 % OpenRouter (0 clé Gemini), tool-calling multi-tours, <think> strip et catalogue live."""
+    """Validate a full 100% OpenRouter investigation (0 Gemini keys), multi-turn tool calling, <think> stripping, and live catalog."""
     from google.genai import types as genai_types
 
     from backend.core.openrouter_client import clear_openrouter_models_cache
@@ -2030,7 +2031,7 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
         has_tools_param = bool(payload.get("tools"))
         has_tool_result_msg = any(m.get("role") == "tool" for m in payload.get("messages", []))
 
-        # 1. Extraction forensique (multimodale image_url)
+        # 1. Forensic extraction (multimodal image_url)
         if "_RawForensicOutput" in sys_txt:
             user_msgs = [m for m in payload["messages"] if m.get("role") == "user"]
             assert isinstance(user_msgs[0]["content"], list)
@@ -2040,19 +2041,19 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
             )
             body_json = json.dumps(
                 {
-                    "summary": "Façade alpine suisse avec horloge et pavés.",
+                    "summary": "Swiss alpine facade with clock tower and cobblestones.",
                     "estimated_hemisphere": "north",
                     "driving_side": "right",
-                    "detected_languages": ["allemand"],
+                    "detected_languages": ["German"],
                     "ocr_strings": ["Zytglogge"],
-                    "initial_region_hints": ["Berne, Suisse"],
+                    "initial_region_hints": ["Bern, Switzerland"],
                     "clues": [
                         {
                             "category": "landmark",
-                            "label": "Tour horloge Zytglogge",
-                            "description": "Tour médiévale",
+                            "label": "Zytglogge clock tower",
+                            "description": "Medieval tower",
                             "ocr_text": "Zytglogge",
-                            "geo_implication": "Berne, Suisse",
+                            "geo_implication": "Bern, Switzerland",
                             "confidence": 0.94,
                             "bbox_2d": [120, 220, 680, 560],
                         }
@@ -2063,11 +2064,11 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
                 200,
                 json={
                     "model": payload["model"],
-                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": f"<think>Analyse alpine</think>{body_json}"}}],
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": f"<think>Alpine analysis</think>{body_json}"}}],
                 },
             )
 
-        # 2. Boucle Tool Calling OpenRouter (Tour 1 -> appelle geocode_place ; Tour 2 -> conclut en JSON)
+        # 2. OpenRouter Tool Calling Loop (Turn 1 -> calls geocode_place; Turn 2 -> concludes with JSON)
         if has_tools_param and not has_tool_result_msg:
             return httpx.Response(
                 200,
@@ -2102,19 +2103,19 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
             hyp_json = json.dumps(
                 {
                     "funnel_zones": [
-                        {"level": "city", "label": "Berne, Suisse", "center_lat": 46.9480, "center_lng": 7.4478, "radius_km": 4.0}
+                        {"level": "city", "label": "Bern, Switzerland", "center_lat": 46.9480, "center_lng": 7.4478, "radius_km": 4.0}
                     ],
                     "candidates": [
                         {
-                            "name": "Zytglogge, Berne",
-                            "country": "Suisse",
-                            "city": "Berne",
+                            "name": "Zytglogge, Bern",
+                            "country": "Switzerland",
+                            "city": "Bern",
                             "street_hint": "Kramgasse",
                             "lat": 46.9480,
                             "lng": 7.4478,
                             "uncertainty_radius_m": 250.0,
                             "prior_confidence": 0.92,
-                            "rationale": "Tour Zytglogge confirmée via geocode_place.",
+                            "rationale": "Zytglogge tower confirmed via geocode_place.",
                             "supporting_clues": ["clue_01"],
                             "source": "nominatim",
                         }
@@ -2130,7 +2131,7 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
                 },
             )
 
-        # 3. Verdict final
+        # 3. Final verdict
         verdict_json = json.dumps(
             {
                 "best_candidate_id": "c1_cand_01",
@@ -2138,11 +2139,11 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
                 "lng": 7.4478,
                 "estimated_error_m": 250.0,
                 "confidence_score": 91,
-                "location_label": "Zytglogge, Berne, Suisse",
-                "country": "Suisse",
-                "city": "Berne",
+                "location_label": "Zytglogge, Bern, Switzerland",
+                "country": "Switzerland",
+                "city": "Bern",
                 "address_or_street": "Kramgasse",
-                "summary": "Localisé sur OpenRouter Vision avec outil geocode_place.",
+                "summary": "Located via OpenRouter Vision with geocode_place tool.",
                 "key_evidence": ["Zytglogge"],
                 "caveats": [],
             }
@@ -2163,7 +2164,7 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
         declarations=[
             genai_types.FunctionDeclaration(
                 name="geocode_place",
-                description="Géocode un lieu",
+                description="Geocode a location",
                 parameters_json_schema={
                     "type": "object",
                     "properties": {"query": {"type": "string"}},
@@ -2188,14 +2189,14 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Vérifie le catalogue live OpenRouter Vision (filtre les modèles texte-seul)
+        # Verify live OpenRouter Vision catalog (filters out text-only models)
         r_or_models = await client.get("/api/openrouter/models?refresh=true")
         assert r_or_models.status_code == 200
         or_ids = {m["id"] for m in r_or_models.json()["models"]}
         assert "nvidia/nemotron-3.5-super-vl:free" in or_ids
         assert "text-only/no-vision:free" not in or_ids
 
-        # Lance une enquête complète AVEC 0 clé Gemini et UNIQUEMENT une clé OpenRouter
+        # Run a full investigation WITH 0 Gemini keys and ONLY an OpenRouter key
         resp = await client.post(
             "/api/investigate",
             files={"image": ("bern.jpg", _make_jpeg(600, 450), "image/jpeg")},
@@ -2222,7 +2223,7 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
         assert secret_or_key not in state_json
         state_data = state_resp.json()
         assert state_data["status"] == "completed"
-        assert state_data["verdict"]["city"] == "Berne"
+        assert state_data["verdict"]["city"] == "Bern"
 
         exp_json = await client.get(f"/api/investigations/{inv_id}/export?format=json")
         exp_md = await client.get(f"/api/investigations/{inv_id}/export?format=markdown")
@@ -2237,7 +2238,7 @@ async def test_openrouter_only_investigation_tool_calling_and_live_catalog() -> 
 
 @pytest.mark.asyncio
 async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_flash_lite() -> None:
-    """En mode hybride (Gemini + OpenRouter), si Hydrogen et 3.8-Flash renvoient 503, bascule sur OpenRouter Vision fort AVANT flash-lite."""
+    """In hybrid mode (Gemini + OpenRouter), if Hydrogen and 3.8-Flash return 503, fall back to strong OpenRouter Vision BEFORE flash-lite."""
     from pydantic import BaseModel
 
     class _SimpleGeoSchema(BaseModel):
@@ -2290,9 +2291,9 @@ async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_fla
     )
     cfg = settings.resolve_model_config()
 
-    # 1. Rôle 'reasoning' : Hydrogen (503) -> 3.8-Flash (503) -> OpenRouter Nemotron Vision (SUCCÈS, flash-lite jamais appelé!)
+    # 1. 'reasoning' role: Hydrogen (503) -> 3.8-Flash (503) -> OpenRouter Nemotron Vision (SUCCESS, flash-lite never called!)
     parsed, model_used = await gw.generate_structured(
-        contents="Analyse cette scène",
+        contents="Analyze this scene",
         response_schema=_SimpleGeoSchema,
         config=cfg,
         role="reasoning",
@@ -2306,9 +2307,9 @@ async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_fla
     assert "gemini-3.5-flash-lite" not in gemini_models_called
     assert openrouter_models_called == ["nvidia/nemotron-3.5-super-vl:free"]
 
-    # 2. Rôle 'fast' (forensic Pass 1) : reste sur gemini-3.5-flash-lite pour économiser le quota OpenRouter !
+    # 2. 'fast' role (forensic Pass 1): stays on gemini-3.5-flash-lite to save OpenRouter quota!
     fast_parsed, fast_model = await gw.generate_structured(
-        contents="Extraction rapide",
+        contents="Fast extraction",
         response_schema=_SimpleGeoSchema,
         config=cfg,
         role="fast",
@@ -2324,12 +2325,12 @@ async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_fla
 @pytest.mark.asyncio
 async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_thought_signature() -> None:
     """
-    Non-régression des 2 tests terrain :
-      1. Seul `nvidia/nemotron-3.5-super-vl:free` est tenté sur OpenRouter (aucune descente vers gemma/qwen/openrouter-free).
-      2. En cas de timeout Nemotron, bascule immédiate sur la chaîne horizontale Gemini en partant de `gemini-4-hydrogen`
-         (Clé #1 -> Clé #2), puis `gemini-3.8-flash` (Clé #1 -> Clé #2).
-      3. Si le tour 1 a exécuté un tool call sur OpenRouter (sans `thought_signature`), la reprise sur Gemini au tour 2
-         convertit l'historique non signé en résumé textuel afin de ne JAMAIS déclencher HTTP 400 `missing thought_signature`.
+    Regression from field tests:
+      1. Only `nvidia/nemotron-3.5-super-vl:free` is attempted on OpenRouter (no drop to gemma/qwen/openrouter-free).
+      2. On Nemotron timeout, immediately jumps to the horizontal Gemini chain starting from `gemini-4-hydrogen`
+         (Key #1 -> Key #2), then `gemini-3.8-flash` (Key #1 -> Key #2).
+      3. If turn 1 executed a tool call on OpenRouter (without `thought_signature`), resuming on Gemini at turn 2
+         converts the unsigned history into a text summary so HTTP 400 `missing thought_signature` is NEVER triggered.
     """
     from google.genai import types as genai_types
 
@@ -2342,11 +2343,11 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
         or_call_counter += 1
         payload = json.loads(request.content.decode("utf-8"))
         or_models_called.append(str(payload["model"]))
-        # Vérifie que l'effort reasoning sur :free est plafonné à "medium" (jamais "high" bloquant)
+        # Verify reasoning effort on :free is capped at "medium" (never blocking "high")
         if "reasoning" in payload:
             assert payload["reasoning"]["effort"] in ("low", "medium")
         if or_call_counter == 1:
-            # Tour 1 : Nemotron répond par un appel d'outil (sans thought_signature Google)
+            # Turn 1: Nemotron replies with a tool call (without Google thought_signature)
             return httpx.Response(
                 200,
                 json={
@@ -2363,7 +2364,7 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
                                         "type": "function",
                                         "function": {
                                             "name": "geocode_place",
-                                            "arguments": json.dumps({"query": "Lauterbrunnen, Suisse"}),
+                                            "arguments": json.dumps({"query": "Lauterbrunnen, Switzerland"}),
                                         },
                                     }
                                 ],
@@ -2372,21 +2373,21 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
                     ],
                 },
             )
-        # Tour 2 : Nemotron passe en timeout -> doit basculer DIRECTEMENT sur la chaîne horizontale Gemini !
+        # Turn 2: Nemotron times out -> must switch DIRECTLY to the horizontal Gemini chain!
         raise httpx.ReadTimeout("Simulated Nemotron read timeout")
 
     def _make_gemini_key_client(key_idx: int):
         class _KeyModels:
             async def generate_content(self, *, model: str, contents, config):
                 gemini_attempts.append((key_idx, model))
-                # Vérifie qu'AUCUNE Part function_call non signée n'est transmise à Gemini (sinon HTTP 400)
+                # Verify NO unsigned function_call Part is sent to Gemini (otherwise HTTP 400)
                 if isinstance(contents, list):
                     for item in contents:
                         for part in getattr(item, "parts", None) or []:
                             fc = getattr(part, "function_call", None)
                             if fc is not None:
                                 assert getattr(part, "thought_signature", None), (
-                                    "Gemini ne doit jamais recevoir un function_call sans thought_signature !"
+                                    "Gemini must never receive a function_call without a thought_signature!"
                                 )
                     serialized = " ".join(
                         str(getattr(p, "text", "") or "")
@@ -2394,7 +2395,7 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
                         for p in (getattr(item, "parts", None) or [])
                     )
                     assert "Lauterbrunnen" in serialized
-                # Clé #1 sur Hydrogen renvoie 429 -> rotation horizontale vers Clé #2 sur Hydrogen !
+                # Key #1 on Hydrogen returns 429 -> horizontal rotation to Key #2 on Hydrogen!
                 if model == "gemini-4-hydrogen" and key_idx == 1:
                     raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded on key 1")
                 if model == "gemini-4-hydrogen" and key_idx == 2:
@@ -2428,16 +2429,16 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
 
     async def _exec_tool(name: str, args: dict[str, object]) -> dict[str, object]:
         assert name == "geocode_place"
-        return {"places": [{"name": "Lauterbrunnen, Canton de Berne", "lat": 46.5935, "lng": 7.9091}]}
+        return {"places": [{"name": "Lauterbrunnen, Canton of Bern", "lat": 46.5935, "lng": 7.9091}]}
 
     result = await gw.generate_with_tools(
-        initial_contents=["Localise ce chalet alpin"],
+        initial_contents=["Locate this alpine chalet"],
         config=cfg,
-        system_instruction="Expert GEOINT",
+        system_instruction="GEOINT Expert",
         function_declarations=[
             genai_types.FunctionDeclaration(
                 name="geocode_place",
-                description="Géocode un lieu",
+                description="Geocode a location",
                 parameters_json_schema={"type": "object", "properties": {"query": {"type": "string"}}},
             )
         ],
@@ -2448,17 +2449,17 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
 
     await or_mock_client.aclose()
 
-    # 1. Aucun autre modèle OpenRouter que Nemotron n'a été appelé !
+    # 1. No OpenRouter model other than Nemotron was called!
     assert set(or_models_called) == {"nvidia/nemotron-3.5-super-vl:free"}
-    # 2. Bascule immédiate sur la chaîne horizontale Gemini en commençant par Hydrogen Clé #1 -> Clé #2 !
+    # 2. Immediate switch to the horizontal Gemini chain starting with Hydrogen Key #1 -> Key #2!
     assert gemini_attempts == [(1, "gemini-4-hydrogen"), (2, "gemini-4-hydrogen")]
-    assert "gemini-4-hydrogen (Clé #2)" == result.model_used
+    assert "gemini-4-hydrogen (Key #2)" == result.model_used
     assert "Lauterbrunnen" in result.text
 
 
 @pytest.mark.asyncio
 async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak() -> None:
-    """Vérifie l'option API Gemini Payante (Tier 1) + gemini-4-neon : isolation 0 € stricte, mode hybride, paid-only, garde 400 et 0 fuite de clé."""
+    """Verify the Paid Gemini API (Tier 1) + gemini-4-neon option: strict $0 isolation, hybrid mode, paid-only mode, 400 guard, and zero key leaks."""
     free_calls: list[tuple[str, str]] = []
     paid_calls: list[tuple[str, str]] = []
 
@@ -2471,19 +2472,19 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
 
                 if schema_name == "_RawForensicOutput":
                     data = {
-                        "summary": "Chalet bernois avec volets en bois et montagne enneigée.",
+                        "summary": "Bernese chalet with wooden shutters and snow-capped mountain.",
                         "estimated_hemisphere": "north",
                         "driving_side": "right",
-                        "detected_languages": ["allemand"],
+                        "detected_languages": ["German"],
                         "ocr_strings": ["Grindelwald"],
-                        "initial_region_hints": ["Oberland bernois, Suisse"],
+                        "initial_region_hints": ["Bernese Oberland, Switzerland"],
                         "clues": [
                             {
                                 "category": "architecture",
-                                "label": "Chalet bernois",
-                                "description": "Balcon sculpté en mélèze",
+                                "label": "Bernese chalet",
+                                "description": "Carved larch balcony",
                                 "ocr_text": None,
-                                "geo_implication": "Canton de Berne, Suisse",
+                                "geo_implication": "Canton of Bern, Switzerland",
                                 "confidence": 0.92,
                                 "bbox_2d": [100, 100, 600, 800],
                             }
@@ -2494,7 +2495,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
                         "funnel_zones": [
                             {
                                 "level": "city",
-                                "label": "Grindelwald, Suisse",
+                                "label": "Grindelwald, Switzerland",
                                 "center_lat": 46.6242,
                                 "center_lng": 8.0414,
                                 "radius_km": 6.0,
@@ -2503,15 +2504,15 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
                         "candidates": [
                             {
                                 "name": "Grindelwald",
-                                "country": "Suisse",
-                                "region": "Canton de Berne",
+                                "country": "Switzerland",
+                                "region": "Canton of Bern",
                                 "city": "Grindelwald",
                                 "street_hint": "Dorfstrasse",
                                 "lat": 46.6242,
                                 "lng": 8.0414,
                                 "uncertainty_radius_m": 1500.0,
                                 "prior_confidence": 0.91,
-                                "rationale": "Ciblage haute précision via Gemini 4 Neon Tier 1.",
+                                "rationale": "High-precision targeting via Gemini 4 Neon Tier 1.",
                                 "supporting_clues": ["clue_01"],
                                 "source": "visual_reasoning",
                             }
@@ -2525,13 +2526,13 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
                         "lng": 8.0414,
                         "estimated_error_m": 1500.0,
                         "confidence_score": 91,
-                        "location_label": "Grindelwald, Suisse",
-                        "country": "Suisse",
-                        "region": "Canton de Berne",
+                        "location_label": "Grindelwald, Switzerland",
+                        "country": "Switzerland",
+                        "region": "Canton of Bern",
                         "city": "Grindelwald",
                         "address_or_street": "Dorfstrasse",
-                        "summary": "Localisation confirmée à Grindelwald.",
-                        "key_evidence": ["Chalet bernois"],
+                        "summary": "Location confirmed in Grindelwald.",
+                        "key_evidence": ["Bernese chalet"],
                         "caveats": [],
                     }
                 else:
@@ -2542,7 +2543,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
 
     secret_paid_token = "paid-dummy-secret-tier1-unit-test"
 
-    # --- Scénario 1 & 2 : Free Tier + Paid Tier 1 coexistent ---
+    # --- Scenarios 1 & 2: Free Tier + Paid Tier 1 coexist ---
     settings_hybrid = Settings(
         GEMINI_API_KEY="free-dummy-k1",
         GEMINI_PAID_API_KEY="",
@@ -2567,7 +2568,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
 
     transport_hybrid = httpx.ASGITransport(app=app_hybrid)
     async with httpx.AsyncClient(transport=transport_hybrid, base_url="http://test") as client:
-        # 1) use_paid_api=False -> ISOLATION 0 € STRICTE : paid_client ne doit JAMAIS être appelé !
+        # 1) use_paid_api=False -> STRICT $0 ISOLATION: paid_client must NEVER be called!
         r_free = await client.post(
             "/api/investigate",
             files={"image": ("free.jpg", _make_jpeg(), "image/jpeg")},
@@ -2586,11 +2587,11 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         s_free = store_hybrid.get(r_free.json()["investigation_id"])
         assert s_free is not None and s_free.task is not None
         await s_free.task
-        assert paid_calls == [], f"La clé payante ne doit jamais être appelée quand use_paid_api=False ({paid_calls})"
+        assert paid_calls == [], f"Paid key must never be called when use_paid_api=False ({paid_calls})"
         assert ("gemini-4-hydrogen", "_RawHypothesesOutput") in free_calls
         assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
 
-        # 2) use_paid_api=True (sans reasoning_model explicite -> défaut gemini-4-neon !)
+        # 2) use_paid_api=True (without explicit reasoning_model -> defaults to gemini-4-neon!)
         free_calls.clear()
         paid_calls.clear()
         r_paid = await client.post(
@@ -2617,17 +2618,17 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         assert s_paid is not None and s_paid.task is not None
         await s_paid.task
 
-        # Le raisonnement tourne sur paid_client avec gemini-4-neon, JAMAIS sur free_client !
+        # Reasoning runs on paid_client with gemini-4-neon, NEVER on free_client!
         assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_calls
         assert all(model != "gemini-4-neon" for model, _ in free_calls)
-        # Les tâches rapides (Forensics, Verdict) restent sur free_client à 0 € !
+        # Fast tasks (Forensics, Verdict) stay on free_client at $0!
         assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
         assert ("gemini-3.5-flash-lite", "_RawFinalVerdictOutput") in free_calls
         assert all(schema not in ("_RawForensicOutput", "_RawFinalVerdictOutput") for _, schema in paid_calls)
 
         st_paid = (await client.get(f"/api/investigations/{inv_paid}")).json()
         assert st_paid["status"] == "completed"
-        assert st_paid["active_reasoning_model"] == "gemini-4-neon (Payant · Tier 1)"
+        assert st_paid["active_reasoning_model"] == "gemini-4-neon (Paid · Tier 1)"
         assert secret_paid_token not in json.dumps(st_paid)
 
         r_json_exp = await client.get(f"/api/investigations/{inv_paid}/export?format=json")
@@ -2635,7 +2636,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         assert r_json_exp.status_code == 200 and secret_paid_token not in r_json_exp.text
         assert r_md_exp.status_code == 200 and secret_paid_token not in r_md_exp.text
 
-    # --- Scénario 3 : Garde HTTP 400 si Neon / use_paid_api demandé SANS clé payante ---
+    # --- Scenario 3: HTTP 400 guard when Neon / use_paid_api is requested WITHOUT a paid key ---
     settings_no_paid = Settings(GEMINI_API_KEY="free-only-k1", GEMINI_PAID_API_KEY="", _env_file=None)
     gw_no_paid = GeminiGateway(
         settings=settings_no_paid,
@@ -2656,7 +2657,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
             data={"model_config": json.dumps({"reasoning_model": "gemini-4-neon"})},
         )
         assert r_err_neon.status_code == 400
-        assert "clé API Gemini payante" in r_err_neon.json()["detail"]
+        assert "paid Gemini API key" in r_err_neon.json()["detail"]
 
         r_err_toggle = await client.post(
             "/api/investigate",
@@ -2665,7 +2666,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         )
         assert r_err_toggle.status_code == 400
 
-    # --- Scénario 4 : Mode 100 % clé payante (0 clé Free Tier) ---
+    # --- Scenario 4: 100% paid key mode (0 Free Tier keys) ---
     paid_only_calls: list[tuple[str, str]] = []
     settings_paid_only = Settings(
         GEMINI_API_KEY="",
@@ -2713,6 +2714,171 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         await s_only.task
         assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_only_calls
         assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in paid_only_calls
+
+
+@pytest.mark.asyncio
+async def test_phase1_geospy_upgrades_overpass_stitch_rectilinear_solar_zoom_and_overlay() -> None:
+    """Verify all critical Phase 1 fixes: Overpass ->.f1;, OSM stitching + azimuth None, 360° rectilinear 4 views, orthophoto without reticle, local solar timezone, and active zoom."""
+    from datetime import datetime, timezone
+
+    from backend.tools.aerial_verifier import latlng_to_world_pixels, stitch_centered_orthophoto
+    from backend.tools.image_utils import crop_bbox_for_zoom, extract_multi_angle_views
+    from backend.tools.osm_geometry_matcher import match_polylines_by_geometry
+    from backend.tools.osm_geospatial import build_bellingcat_proximity_ql
+    from backend.tools.overpass_validator import validate_overpass_ql
+    from backend.tools.solar_calc import compute_solar_position, parse_exif_datetime
+    from backend.tools.tool_registry import build_default_tool_bundle
+
+    # 1. Overpass QL bug fix: must emit `->.f1;` (with the dot) and never `->f1;`!
+    ql = build_bellingcat_proximity_ql(
+        center_lat=48.8566,
+        center_lng=2.3522,
+        search_radius_m=1200,
+        primary_tag="shop=bakery",
+        nearby_tags=["railway=tram_stop", "amenity=fountain"],
+        proximity_m=90,
+    )
+    assert "->.f0;" in ql
+    assert "->.f1;" in ql
+    assert "->.f2;" in ql
+    assert "->f1;" not in ql
+    assert "->f2;" not in ql
+    assert validate_overpass_ql(ql) == ql
+
+    # 2. Stitching 4 short OSM segments (~22 m each = 88 m) + `target_azimuth_deg=None` support (no due-North bias!)
+    # East-West road (~90°) split into 4 segments of 22 m (< 35 m individually)
+    short_ways = [
+        {
+            "type": "way",
+            "id": 100 + i,
+            "nodes": [1000 + i, 1000 + i + 1],
+            "geometry": [
+                {"lat": 48.8566, "lon": 2.3500 + i * 0.0003},
+                {"lat": 48.8566, "lon": 2.3500 + (i + 1) * 0.0003},
+            ],
+            "tags": {"highway": "residential", "name": "Rue de Rivoli"},
+        }
+        for i in range(4)
+    ]
+    matches_no_az = match_polylines_by_geometry(
+        short_ways,
+        target_azimuth_deg=None,
+        expected_curve="straight",
+    )
+    assert len(matches_no_az) == 1
+    assert matches_no_az[0]["road_name"] == "Rue de Rivoli"
+    assert abs(matches_no_az[0]["bearing_deg"] - 90.0) < 5.0 or abs(matches_no_az[0]["bearing_deg"] - 270.0) < 5.0
+
+    # 3. 360° rectilinear projection into 4 cardinal views (including forward & rear road axes)
+    pano = _make_jpeg(1024, 512)
+    views = extract_multi_angle_views(pano, pano_heading_deg=45.0)
+    assert len(views) == 4
+    assert {tag for tag, _ in views} == {"road_ahead", "facade_right", "road_behind", "facade_left"}
+    for _tag, vbytes in views:
+        with Image.open(io.BytesIO(vbytes)) as vim:
+            assert vim.width >= 320 and vim.height >= 240
+
+    # 4. Orthophoto `draw_overlay=False`: no synthetic white reticle at the center!
+    z = 18
+    lat, lng = 48.8566, 2.3522
+    wx, wy = latlng_to_world_pixels(lat, lng, z)
+    tx_min = int((wx - 280) // 256)
+    tx_max = int((wx + 280) // 256)
+    ty_min = int((wy - 280) // 256)
+    ty_max = int((wy + 280) // 256)
+    dark_tile = io.BytesIO()
+    Image.new("RGB", (256, 256), (30, 45, 32)).save(dark_tile, format="JPEG", quality=95)
+    tiles = {
+        (tx, ty): dark_tile.getvalue()
+        for tx in range(tx_min, tx_max + 1)
+        for ty in range(ty_min, ty_max + 1)
+    }
+    raw_ortho = stitch_centered_orthophoto(
+        tiles, lat=lat, lng=lng, zoom=z, crop_size=560, road_azimuth_deg=0.0, draw_overlay=False
+    )
+    assert raw_ortho is not None
+    with Image.open(io.BytesIO(raw_ortho)) as oim:
+        # At the 26 px radius edge where the white reticle (255,255,255) used to be drawn, the pixel must stay dark (< 80)!
+        r_px, g_px, b_px = oim.getpixel((280 + 26, 280))
+        assert max(r_px, g_px, b_px) < 80
+
+    # 5. Local solar timezone fix: 12:00 local time in Tokyo (139.7°E) -> high sun (> 70°), NEVER UTC night!
+    dt_naive_tokyo = parse_exif_datetime("2026:06:21 12:00:00")
+    assert dt_naive_tokyo is not None and dt_naive_tokyo.tzinfo is None
+    _az_tk, el_tk = compute_solar_position(35.68, 139.76, dt_naive_tokyo)
+    assert el_tk > 70.0
+    # Timestamp with explicit OffsetTimeOriginal respected to the minute
+    dt_aware = parse_exif_datetime("2026:06:21 14:00:00", offset_str="+02:00")
+    assert dt_aware is not None and dt_aware.tzinfo is not None
+    assert dt_aware.astimezone(timezone.utc) == datetime(2026, 6, 21, 12, 0, 0, tzinfo=timezone.utc)
+
+    # 6. Active zoom tool `zoom_inspect_image` (HD crop + horizontal flip + OCR update)
+    crop_bytes = crop_bbox_for_zoom(
+        _make_jpeg(1200, 900), (200, 300, 420, 620), flip_horizontal=True, enhance_contrast=True
+    )
+    assert crop_bytes is not None and len(crop_bytes) > 500
+
+    class _ZoomFakeModels:
+        async def generate_content(self, *, model: str, contents, config):
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "exact_ocr_texts": ["BOULANGERIE DU PORT", "+33 4 91"],
+                        "visual_details": "Blue sign reflected and un-mirrored horizontally",
+                        "symbols_or_markings": ["Area code 04 91 (Marseille)"],
+                        "geographic_hints": ["Marseille, France"],
+                        "confidence": 0.93,
+                    }
+                ),
+                parsed=None,
+                candidates=[],
+                function_calls=[],
+            )
+
+    zoom_settings = Settings(GEMINI_API_KEY="zoom-dummy-key", _env_file=None)
+    zoom_gw = GeminiGateway(
+        settings=zoom_settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_ZoomFakeModels())),
+    )
+    bundle = build_default_tool_bundle(zoom_settings)
+    assert "zoom_inspect_image" in bundle.handlers
+    assert any(getattr(d, "name", "") == "zoom_inspect_image" for d in bundle.declarations)
+
+    from backend.agents.base import AgentContext
+    from backend.core.sse import InvestigationEventBus
+    from backend.schemas.investigation import ForensicReport, InvestigationState
+
+    state = InvestigationState(
+        investigation_id="inv_zoom_test",
+        created_at=datetime.now(timezone.utc),
+        filename="street.jpg",
+        image_url="/api/investigations/inv_zoom_test/image",
+        active_reasoning_model="gemini-4-hydrogen",
+        config=zoom_settings.resolve_model_config(),
+        forensic_report=ForensicReport(summary="Test", ocr_strings=[], model_used="gemini-3.5-flash-lite"),
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=zoom_gw,
+        gemini_image_bytes=_make_jpeg(1000, 800),
+        full_res_image_bytes=_make_jpeg(1400, 1000),
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+    )
+    z_res = await bundle.handlers["zoom_inspect_image"](
+        {
+            "bbox": [200, 300, 420, 620],
+            "focus_question": "Read the sign reflected in the shop window",
+            "flip_horizontal": True,
+            "enhance_contrast": True,
+        },
+        ctx,
+    )
+    assert z_res["zoomed"] is True
+    assert "BOULANGERIE DU PORT" in z_res["exact_ocr_texts"]
+    assert "BOULANGERIE DU PORT" in state.forensic_report.ocr_strings
+    assert any(ws.source == "zoom_inspect" for ws in state.web_searches)
+
 
 
 

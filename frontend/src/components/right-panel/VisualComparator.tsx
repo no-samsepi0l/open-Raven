@@ -204,7 +204,7 @@ function SatelliteMiniViewport({
     <div className="relative overflow-hidden rounded-xl border border-white/12 bg-black aspect-[16/10]">
       <div ref={containerRef} className="h-full w-full" />
       <div className="pointer-events-none absolute left-2 top-2 rounded-md bg-black/80 backdrop-blur-md border border-white/12 px-2 py-0.5 font-mono text-[9px] text-zinc-200 max-w-[78%] truncate">
-        SATELLITE HD · {label}
+        HD SATELLITE · {label}
       </div>
       <div className="pointer-events-none absolute bottom-1.5 left-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
         {lat.toFixed(5)}, {lng.toFixed(5)} · ±{Math.round(radiusM)}m
@@ -237,7 +237,7 @@ export function VisualComparator({
     return Array.from(set).sort((a, b) => a - b);
   }, [candidates]);
 
-  // Suit automatiquement chaque nouveau cycle en temps réel
+  // Automatically follow each new cycle in real time
   useEffect(() => {
     if (availableCycles.length > 0) {
       setViewedCycle(availableCycles[availableCycles.length - 1]);
@@ -271,36 +271,36 @@ export function VisualComparator({
     setSelectedPhotoId(null);
   }, [activeCand?.id]);
 
-  // Dernière zone d'intersection connue si les candidats du Cycle 1 sont encore en cours de calcul
+  // Latest known intersection zone while Cycle 1 candidates are still being computed
   const latestZone = zoneHistory.length > 0 ? zoneHistory[zoneHistory.length - 1] : null;
 
   if (!targetImageUrl) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-zinc-500">
         <Columns2 className="mb-2.5 h-8 w-8 text-zinc-700" />
-        <p className="text-xs font-medium text-zinc-300">Inspection Visuelle Temps Réel</p>
+        <p className="text-xs font-medium text-zinc-300">Real-Time Visual Inspection</p>
         <p className="mt-1 text-[11px] text-zinc-500 max-w-[260px]">
-          Déposez une photo pour visualiser à chaque cycle le Street-Level et la vue Satellite HD exacte.
+          Upload a photo to inspect street-level imagery and exact HD satellite views for each cycle.
         </p>
       </div>
     );
   }
 
-  // État temps réel initial (ForensicExtractor terminé -> zone d'intersection déjà disponible avant la fin des candidats)
+  // Initial live state (ForensicExtractor complete -> intersection zone already available before candidates finish)
   if (!activeCand) {
     return (
       <div className="flex flex-1 flex-col overflow-y-auto p-3 space-y-3">
         <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-zinc-200">
           <Loader2 className="h-4 w-4 animate-spin text-zinc-300 shrink-0" />
           <span>
-            Cycle #{currentCycle} : calcul de la zone d&apos;intersection et recherche des candidats...
+            Cycle #{currentCycle}: computing intersection zone and searching for candidates...
           </span>
         </div>
 
         <div className="relative overflow-hidden rounded-xl border border-white/10 bg-black aspect-[16/10]">
-          <img src={targetImageUrl} alt="Photo cible" className="h-full w-full object-cover" />
+          <img src={targetImageUrl} alt="Target photo" className="h-full w-full object-cover" />
           <span className="absolute left-2 top-2 rounded bg-black/80 px-2 py-0.5 font-mono text-[9px] text-zinc-200">
-            PHOTO CIBLE
+            TARGET PHOTO
           </span>
         </div>
 
@@ -342,7 +342,7 @@ export function VisualComparator({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto p-3 space-y-3 text-zinc-100">
-      {/* 1. Barre de sélection Cycle 1 / Cycle 2 / ... + Candidats #1 / #2 / #3 */}
+      {/* 1. Cycle 1 / Cycle 2 / ... + Candidates #1 / #2 / #3 selector bar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/10 pb-2.5">
         <div className="flex items-center gap-1">
           {availableCycles.map((cyc) => {
@@ -393,7 +393,7 @@ export function VisualComparator({
         </div>
       </div>
 
-      {/* En-tête du candidat inspecté */}
+      {/* Inspected candidate header */}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-semibold text-white truncate">{activeCand.name}</div>
@@ -401,7 +401,7 @@ export function VisualComparator({
             <div className="font-mono text-[10px] text-zinc-300 truncate">{activeCand.street_hint}</div>
           )}
           <div className="font-mono text-[10px] text-zinc-500">
-            Confiance a priori {Math.round(activeCand.prior_confidence * 100)}% · Source: {activeCand.source}
+            Prior confidence {Math.round(activeCand.prior_confidence * 100)}% · Source: {activeCand.source}
           </div>
         </div>
 
@@ -415,12 +415,12 @@ export function VisualComparator({
           >
             {activeVerif.street_coverage_found
               ? `${activeVerif.visual_match_score}/100`
-              : `Aérien ${activeVerif.visual_match_score}/85`}
+              : `Aerial ${activeVerif.visual_match_score}/85`}
           </div>
         )}
       </div>
 
-      {/* 2. VOLET STREET VIEW / STREET-LEVEL À L'EMPLACEMENT DU CYCLE */}
+      {/* 2. STREET VIEW / STREET-LEVEL PANE AT CYCLE LOCATION */}
       <div className="rounded-xl border border-white/10 bg-white/[0.02] p-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-300">
@@ -438,7 +438,7 @@ export function VisualComparator({
                     mode === "side" ? "bg-white/15 text-white" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  Côte à côte
+                  Side by side
                 </button>
                 <button
                   type="button"
@@ -457,7 +457,7 @@ export function VisualComparator({
               type="button"
               onClick={() => openFloatingStreetView(gsvUrl)}
               className="flex items-center gap-1 rounded-md border border-white/20 bg-white/10 px-2 py-1 font-mono text-[10px] text-zinc-100 hover:bg-white/18 cursor-pointer"
-              title="Ouvre Street View exactement à ces coordonnées dans une fenêtre dédiée"
+              title="Opens Street View at these exact coordinates in a dedicated window"
             >
               <Compass className="h-3 w-3" />
               <span>Street View 360°</span>
@@ -470,13 +470,13 @@ export function VisualComparator({
             {mode === "side" ? (
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="relative overflow-hidden rounded-lg border border-white/10 bg-black aspect-[4/3]">
-                  <img src={targetImageUrl} alt="Cible" className="h-full w-full object-cover" />
+                  <img src={targetImageUrl} alt="Target" className="h-full w-full object-cover" />
                   <span className="absolute left-1.5 top-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
-                    CIBLE
+                    TARGET
                   </span>
                 </div>
                 <div className="relative overflow-hidden rounded-lg border border-white/10 bg-black aspect-[4/3]">
-                  <img src={streetImgSrc} alt="Preuve street-level" className="h-full w-full object-cover" />
+                  <img src={streetImgSrc} alt="Street-level evidence" className="h-full w-full object-cover" />
                   <span className="absolute left-1.5 top-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200 uppercase">
                     {chosenPhoto?.provider} · {Math.round(chosenPhoto?.distance_m ?? 0)}m
                   </span>
@@ -491,7 +491,7 @@ export function VisualComparator({
                     className="absolute inset-0 h-full w-full object-cover"
                   />
                   <div style={{ clipPath: `inset(0 ${100 - sliderPos}% 0 0)` }} className="absolute inset-0">
-                    <img src={targetImageUrl} alt="Cible" className="h-full w-full object-cover" />
+                    <img src={targetImageUrl} alt="Target" className="h-full w-full object-cover" />
                   </div>
                   <div
                     style={{ left: `${sliderPos}%` }}
@@ -522,7 +522,7 @@ export function VisualComparator({
                         : "border-white/10 bg-black/50 text-zinc-400"
                     }`}
                   >
-                    Vue #{idx + 1} ({p.provider})
+                    View #{idx + 1} ({p.provider})
                   </button>
                 ))}
               </div>
@@ -531,9 +531,9 @@ export function VisualComparator({
         ) : (
           <div className="grid grid-cols-2 gap-1.5">
             <div className="relative overflow-hidden rounded-lg border border-white/10 bg-black aspect-[4/3]">
-              <img src={targetImageUrl} alt="Cible" className="h-full w-full object-cover" />
+              <img src={targetImageUrl} alt="Target" className="h-full w-full object-cover" />
               <span className="absolute left-1.5 top-1.5 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
-                CIBLE
+                TARGET
               </span>
             </div>
 
@@ -542,13 +542,13 @@ export function VisualComparator({
                 <>
                   <Loader2 className="h-4 w-4 animate-spin text-zinc-300 mb-1.5" />
                   <span className="text-[10px] text-zinc-300">
-                    Scan Panoramax · KartaView · Mapillary...
+                    Scanning Panoramax · KartaView · Mapillary...
                   </span>
                 </>
               ) : (
                 <>
                   <span className="text-[10px] text-zinc-400 leading-snug mb-2">
-                    Pas de photo libre à &lt;300m. Inspecter Street View en direct :
+                    No open street imagery within 300m. Inspect live Street View:
                   </span>
                   <div className="flex flex-wrap justify-center gap-1">
                     <button
@@ -591,14 +591,14 @@ export function VisualComparator({
         )}
       </div>
 
-      {/* 3. VOLET SATELLITE HD INTERACTIF (TOUJOURS AFFICHÉ POUR CHAQUE CYCLE, ZÉRO BUG DE DÉCALAGE) */}
+      {/* 3. INTERACTIVE HD SATELLITE PANE (ALWAYS SHOWN PER CYCLE, ZERO OFFSET DRIFT) */}
       <div className="rounded-xl border border-white/10 bg-white/[0.02] p-2.5 space-y-2">
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-300">
             <Satellite className="h-3.5 w-3.5 text-zinc-400" />
-            <span>Vue Satellite HD · Cycle {effectiveCycle}</span>
+            <span>HD Satellite View · Cycle {effectiveCycle}</span>
           </span>
-          <span className="font-mono text-[9px] text-zinc-500">Zoom / Déplacement libre</span>
+          <span className="font-mono text-[9px] text-zinc-500">Free zoom / pan</span>
         </div>
 
         <SatelliteMiniViewport
@@ -609,13 +609,13 @@ export function VisualComparator({
         />
       </div>
 
-      {/* 4. ÉCHANTILLONS DE RECHERCHE D'IMAGE INVERSÉE TRIÉS PAR IA (VALIDATION UTILISATEUR) */}
+      {/* 4. AI-RANKED REVERSE IMAGE SEARCH SAMPLES (USER VALIDATION) */}
       {reverseSamples.length > 0 && (
         <div className="rounded-xl border border-white/10 bg-white/[0.02] p-2.5 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-300">
               <Images className="h-3.5 w-3.5 text-zinc-400" />
-              <span>Recherche Inversée · Triée par IA ({reverseSamples.length})</span>
+              <span>Reverse Search · AI-Ranked ({reverseSamples.length})</span>
             </span>
             <span className="font-mono text-[9px] text-zinc-500">Auto &ge; 95%</span>
           </div>
@@ -642,9 +642,9 @@ export function VisualComparator({
                 >
                   <div className="grid grid-cols-2 gap-1.5">
                     <div className="relative overflow-hidden rounded bg-black aspect-[4/3]">
-                      <img src={cropSrc} alt="Découpe cible" className="h-full w-full object-cover" />
+                      <img src={cropSrc} alt="Target crop" className="h-full w-full object-cover" />
                       <span className="absolute left-1 top-1 rounded bg-black/80 px-1 py-0.5 font-mono text-[8px] text-zinc-300">
-                        DÉCOUPE CIBLE
+                        TARGET CROP
                       </span>
                     </div>
                     <div className="relative overflow-hidden rounded bg-black aspect-[4/3]">
@@ -697,7 +697,7 @@ export function VisualComparator({
                       }`}
                     >
                       <Check className="h-3 w-3" />
-                      <span>{isConf ? "Confirmé (Actif)" : "Identique · Prendre"}</span>
+                      <span>{isConf ? "Confirmed (Active)" : "Match · Use"}</span>
                     </button>
                     <button
                       type="button"
@@ -711,7 +711,7 @@ export function VisualComparator({
                       }`}
                     >
                       <X className="h-3 w-3" />
-                      <span>{isRej ? "Rejeté" : "Différent · Ignorer"}</span>
+                      <span>{isRej ? "Rejected" : "Different · Ignore"}</span>
                     </button>
                   </div>
                 </div>
@@ -721,11 +721,11 @@ export function VisualComparator({
         </div>
       )}
 
-      {/* Concordances & Discordances éventuelles */}
+      {/* Geometric matches & mismatches */}
       {activeVerif && activeVerif.matches.length > 0 && (
         <div className="rounded-xl border border-white/12 bg-white/[0.03] p-2.5">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-200 mb-1">
-            Concordances géométriques
+            Geometric matches
           </div>
           <ul className="space-y-1 text-[11px] text-zinc-300">
             {activeVerif.matches.map((m, i) => (
@@ -741,7 +741,7 @@ export function VisualComparator({
       {activeVerif && activeVerif.mismatches.length > 0 && (
         <div className="rounded-xl border border-white/10 bg-black/50 p-2.5">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
-            Discordances relevées
+            Detected mismatches
           </div>
           <ul className="space-y-1 text-[11px] text-zinc-400">
             {activeVerif.mismatches.map((m, i) => (

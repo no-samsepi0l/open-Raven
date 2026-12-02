@@ -1,4 +1,4 @@
-"""Configuration centralisée chargée depuis .env via Pydantic Settings."""
+"""Centralized configuration loaded from .env via Pydantic Settings."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
 
 class Settings(BaseSettings):
-    """Paramètres d'environnement de l'application Open-Raven."""
+    """Application environment settings for Open-Raven."""
 
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE_PATH),
@@ -24,7 +24,7 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    # API Gemini (Free Tier 0 € par défaut + pool multi-clés optionnel + clé Tier 1 payante dédiée)
+    # Gemini API (Free Tier $0 by default + optional multi-key pool + dedicated paid Tier 1 key)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_api_keys: str = Field(default="", alias="GEMINI_API_KEYS")
     gemini_paid_api_key: str = Field(default="", alias="GEMINI_PAID_API_KEY")
@@ -33,11 +33,11 @@ class Settings(BaseSettings):
     gemini_fast_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_FAST_MODEL")
     gemini_fallback_model: str = Field(default="gemini-3.8-flash", alias="GEMINI_FALLBACK_MODEL")
 
-    # API OpenRouter (modèles Vision multimodaux gratuits :free & payants frontier)
+    # OpenRouter API (free :free & paid frontier multimodal Vision models)
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
     openrouter_api_keys: str = Field(default="", alias="OPENROUTER_API_KEYS")
 
-    # Pipeline multi-agents
+    # Multi-agent pipeline
     max_cycles: int = Field(default=2, ge=1, le=3, alias="MAX_CYCLES")
     max_candidates: int = Field(default=3, ge=1, le=5, alias="MAX_CANDIDATES")
     rate_limit_rpm: int = Field(default=5, ge=1, le=120, alias="RATE_LIMIT_RPM")
@@ -45,11 +45,11 @@ class Settings(BaseSettings):
     default_thinking_level: ThinkingLevel = Field(default="medium", alias="DEFAULT_THINKING_LEVEL")
     enable_search_grounding: bool = Field(default=False, alias="ENABLE_SEARCH_GROUNDING")
 
-    # Providers géospatiaux & OSINT optionnels
+    # Optional geospatial & OSINT providers
     mapillary_access_token: str = Field(default="", alias="MAPILLARY_ACCESS_TOKEN")
     serpapi_api_key: str = Field(default="", alias="SERPAPI_API_KEY")
 
-    # Serveur local & hygiène sessions
+    # Local server & session hygiene
     backend_host: str = Field(default="127.0.0.1", alias="BACKEND_HOST")
     backend_port: int = Field(default=8000, alias="BACKEND_PORT")
     session_ttl_seconds: int = Field(default=3600, ge=60, alias="SESSION_TTL_SECONDS")
@@ -69,7 +69,7 @@ class Settings(BaseSettings):
 
     @property
     def all_gemini_api_keys(self) -> list[str]:
-        """Retourne toutes les clés API Gemini configurées (GEMINI_API_KEY + GEMINI_API_KEYS), dédupliquées."""
+        """Return all configured Gemini API keys (GEMINI_API_KEY + GEMINI_API_KEYS), deduplicated."""
         keys: list[str] = []
         candidates = [self.gemini_api_key] + [k.strip() for k in self.gemini_api_keys.split(",")]
         for raw in candidates:
@@ -84,7 +84,7 @@ class Settings(BaseSettings):
 
     @property
     def paid_gemini_api_key(self) -> str:
-        """Retourne la clé API Gemini payante (Tier 1) si configurée dans .env."""
+        """Return the paid Gemini API key (Tier 1) if configured in .env."""
         k = self.gemini_paid_api_key.strip()
         if not k or k == "your_gemini_paid_api_key_here":
             return ""
@@ -96,7 +96,7 @@ class Settings(BaseSettings):
 
     @property
     def all_openrouter_api_keys(self) -> list[str]:
-        """Retourne toutes les clés API OpenRouter configurées (OPENROUTER_API_KEY + OPENROUTER_API_KEYS), dédupliquées."""
+        """Return all configured OpenRouter API keys (OPENROUTER_API_KEY + OPENROUTER_API_KEYS), deduplicated."""
         keys: list[str] = []
         candidates = [self.openrouter_api_key] + [k.strip() for k in self.openrouter_api_keys.split(",")]
         for raw in candidates:
@@ -114,7 +114,7 @@ class Settings(BaseSettings):
         return bool(self.mapillary_access_token.strip())
 
     def resolve_model_config(self, override: ModelConfigOverride | None = None) -> ResolvedModelConfig:
-        """Fusionne les valeurs par défaut .env avec les surcharges dynamiques d'une requête."""
+        """Merge .env defaults with per-request dynamic overrides."""
         ov = override or ModelConfigOverride()
         use_paid = bool(ov.use_paid_api)
         default_reasoning = self.gemini_paid_reasoning_model if use_paid else self.gemini_reasoning_model
@@ -137,5 +137,5 @@ class Settings(BaseSettings):
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Retourne l'instance singleton des paramètres."""
+    """Return the singleton Settings instance."""
     return Settings()

@@ -1,4 +1,4 @@
-"""Schémas typés des événements Server-Sent Events (SSE)."""
+"""Typed Pydantic schemas for Server-Sent Events (SSE)."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ SSEEventType = Literal[
 
 
 class SSEEvent(BaseModel):
-    """Enveloppe standard d'un événement SSE Open-Raven."""
+    """Standard envelope for an Open-Raven SSE event."""
 
     event_id: int
     type: SSEEventType
@@ -38,6 +38,6 @@ class SSEEvent(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
     def to_sse_wire(self) -> str:
-        """Formate l'événement selon le protocole text/event-stream."""
+        """Format the event according to the text/event-stream protocol."""
         data_json = self.model_dump_json()
         return f"id: {self.event_id}\nevent: {self.type}\ndata: {data_json}\n\n"

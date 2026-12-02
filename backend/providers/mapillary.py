@@ -1,4 +1,4 @@
-"""Provider street-level Mapillary Graph API v4 (gratuit via MAPILLARY_ACCESS_TOKEN optionnel)."""
+"""Mapillary Graph API v4 street-level provider (free via optional MAPILLARY_ACCESS_TOKEN)."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from backend.schemas.investigation import StreetPhoto
 logger = logging.getLogger(__name__)
 
 MAPILLARY_IMAGES_URL = "https://graph.mapillary.com/images"
-# Contrainte stricte Mapillary Graph API v4 : emprise bbox < 0.01° de côté
+# Strict Mapillary Graph API v4 constraint: bbox extent < 0.01° per side
 MAPILLARY_MAX_HALF_SPAN_DEG = 0.0045
 _SAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 
 
 class MapillaryProvider(StreetImageryProvider):
-    """Interroge Mapillary Graph API v4 uniquement si MAPILLARY_ACCESS_TOKEN est configuré."""
+    """Query Mapillary Graph API v4 only when MAPILLARY_ACCESS_TOKEN is configured."""
 
     name = "mapillary"
 
@@ -36,7 +36,7 @@ class MapillaryProvider(StreetImageryProvider):
 
     @staticmethod
     def build_clamped_bbox(lat: float, lng: float, radius_m: int) -> tuple[float, float, float, float]:
-        """Garantit une bbox strictement inférieure à 0.01° par côté (règle API Mapillary v4)."""
+        """Ensure a bbox strictly smaller than 0.01° per side (Mapillary API v4 rule)."""
         min_lng, min_lat, max_lng, max_lat = bbox_from_radius(lat, lng, float(radius_m))
         half_lng = min((max_lng - min_lng) / 2.0, MAPILLARY_MAX_HALF_SPAN_DEG)
         half_lat = min((max_lat - min_lat) / 2.0, MAPILLARY_MAX_HALF_SPAN_DEG)

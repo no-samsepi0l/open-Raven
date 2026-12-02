@@ -1,4 +1,4 @@
-"""Provider street-level gratuit Panoramax STAC API (https://api.panoramax.xyz/api/search, 0 clé)."""
+"""Free Panoramax STAC API street-level provider (https://api.panoramax.xyz/api/search, no key)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ PANORAMAX_SEARCH_URL = "https://api.panoramax.xyz/api/search"
 
 
 class PanoramaxProvider(StreetImageryProvider):
-    """Interroge le catalogue fédéré Panoramax STAC API (gratuit, sans clé API)."""
+    """Query the federated Panoramax STAC API catalog (free, no API key required)."""
 
     name = "panoramax"
 
@@ -57,7 +57,7 @@ class PanoramaxProvider(StreetImageryProvider):
         center_lng: float,
         radius_m: int,
     ) -> list[StreetPhoto]:
-        """Parse une FeatureCollection STAC Panoramax en StreetPhoto typés."""
+        """Parse a Panoramax STAC FeatureCollection into typed StreetPhoto objects."""
         features = data.get("features") or []
         photos: list[StreetPhoto] = []
 

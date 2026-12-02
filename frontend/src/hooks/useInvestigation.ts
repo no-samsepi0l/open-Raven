@@ -156,7 +156,7 @@ export function useInvestigation() {
     };
   }, [closeStream, revokeStagedExtras]);
 
-  // Étape 1 : Dépôt d'une photo ou d'une pile (1..5 images) -> aperçu + choix du temps / zone pour le Cycle 1
+  // Step 1: Drop a photo or stack (1..5 images) -> preview + time budget / area selection for Cycle 1
   const stageFilesForCycle1 = useCallback(
     (files: File[], defaultProximity: PhotoProximityRelation = "exact_spot") => {
       if (files.length === 0) return;
@@ -201,7 +201,7 @@ export function useInvestigation() {
     [closeStream, revokeStagedExtras]
   );
 
-  // Ajout / modification / suppression de photos supplémentaires (avant Cycle 1 OU entre deux cycles)
+  // Add / update / remove additional photos (before Cycle 1 OR between cycles)
   const addAdditionalPhoto = useCallback(
     async (file: File, proximity: PhotoProximityRelation) => {
       const invId = state.investigationId;
@@ -232,7 +232,7 @@ export function useInvestigation() {
           additionalPhotos: [...prev.additionalPhotos, resolved],
         }));
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Impossible d'ajouter la photo supplémentaire.";
+        const message = err instanceof Error ? err.message : "Unable to add additional photo.";
         setState((prev) => ({ ...prev, errorMessage: message }));
       }
     },
@@ -255,7 +255,7 @@ export function useInvestigation() {
       try {
         await updateExtraPhotoProximity(invId, photoId, proximity);
       } catch {
-        // garde la mise à jour optimiste
+        // keep optimistic update
       }
     },
     [state.investigationId]
@@ -383,7 +383,7 @@ export function useInvestigation() {
             const verdict = event.payload.verdict as FinalVerdict | undefined;
             if (verdict) {
               next.verdict = verdict;
-              // Sélectionne le 1er candidat du cycle qui vient de se terminer pour zoomer dessus
+              // Select the top candidate from the cycle that just finished to zoom into it
               const maxC = Math.max(0, ...next.candidates.map((c) => c.cycle));
               const firstOfCycle = next.candidates
                 .filter((c) => c.cycle === maxC)
@@ -400,7 +400,7 @@ export function useInvestigation() {
             next.status = "cancelled";
             next.activeAgent = null;
             next.activeStep = null;
-            next.errorMessage = (event.payload.reason as string) || "Cycle interrompu.";
+            next.errorMessage = (event.payload.reason as string) || "Cycle interrupted.";
             closeStream();
             break;
           }
@@ -408,7 +408,7 @@ export function useInvestigation() {
             next.status = "failed";
             next.activeAgent = null;
             next.activeStep = null;
-            next.errorMessage = (event.payload.message as string) || "Erreur inconnue du pipeline.";
+            next.errorMessage = (event.payload.message as string) || "Unknown pipeline error.";
             closeStream();
             break;
           }
@@ -472,7 +472,7 @@ export function useInvestigation() {
                       verdict: snapVerdict,
                       errorMessage:
                         (snap.error_message as string | null | undefined) ??
-                        (st === "failed" ? "Erreur du pipeline lors du cycle." : prev.errorMessage),
+                        (st === "failed" ? "Pipeline error during cycle." : prev.errorMessage),
                     };
                   });
                 }
@@ -487,7 +487,7 @@ export function useInvestigation() {
     [closeStream, handleIncomingEvent]
   );
 
-  // Étape 2 : Lancement effectif du Cycle 1 après choix du temps imparti
+  // Step 2: Launch Cycle 1 after choosing the time budget
   const launchCycle1 = useCallback(
     async (modelConfig: ModelConfigOverride) => {
       const file = pendingFile ?? lastFileRef.current;
@@ -512,8 +512,8 @@ export function useInvestigation() {
         activeModel: singleCycleConfig.reasoning_model ?? null,
         activeAgent: "ForensicExtractorAgent",
         activeStep: activeArea
-          ? `Cycle 2 · Ciblage dans ${activeArea.short_name}...`
-          : "Normalisation EXIF & préparation Zoom OCR HD...",
+          ? `Cycle 2 · Targeting within ${activeArea.short_name}...`
+          : "EXIF normalization & HD OCR zoom preparation...",
         startedAtMs: Date.now(),
         timeBudgetSeconds: singleCycleConfig.time_budget_seconds ?? null,
         errorMessage: null,
@@ -527,7 +527,7 @@ export function useInvestigation() {
         const res = await startInvestigation(file, singleCycleConfig, extraPayload, activeArea);
         const transposedImageUrl = resolveApiUrl(res.image_url);
 
-        // Synchronise les IDs serveur réels des photos supplémentaires si présentes
+        // Sync real server IDs for additional photos if present
         let serverExtras: AdditionalPhotoItem[] | null = null;
         if (extraPayload.length > 0) {
           try {
@@ -543,7 +543,7 @@ export function useInvestigation() {
               }
             }
           } catch {
-            // garde l'aperçu local
+            // keep local preview
           }
         }
 
@@ -559,7 +559,7 @@ export function useInvestigation() {
 
         openStream(res.stream_url, 0, res.investigation_id);
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Échec de connexion au backend.";
+        const message = err instanceof Error ? err.message : "Failed to connect to backend.";
         setState((prev) => ({
           ...prev,
           status: "failed",
@@ -572,7 +572,7 @@ export function useInvestigation() {
     [closeStream, openStream, pendingFile, predefinedArea, revokeStagedExtras, specificSearchMode]
   );
 
-  // Étape 3 : Continuer au prochain cycle dans la zone OU Refaire le cycle en excluant les faux résultats
+  // Step 3: Continue to the next cycle in the area OR retry the cycle excluding false positives
   const runNextCycle = useCallback(
     async (payload: DrilldownPayload) => {
       const invId = state.investigationId;
@@ -587,8 +587,8 @@ export function useInvestigation() {
         excludedCount: isRetry ? prev.excludedCount + 3 : prev.excludedCount,
         activeAgent: "GeoHypothesizerAgent",
         activeStep: isRetry
-          ? "Exclusion des faux résultats & nouvelle recherche..."
-          : `Cycle suivant → Affinage dans ${payload.focus_label || "la zone retenue"}`,
+          ? "Excluding false positives & running a new search..."
+          : `Next cycle → Refining within ${payload.focus_label || "selected area"}`,
         startedAtMs: Date.now(),
         timeBudgetSeconds: payload.time_budget_seconds,
         errorMessage: null,
@@ -598,7 +598,7 @@ export function useInvestigation() {
         const res = await drilldownInvestigation(invId, payload);
         openStream(res.stream_url, lastEventIdRef.current, invId);
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Échec du lancement du cycle suivant.";
+        const message = err instanceof Error ? err.message : "Failed to start next cycle.";
         setState((prev) => ({
           ...prev,
           status: "failed",
@@ -611,7 +611,7 @@ export function useInvestigation() {
     [closeStream, openStream, state.investigationId]
   );
 
-  // Étape 4 : Verrouiller comme Résultat Final -> le rayon d'incertitude disparaît
+  // Step 4: Lock as Final Result -> uncertainty radius disappears
   const lockFinalResult = useCallback(
     async (candidateId?: string | null) => {
       const invId = state.investigationId;
@@ -667,14 +667,14 @@ export function useInvestigation() {
         status: "cancelled",
         activeAgent: null,
         activeStep: null,
-        errorMessage: "Cycle interrompu par l'utilisateur.",
+        errorMessage: "Cycle cancelled by user.",
       }));
     }
   }, [closeStream, pendingFile, revokeStagedExtras, state.investigationId]);
 
   const retryCycle = useCallback(
     async (override: ModelConfigOverride) => {
-      // Si l'extraction forensique et au moins un candidat existent déjà, relance un drilldown sur la session active
+      // If forensic extraction and at least one candidate already exist, retry via drilldown on the active session
       if (state.investigationId && state.clues.length > 0 && state.candidates.length > 0) {
         const topCand = state.candidates[0];
         await runNextCycle({
@@ -697,7 +697,7 @@ export function useInvestigation() {
 
   const dismissWorkflowError = useCallback(() => {
     setState((prev) => {
-      // Si un cycle précédent avait déjà abouti, restaure sa carte de résultat au lieu de tout effacer
+      // If a previous cycle already succeeded, restore its result card instead of clearing everything
       if (prev.candidates.length > 0 || prev.verdict !== null) {
         return {
           ...prev,
@@ -752,7 +752,7 @@ export function useInvestigation() {
       }));
       setSelectedCandidateId(topRestored?.id ?? null);
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Impossible de revenir au cycle précédent.";
+      const message = err instanceof Error ? err.message : "Unable to roll back to previous cycle.";
       setState((prev) => ({ ...prev, errorMessage: message }));
     }
   }, [closeStream, predefinedArea, specificSearchMode, state.currentCycle, state.investigationId]);
@@ -774,7 +774,7 @@ export function useInvestigation() {
           reverseSamples: prev.reverseSamples.map((s) => (s.id === sampleId ? updated : s)),
         }));
       } catch {
-        // garde la décision optimiste côté UI
+        // keep optimistic UI decision
       }
     },
     [state.investigationId]

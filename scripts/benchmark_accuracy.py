@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Benchmark automatisé Open-Raven : exécute en boucle un jeu de photos géotaguées (EXIF GPS retiré
-avant envoi pour zéro triche) et calcule les statistiques réelles de précision :
-  - % Bon pays
-  - % Région / Ville (< 25 km)
-  - % Quartier (< 2,5 km)
-  - % Rue exacte (< 150 m)
-  - Erreur médiane, erreur moyenne, temps moyen et mode `--vpr-only` (0 quota Gemini).
+Automated Open-Raven accuracy benchmark: runs a set of geotagged photos in a loop (EXIF GPS stripped
+before submission to prevent cheating) and computes real accuracy metrics:
+  - % Correct country
+  - % Region / City (< 25 km)
+  - % District (< 2.5 km)
+  - % Exact street (< 150 m)
+  - Median error, mean error, average elapsed time, and `--vpr-only` mode (0 Gemini quota).
 
-Exemples :
+Examples:
   ./backend/.venv/bin/python scripts/benchmark_accuracy.py --manifest tests/benchmark_manifest.json --cycles 3
   ./backend/.venv/bin/python scripts/benchmark_accuracy.py --folder ~/benchmark_photos --vpr-only --radius-m 1200
 """
@@ -74,7 +74,7 @@ class BenchmarkResult:
 
 
 def strip_exif_jpeg(image_path: Path) -> bytes:
-    """Supprime intégralement les métadonnées EXIF/GPS afin que l'IA ne puisse jamais tricher."""
+    """Strips all EXIF/GPS metadata so the AI can never cheat."""
     raw = image_path.read_bytes()
     with Image.open(io.BytesIO(raw)) as img:
         transposed = ImageOps.exif_transpose(img)
@@ -179,7 +179,7 @@ async def evaluate_one_item(
 
     try:
         if vpr_only:
-            # Mode 0 quota API : teste uniquement le Chasseur de Rue local PyTorch dans un rayon simulé Cycle 2 !
+            # Zero-API-quota mode: tests only the local PyTorch Street Hunter within a simulated Cycle 2 radius.
             hunt = await run_cycle3_local_street_hunt(
                 ctx=ctx,
                 focus_lat=item.truth_lat,
@@ -222,13 +222,13 @@ async def evaluate_one_item(
                 within_150m=False,
                 lightglue_inliers=0,
                 elapsed_s=round(elapsed, 2),
-                error_msg="Aucune photo street-level exploitable dans la zone.",
+                error_msg="No usable street-level photos found in this area.",
             )
 
         orch = OrchestratorAgent()
         await orch.run(ctx, prep.exif)
 
-        # Enchaîne automatiquement Cycle 2 (district) puis Cycle 3 (street + PyTorch) si demandé
+        # Automatically chains Cycle 2 (district) then Cycle 3 (street + PyTorch) if requested
         for target_stage in (("district", "street")[: max(0, cycles - 1)]):
             top_cand = max(
                 [c for c in ctx.state.candidates if c.cycle == ctx.state.current_cycle],
@@ -253,7 +253,7 @@ async def evaluate_one_item(
         verdict = ctx.state.verdict
         elapsed = time.monotonic() - t0
         if verdict is None:
-            raise RuntimeError(ctx.state.error_message or "Verdict absent")
+            raise RuntimeError(ctx.state.error_message or "Missing verdict")
         err_m = haversine_m(item.truth_lat, item.truth_lng, verdict.lat, verdict.lng)
         country_ok = (
             item.truth_country.strip().lower() in verdict.country.strip().lower()
@@ -327,12 +327,12 @@ async def _main_async(args: argparse.Namespace) -> int:
     if args.limit and args.limit > 0:
         items = items[: args.limit]
     if not items:
-        print("Aucune image géotaguée trouvée. Fournis --manifest <fichier.json> ou --folder <dossier>.")
+        print("No geotagged images found. Provide --manifest <file.json> or --folder <dir>.")
         return 1
 
     results: list[BenchmarkResult] = []
     for idx, item in enumerate(items, start=1):
-        print(f"[{idx}/{len(items)}] Évaluation de {item.label} ...", flush=True)
+        print(f"[{idx}/{len(items)}] Evaluating {item.label} ...", flush=True)
         res = await evaluate_one_item(
             item,
             vpr_only=args.vpr_only,
@@ -342,14 +342,14 @@ async def _main_async(args: argparse.Namespace) -> int:
             thinking=args.thinking,
         )
         results.append(res)
-        err_txt = f"{res.error_m:.0f} m" if res.error_m is not None else f"ERREUR ({res.error_msg})"
+        err_txt = f"{res.error_m:.0f} m" if res.error_m is not None else f"ERROR ({res.error_msg})"
         print(
             f"   -> {err_txt} | inliers={res.lightglue_inliers} | {res.elapsed_s:.1f}s",
             flush=True,
         )
 
     summary = summarize_results(results)
-    print("\n=== RÉSUMÉ BENCHMARK OPEN-RAVEN ===")
+    print("\n=== OPEN-RAVEN BENCHMARK SUMMARY ===")
     for k, v in summary.items():
         print(f"  {k}: {v}")
 
@@ -360,21 +360,21 @@ async def _main_async(args: argparse.Namespace) -> int:
             json.dumps({"summary": summary, "results": [asdict(r) for r in results]}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        print(f"\nRapport écrit dans : {out_p}")
+        print(f"\nReport written to: {out_p}")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark en boucle de précision Open-Raven (EXIF GPS strippé).")
+    parser = argparse.ArgumentParser(description="Open-Raven automated accuracy benchmark (EXIF GPS stripped).")
     parser.add_argument("--manifest", type=str, help="JSON [{'image': '...', 'lat': ..., 'lng': ..., 'country': '...'}]")
-    parser.add_argument("--folder", type=str, help="Dossier de photos contenant un GPS EXIF (strippé avant analyse)")
-    parser.add_argument("--vpr-only", action="store_true", help="Teste uniquement le Chasseur PyTorch local (0 appel Gemini)")
-    parser.add_argument("--cycles", type=int, default=3, choices=[1, 2, 3], help="Nombre de cycles à exécuter (défaut: 3)")
-    parser.add_argument("--radius-m", type=float, default=1200.0, help="Rayon du quartier simulé en mode --vpr-only")
-    parser.add_argument("--time-budget", type=int, default=90, help="Budget temps par cycle en secondes")
+    parser.add_argument("--folder", type=str, help="Folder of photos containing EXIF GPS (stripped before analysis)")
+    parser.add_argument("--vpr-only", action="store_true", help="Test only the local PyTorch Street Hunter (0 Gemini calls)")
+    parser.add_argument("--cycles", type=int, default=3, choices=[1, 2, 3], help="Number of cycles to run (default: 3)")
+    parser.add_argument("--radius-m", type=float, default=1200.0, help="Simulated district radius in --vpr-only mode")
+    parser.add_argument("--time-budget", type=int, default=90, help="Time budget per cycle in seconds")
     parser.add_argument("--thinking", type=str, default="medium", choices=["low", "medium", "high", "xhigh"])
-    parser.add_argument("--limit", type=int, default=0, help="Limite le nombre d'images testées (0 = toutes)")
-    parser.add_argument("--out-json", type=str, default="", help="Chemin d'export JSON du rapport complet")
+    parser.add_argument("--limit", type=int, default=0, help="Limit number of evaluated images (0 = all)")
+    parser.add_argument("--out-json", type=str, default="", help="JSON export path for the full report")
     return asyncio.run(_main_async(parser.parse_args()))
 
 

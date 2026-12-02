@@ -29,7 +29,7 @@ interface LiveAgentFeedProps {
 
 function formatTime(iso: string): string {
   try {
-    return new Date(iso).toLocaleTimeString("fr-FR", {
+    return new Date(iso).toLocaleTimeString("en-GB", {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
@@ -55,9 +55,9 @@ export function LiveAgentFeed({
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-zinc-500">
         <Bot className="mb-2.5 h-8 w-8 text-zinc-800" />
-        <p className="text-xs font-medium text-zinc-400">Flux Multi-Agents en attente</p>
+        <p className="text-xs font-medium text-zinc-400">Multi-Agent Feed Standby</p>
         <p className="mt-1 text-[11px] text-zinc-600 max-w-[260px]">
-          Importe une photo à gauche pour suivre chaque étape en direct.
+          Upload a photo on the left to follow every step live.
         </p>
       </div>
     );
@@ -105,17 +105,17 @@ export function LiveAgentFeed({
         if (ev.type === "model_switched") {
           const rawReason = String(ev.payload.reason ?? "");
           const reasonLabels: Record<string, string> = {
-            "429_key_rotated": "Quota 429 → bascule horizontale sur la clé suivante (même modèle)",
-            "429_model_tier_downgrade": "Plus de clé disponible sur ce modèle → palier inférieur",
-            "429_daily_quota_exhausted": "Quota journalier 429 atteint → palier inférieur",
-            "503_key_rotated": "Surcharge 503 → bascule horizontale sur la clé suivante (même modèle)",
-            "503_model_overloaded_skip": "Surcharge serveur 503 persistante → pause 60s et relais vers palier sain",
-            "503_hedged_race_winner": "Course anti-503 → relais parallèle plus rapide retenu",
-            timeout_temporary_fallback: "Timeout → saut direct au modèle suivant (quota clé préservé)",
-            empty_response_fallback: "Réponse vide → bascule sur le relais suivant",
-            circuit_breaker_relay: "Modèle en cooldown quota → relais actif",
-            http_402_insufficient_credits: "Crédit OpenRouter insuffisant (402) → bascule vers modèle Vision gratuit (:free)",
-            http_404_key_or_model_error: "Modèle indisponible (404) → bascule vers le relais suivant",
+            "429_key_rotated": "Quota 429 → horizontal rotation to next key (same model)",
+            "429_model_tier_downgrade": "No keys left on this model → stepping down to lower tier",
+            "429_daily_quota_exhausted": "Daily 429 quota reached → stepping down to lower tier",
+            "503_key_rotated": "503 overload → horizontal rotation to next key (same model)",
+            "503_model_overloaded_skip": "Persistent 503 server overload → 60s pause and failover to healthy tier",
+            "503_hedged_race_winner": "Anti-503 hedged race → faster parallel relay selected",
+            timeout_temporary_fallback: "Timeout → jumping directly to next model (key quota preserved)",
+            empty_response_fallback: "Empty response → failing over to next relay",
+            circuit_breaker_relay: "Model on quota cooldown → active relay",
+            http_402_insufficient_credits: "Insufficient OpenRouter credits (402) → switching to free Vision model (:free)",
+            http_404_key_or_model_error: "Model unavailable (404) → failing over to next relay",
           };
           const reasonText = reasonLabels[rawReason] ?? rawReason;
           return (
@@ -125,7 +125,7 @@ export function LiveAgentFeed({
             >
               <div className="flex items-center justify-between text-zinc-200 font-semibold">
                 <span className="flex items-center gap-1.5">
-                  <Zap className="h-3.5 w-3.5 text-zinc-300" /> Bascule clé / modèle (contexte conservé)
+                  <Zap className="h-3.5 w-3.5 text-zinc-300" /> Key / model failover (context preserved)
                 </span>
                 <span className="font-mono text-[9px] text-zinc-500">{ts}</span>
               </div>
@@ -133,7 +133,7 @@ export function LiveAgentFeed({
                 {String(ev.payload.from_model)} → {String(ev.payload.to_model)}
               </div>
               <div className="mt-0.5 font-mono text-[9px] text-zinc-400">
-                Raison : {reasonText}
+                Reason: {reasonText}
               </div>
             </div>
           );
@@ -227,7 +227,7 @@ export function LiveAgentFeed({
               </div>
               <p className="mt-1 text-[10px] text-zinc-400 leading-snug">
                 {verif.street_coverage_found
-                  ? verif.geometric_notes || verif.matches[0] || verif.mismatches[0] || "Vérification terminée."
+                  ? verif.geometric_notes || verif.matches[0] || verif.mismatches[0] || "Verification complete."
                   : verif.satellite_fallback_note}
               </p>
             </button>
@@ -243,7 +243,7 @@ export function LiveAgentFeed({
             >
               <div className="flex items-center gap-1.5 font-semibold text-orange-400">
                 <RefreshCcw className="h-3.5 w-3.5" />
-                <span>Boucle critique · Cycle {crit.cycle} → {crit.cycle + 1} (meilleur {crit.best_score}/100)</span>
+                <span>Critique loop · Cycle {crit.cycle} → {crit.cycle + 1} (best {crit.best_score}/100)</span>
               </div>
               {crit.refinement_directives.length > 0 && (
                 <ul className="mt-1 list-disc pl-4 text-[10px] text-zinc-300 space-y-0.5">
@@ -264,7 +264,7 @@ export function LiveAgentFeed({
             >
               <div className="flex items-center gap-1.5 font-semibold text-red-400">
                 <AlertTriangle className="h-3.5 w-3.5" />
-                <span>{ev.type === "cancelled" ? "Enquête annulée" : "Erreur pipeline"}</span>
+                <span>{ev.type === "cancelled" ? "Investigation cancelled" : "Pipeline error"}</span>
               </div>
               <p className="mt-0.5 text-[10px]">
                 {String(ev.payload.message || ev.payload.reason || "")}

@@ -26,5 +26,5 @@ test:
 	$(PYTHON) -m pytest backend/tests -v
 
 test-cli:
-	@if [ -z "$(IMG)" ]; then echo "Usage: make test-cli IMG=/chemin/vers/image.jpg"; exit 1; fi
+	@if [ -z "$(IMG)" ]; then echo "Usage: make test-cli IMG=/path/to/image.jpg"; exit 1; fi
 	$(PYTHON) backend/cli_test.py "$(IMG)"

@@ -163,7 +163,7 @@ export async function removeExtraPhoto(
     { method: "DELETE" }
   );
   if (!resp.ok && resp.status !== 404) {
-    throw new Error(`Échec de suppression photo supplémentaire (HTTP ${resp.status})`);
+    throw new Error(`Failed to remove additional photo (HTTP ${resp.status})`);
   }
 }
 
@@ -172,7 +172,7 @@ export async function cancelInvestigation(investigationId: string): Promise<void
     method: "POST",
   });
   if (!resp.ok && resp.status !== 404) {
-    throw new Error(`Échec d'annulation (HTTP ${resp.status})`);
+    throw new Error(`Failed to cancel investigation (HTTP ${resp.status})`);
   }
 }
 
@@ -198,7 +198,7 @@ export async function finalizeInvestigation(
     body: JSON.stringify({ candidate_id: candidateId ?? null }),
   });
   if (!resp.ok) {
-    throw new Error(`Échec de validation finale (HTTP ${resp.status})`);
+    throw new Error(`Failed to lock final verdict (HTTP ${resp.status})`);
   }
 }
 

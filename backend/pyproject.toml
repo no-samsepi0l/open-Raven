@@ -32,6 +32,16 @@ vision = [
     "torchvision>=0.20.0",
     "kornia>=0.8.0",
     "opencv-python-headless>=4.10.0",
+    "transformers>=4.46.0",
+    "huggingface-hub>=0.26.0",
+    "einops>=0.8.0",
+    "scipy>=1.14.0",
+    "accelerate>=1.0.0",
+    "geoopt>=0.5.0",
+    "torchdiffeq>=0.2.4",
+    "geoclip>=1.2.0",
+    "rapidocr>=3.0.0",
+    "onnxruntime>=1.20.0",
 ]
 
 [tool.pytest.ini_options]

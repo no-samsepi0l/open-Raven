@@ -1,4 +1,4 @@
-"""Registre des modèles IA Gemini & OpenRouter (Gratuit / Payant / Personnalisé) et de leurs contraintes SDK."""
+"""Registry of Gemini & OpenRouter AI models (Free / Paid / Custom) and their SDK constraints."""
 
 from __future__ import annotations
 
@@ -13,89 +13,89 @@ GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
         id="gemini-4-hydrogen",
         display_name="Gemini 4 Hydrogen",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=True,
         recommended_roles=["reasoning"],
-        description="Modèle de raisonnement multimodal principal (Free Tier 0 €, sans temperature/top_p).",
+        description="Primary multimodal reasoning model (Free Tier $0, no temperature/top_p).",
     ),
     ModelInfo(
         id="gemini-3.8-flash",
         display_name="Gemini 3.8 Flash",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high"],
         disallow_sampling_params=False,
         recommended_roles=["fallback", "reasoning"],
-        description="Modèle rapide et polyvalent (1er relais automatique si quota Hydrogen atteint).",
+        description="Fast, versatile model (1st automatic relay if Hydrogen quota is reached).",
     ),
     ModelInfo(
         id="gemini-3.6-flash",
         display_name="Gemini 3.6 Flash",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high"],
         disallow_sampling_params=False,
         recommended_roles=["fallback", "reasoning"],
-        description="Relais multimodal stable avec quota journalier indépendant (Free Tier).",
+        description="Stable multimodal relay with an independent daily quota (Free Tier).",
     ),
     ModelInfo(
         id="gemini-3.5-flash-lite",
         display_name="Gemini 3.5 Flash-Lite",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         supports_thinking_level=False,
         allowed_thinking_levels=[],
         disallow_sampling_params=False,
         recommended_roles=["fast"],
-        description="Modèle ultra-léger pour triage, formatage et extractions rapides.",
+        description="Ultra-lightweight model for triage, formatting, and quick extractions.",
     ),
     ModelInfo(
         id="gemini-3.1-flash-lite",
         display_name="Gemini 3.1 Flash-Lite",
         tier="free",
-        badge_label="Gratuit",
+        badge_label="Free",
         supports_thinking_level=False,
         allowed_thinking_levels=[],
         disallow_sampling_params=False,
         recommended_roles=["fast", "fallback"],
-        description="Dernier filet de sécurité ultra-rapide à quota indépendant (Free Tier).",
+        description="Ultra-fast last-resort safety net with an independent quota (Free Tier).",
     ),
     ModelInfo(
         id="gemini-4-neon",
         display_name="Gemini 4 Neon",
         tier="paid",
-        badge_label="Payant",
+        badge_label="Paid",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=False,
         recommended_roles=["reasoning"],
-        description="Modèle Frontier Gemini 4 haute précision (~$3/$15 / 1M tokens · Tier 1 payant dédié, 0 erreur 503 Free Tier).",
+        description="High-precision Gemini 4 Frontier model (~$3/$15 per 1M tokens · dedicated Paid Tier 1, zero Free Tier 503 errors).",
     ),
     ModelInfo(
         id="gemini-4-carbon",
         display_name="Gemini 4 Carbon",
         tier="paid",
-        badge_label="Payant",
+        badge_label="Paid",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=False,
         recommended_roles=["reasoning"],
-        description="Modèle analytique approfondi (optionnel avec clé API payante).",
+        description="Deep analytical model (optional with a paid API key).",
     ),
     ModelInfo(
         id="gemini-4-argon",
         display_name="Gemini 4 Argon",
         tier="paid",
-        badge_label="Payant",
+        badge_label="Paid",
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=False,
         recommended_roles=["reasoning"],
-        description="Modèle équilibré tier payant (optionnel avec clé API payante).",
+        description="Balanced paid-tier model (optional with a paid API key).",
     ),
 ]
 
@@ -104,7 +104,7 @@ _REGISTRY_BY_ID: dict[str, ModelInfo] = {m.id: m for m in PREDEFINED_MODELS}
 
 
 def get_model_spec(model_id: str) -> ModelInfo:
-    """Retourne les capacités connues d'un modèle, ou une fiche compatible pour un ID personnalisé."""
+    """Return known capabilities for a model, or a compatible fallback spec for a custom ID."""
     normalized = model_id.strip()
     if normalized in _REGISTRY_BY_ID:
         return _REGISTRY_BY_ID[normalized].model_copy(deep=True)
@@ -115,13 +115,13 @@ def get_model_spec(model_id: str) -> ModelInfo:
             id=normalized,
             display_name=normalized,
             tier="free" if is_free else "custom",
-            badge_label="Gratuit" if is_free else "Personnalisé",
+            badge_label="Free" if is_free else "Custom",
             provider="openrouter",
             supports_thinking_level=True,
             allowed_thinking_levels=["low", "medium", "high"],
             disallow_sampling_params=False,
             recommended_roles=["reasoning", "fallback"],
-            description="Modèle OpenRouter Vision défini dynamiquement.",
+            description="Dynamically defined OpenRouter Vision model.",
         )
 
     is_hydrogen_family = "hydrogen" in normalized.lower()
@@ -131,24 +131,24 @@ def get_model_spec(model_id: str) -> ModelInfo:
         id=normalized,
         display_name=normalized,
         tier="custom",
-        badge_label="Personnalisé",
+        badge_label="Custom",
         provider="gemini",
         supports_thinking_level=not is_lite,
         allowed_thinking_levels=[] if is_lite else (["low", "medium", "high"] if is_flash else ["low", "medium", "high", "xhigh"]),
         disallow_sampling_params=is_hydrogen_family,
         recommended_roles=["reasoning"],
-        description="ID de modèle personnalisé défini dynamiquement.",
+        description="Dynamically defined custom model ID.",
     )
 
 
 def is_paid_only_gemini_model(model_id: str) -> bool:
-    """Retourne True uniquement pour les modèles Gemini réservés à l'API payante (ex. gemini-4-neon)."""
+    """Return True only for Gemini models restricted to the paid API (e.g. gemini-4-neon)."""
     spec = get_model_spec(model_id)
     return spec.provider == "gemini" and spec.tier == "paid"
 
 
 def clamp_thinking_level(model_id: str, desired: ThinkingLevel | None) -> ThinkingLevel | None:
-    """Adapte le thinking_level demandé aux capacités réelles du modèle cible."""
+    """Clamp the requested thinking_level to the target model's actual capabilities."""
     if desired is None:
         return None
     spec = get_model_spec(model_id)
@@ -157,7 +157,7 @@ def clamp_thinking_level(model_id: str, desired: ThinkingLevel | None) -> Thinki
     if desired in spec.allowed_thinking_levels:
         return desired
 
-    # Rabaisse progressivement au niveau supérieur supporté
+    # Step down progressively to the highest supported level
     desired_idx = _THINKING_ORDER.index(desired)
     for idx in range(desired_idx, -1, -1):
         candidate = _THINKING_ORDER[idx]
@@ -167,7 +167,7 @@ def clamp_thinking_level(model_id: str, desired: ThinkingLevel | None) -> Thinki
 
 
 def elevate_thinking_level(base: ThinkingLevel, minimum: ThinkingLevel = "high") -> ThinkingLevel:
-    """Garantit au moins le niveau minimum (ex. 'high' pour hypothèses/arbitrages)."""
+    """Ensure at least the minimum thinking level (e.g. 'high' for hypotheses/arbitration)."""
     return base if _THINKING_ORDER.index(base) >= _THINKING_ORDER.index(minimum) else minimum
 
 
@@ -175,7 +175,7 @@ def build_models_response(
     settings: Settings,
     extra_openrouter_models: list[ModelInfo] | None = None,
 ) -> ModelsResponse:
-    """Construit la charge utile de GET /api/models avec le statut actif courant (Gemini + OpenRouter)."""
+    """Build the GET /api/models payload with current active status (Gemini + OpenRouter)."""
     defaults = settings.resolve_model_config()
     active_ids = {defaults.reasoning_model, defaults.fast_model, defaults.fallback_model}
 
@@ -184,7 +184,7 @@ def build_models_response(
     source_models: list[ModelInfo] = list(GEMINI_PREDEFINED_MODELS)
     if extra_openrouter_models:
         source_models.extend(extra_openrouter_models)
-        # S'assure que nos sélections curatées clés restent présentes si le live n'en retourne qu'une partie
+        # Ensure our key curated selections remain present if live discovery only returns a subset
         source_models.extend(CURATED_OPENROUTER_VISION_MODELS)
     else:
         source_models.extend(CURATED_OPENROUTER_VISION_MODELS)

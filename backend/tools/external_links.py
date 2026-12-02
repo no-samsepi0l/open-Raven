@@ -1,4 +1,4 @@
-"""Générateur de liens de vérification manuelle (Google Maps/SV, OSM, Panoramax, Mapillary)."""
+"""Generator for manual verification links (Google Maps/SV, OSM, Panoramax, Mapillary)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ def build_verification_links(
     lng: float,
     heading_deg: float | None = None,
 ) -> VerificationLinks:
-    """Génère les 5 liens directs de vérification géospatiale pour un point (lat, lng)."""
+    """Generate the 5 direct geospatial verification links for a (lat, lng) coordinate."""
     lat_s = f"{lat:.6f}"
     lng_s = f"{lng:.6f}"
     heading_param = f"&heading={heading_deg:.1f}" if heading_deg is not None else ""

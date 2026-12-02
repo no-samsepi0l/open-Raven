@@ -1,4 +1,4 @@
-"""Stockage en mémoire des sessions d'enquête, proxy sécurisé d'images et nettoyage TTL."""
+"""In-memory investigation session store, secure image proxy, and TTL cleanup."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ _SESSIONS_BASE_DIR = Path(tempfile.gettempdir()) / "open_raven_sessions"
 
 @dataclass
 class InvestigationSession:
-    """Conteneur interne d'une enquête active ou terminée."""
+    """Internal container for an active or completed investigation."""
 
     state: InvestigationState
     event_bus: InvestigationEventBus
@@ -51,7 +51,7 @@ class InvestigationSession:
 
 
 class SessionStore:
-    """Gestionnaire de sessions avec proxy sécurisé par ID interne et purge automatique par TTL."""
+    """Session manager with internal-ID secure photo proxy and automatic TTL purging."""
 
     def __init__(self, ttl_seconds: int = 3600) -> None:
         self._ttl_seconds = ttl_seconds
@@ -60,12 +60,12 @@ class SessionStore:
         _SESSIONS_BASE_DIR.mkdir(parents=True, exist_ok=True)
 
     def start_background_cleanup(self) -> None:
-        """Démarre la tâche périodique de purge TTL des fichiers temporaires."""
+        """Start the periodic TTL cleanup task for temporary files."""
         if self._cleanup_task is None or self._cleanup_task.done():
             self._cleanup_task = asyncio.create_task(self._cleanup_loop(), name="session-ttl-cleanup")
 
     async def stop_background_cleanup(self) -> None:
-        """Arrête proprement la boucle de purge et annule les enquêtes en cours."""
+        """Cleanly stop the cleanup loop and cancel running investigations."""
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
             try:
@@ -75,7 +75,7 @@ class SessionStore:
             self._cleanup_task = None
 
         for inv_id in list(self._sessions.keys()):
-            await self.cancel(inv_id, reason="Arrêt du serveur")
+            await self.cancel(inv_id, reason="Server shutdown")
 
     async def _cleanup_loop(self) -> None:
         while True:
@@ -92,7 +92,7 @@ class SessionStore:
         original_media_type: str,
         gemini_jpeg_bytes: bytes,
     ) -> InvestigationSession:
-        """Crée une nouvelle session, persiste l'originale transposée et la copie Gemini (<=2048px)."""
+        """Create a new session, persisting the transposed original and the Gemini copy (<=2048px)."""
         self.cleanup_expired()
         investigation_id = uuid.uuid4().hex[:16]
         temp_dir = _SESSIONS_BASE_DIR / investigation_id
@@ -138,12 +138,12 @@ class SessionStore:
         image_bytes: bytes,
         media_type: str = "image/jpeg",
     ) -> str:
-        """Enregistre une photo street-level en cache local et retourne son URL proxy sécurisée."""
+        """Cache a street-level photo locally and return its secure proxy URL."""
         session = self._sessions.get(investigation_id)
         if session is None:
-            raise KeyError(f"Enquête introuvable : {investigation_id}")
+            raise KeyError(f"Investigation not found: {investigation_id}")
         if not _VALID_PHOTO_ID.match(photo_id):
-            raise ValueError(f"Identifiant photo interne invalide : {photo_id}")
+            raise ValueError(f"Invalid internal photo ID: {photo_id}")
 
         ext = "png" if "png" in media_type else ("webp" if "webp" in media_type else "jpg")
         dest = session.temp_dir / "photos" / f"{photo_id}.{ext}"
@@ -153,7 +153,7 @@ class SessionStore:
         return f"/api/investigations/{investigation_id}/photos/{photo_id}"
 
     def resolve_photo(self, investigation_id: str, photo_id: str) -> tuple[Path, str] | None:
-        """Résout un identifiant photo interne sans jamais accepter d'URL ou de chemin arbitraire."""
+        """Resolve an internal photo ID without ever accepting an arbitrary URL or path."""
         if not _VALID_PHOTO_ID.match(photo_id):
             return None
         session = self.get(investigation_id)
@@ -178,10 +178,10 @@ class SessionStore:
         gemini_jpeg_bytes: bytes,
         exif: ExifMetadata | None = None,
     ) -> AdditionalPhotoItem:
-        """Enregistre une photo supplémentaire normalisée (proxy sécurisé + copie Gemini <=2048px)."""
+        """Store a normalized additional photo (secure proxy + <=2048px Gemini copy)."""
         session = self._sessions.get(investigation_id)
         if session is None:
-            raise KeyError(f"Enquête introuvable : {investigation_id}")
+            raise KeyError(f"Investigation not found: {investigation_id}")
 
         photo_id = f"extra_{uuid.uuid4().hex[:8]}"
         proxy_url = self.register_photo(
@@ -247,8 +247,8 @@ class SessionStore:
                 loaded.append((item, gpath.read_bytes()))
         return loaded
 
-    async def cancel(self, investigation_id: str, reason: str = "Annulée par l'utilisateur") -> bool:
-        """Annule immédiatement la tâche asyncio d'une enquête en cours pour préserver le quota."""
+    async def cancel(self, investigation_id: str, reason: str = "Cancelled by user") -> bool:
+        """Immediately cancel the asyncio task of an active investigation to preserve quota."""
         session = self._sessions.get(investigation_id)
         if session is None:
             return False
@@ -274,7 +274,7 @@ class SessionStore:
         return True
 
     def cleanup_expired(self) -> int:
-        """Supprime les sessions expirées et purge leurs répertoires temporaires."""
+        """Delete expired sessions and purge their temporary directories."""
         now = time.monotonic()
         expired_ids = [
             inv_id

@@ -1,4 +1,4 @@
-"""Rate-limiter RPM par fenêtre glissante et Circuit-Breaker par modèle."""
+"""Sliding-window RPM rate limiter and per-model circuit breaker."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 
 class SlidingWindowRateLimiter:
-    """Limite le nombre d'appels API par minute (RPM) de manière asynchrone et annulable."""
+    """Asynchronously and cancellably limits API requests per minute (RPM)."""
 
     def __init__(
         self,
@@ -24,7 +24,7 @@ class SlidingWindowRateLimiter:
         self._lock = asyncio.Lock()
 
     async def acquire(self) -> float:
-        """Attend si nécessaire avant d'autoriser une requête ; évite les rafales (bursts) sous la seconde."""
+        """Wait if needed before permitting a request; prevents sub-second bursts."""
         total_waited = 0.0
         while True:
             async with self._lock:
@@ -59,7 +59,7 @@ class _CircuitState:
 
 
 class ModelCircuitBreaker:
-    """Écarte temporairement un modèle dont le quota journalier ou RPM persistant est épuisé."""
+    """Temporarily sidelines a model whose daily quota or sustained RPM limit is exhausted."""
 
     def __init__(self) -> None:
         self._states: dict[str, _CircuitState] = {}

@@ -1,5 +1,5 @@
 /**
- * Configuration centralisée Frontend (prête pour empaquetage Desktop Tauri/Electron + sidecar Python).
+ * Centralized frontend configuration (ready for Tauri/Electron desktop packaging + Python sidecar).
  */
 
 export const API_BASE_URL: string = (

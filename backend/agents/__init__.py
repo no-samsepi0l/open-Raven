@@ -1,4 +1,4 @@
-"""Agents spécialisés Open-Raven (Machine à états asynchrone Python pur)."""
+"""Specialized Open-Raven agents (pure Python async state machine)."""
 
 from backend.agents.base import AgentContext, BaseAgent, ToolBundle
 from backend.agents.forensic_extractor import ForensicExtractorAgent

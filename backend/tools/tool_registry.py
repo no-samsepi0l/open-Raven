@@ -1,16 +1,20 @@
-"""Fabrique du ToolBundle OSINT/OSM (ddgs, Wikipedia/Wikidata, Nominatim/Photon, Overpass QL) pour Gemini."""
+"""Factory for the OSINT/OSM ToolBundle (ddgs, Wikipedia/Wikidata, Nominatim/Photon, Overpass QL) for Gemini."""
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any
 
 from google.genai import types
+from pydantic import BaseModel, Field
 
 from backend.agents.base import AgentContext, ToolBundle
 from backend.core.config import Settings, get_settings
 from backend.schemas.investigation import OverpassQueryRecord, WebSearchRecord
 from backend.tools.dem_horizon import match_horizon_on_dem
+from backend.tools.image_utils import crop_bbox_for_zoom
+from backend.tools.local_ocr import extract_ocr_from_image_async, is_local_ocr_available
 from backend.tools.osm_geometry_matcher import search_osm_road_geometry
 from backend.tools.osm_geospatial import (
     build_bellingcat_proximity_ql,
@@ -31,28 +35,36 @@ from backend.tools.web_search import (
 MAX_WEB_SEARCHES_PER_CYCLE = 6
 
 
+class _RawZoomInspectionOutput(BaseModel):
+    exact_ocr_texts: list[str] = Field(default_factory=list)
+    visual_details: str = ""
+    symbols_or_markings: list[str] = Field(default_factory=list)
+    geographic_hints: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+
+
 def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
-    """Construit les déclarations d'outils Gemini + handlers asynchrones réels (0 €)."""
+    """Builds Gemini tool declarations and real async handlers ($0 free tier)."""
     cfg = settings or get_settings()
 
     declarations = [
         types.FunctionDeclaration(
             name="web_search",
             description=(
-                "Effectue une recherche Web gratuite via DuckDuckGo (ddgs) pour identifier une enseigne, "
-                "un commerce, un texte OCR, un numéro de voirie, un téléphone ou un repère urbain afin de trouver "
-                "l'adresse exacte (quartier, rue, numéro)."
+                "Performs a free web search via DuckDuckGo (ddgs) to identify a storefront, "
+                "business, OCR text, street number, phone number, or urban landmark and locate "
+                "the exact address (district, street, house number)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "query": types.Schema(
                         type=types.Type.STRING,
-                        description="Requête de recherche ciblée (ex. '\"GYD sport\" Roma 45' ou '\"PALLOTTO\" Roma').",
+                        description="Targeted search query (e.g. '\"GYD sport\" Roma 45' or '\"PALLOTTO\" Roma').",
                     ),
                     "region": types.Schema(
                         type=types.Type.STRING,
-                        description="Code région optionnel (ex. 'it-it', 'fr-fr', 'wt-wt'). Défaut: 'wt-wt'.",
+                        description="Optional region code (e.g. 'it-it', 'fr-fr', 'wt-wt'). Default: 'wt-wt'.",
                     ),
                 },
                 required=["query"],
@@ -61,16 +73,16 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="wiki_lookup",
             description=(
-                "Interroge gratuitement Wikipedia et Wikidata pour identifier un monument, une place, "
-                "une gare, une église ou un quartier connu et récupérer ses coordonnées GPS officielles."
+                "Queries Wikipedia and Wikidata for free to identify a landmark, square, "
+                "train station, church, or known district and retrieve its official GPS coordinates."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "query": types.Schema(type=types.Type.STRING, description="Nom du lieu, monument ou entité."),
+                    "query": types.Schema(type=types.Type.STRING, description="Name of the place, landmark, or entity."),
                     "lang": types.Schema(
                         type=types.Type.STRING,
-                        description="Code langue ISO 639-1 (ex. 'fr', 'en', 'it', 'de'). Défaut: 'en'.",
+                        description="ISO 639-1 language code (e.g. 'en', 'fr', 'it', 'de'). Default: 'en'.",
                     ),
                 },
                 required=["query"],
@@ -79,20 +91,20 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="geocode_place",
             description=(
-                "Géocode une adresse, une rue, un carrefour, un commerce ou un quartier via OpenStreetMap "
-                "(Nominatim avec fallback Photon) pour obtenir des coordonnées exactes (lat, lng) et le détail "
-                "d'adresse (quartier, rue, numéro)."
+                "Geocodes an address, street, intersection, business, or neighborhood via OpenStreetMap "
+                "(Nominatim with Photon fallback) to retrieve exact coordinates (lat, lng) and structured "
+                "address details (district, street, house number)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "query": types.Schema(
                         type=types.Type.STRING,
-                        description="Adresse complète ou lieu précis (ex. 'Via ..., 45, Roma, Italia').",
+                        description="Full address or specific place (e.g. 'Via ..., 45, Roma, Italia').",
                     ),
                     "country_code": types.Schema(
                         type=types.Type.STRING,
-                        description="Code pays ISO2 optionnel (ex. 'it', 'fr', 'de').",
+                        description="Optional ISO2 country code (e.g. 'it', 'fr', 'de').",
                     ),
                 },
                 required=["query"],
@@ -101,21 +113,21 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="run_overpass_ql",
             description=(
-                "Exécute une requête Overpass QL sur OpenStreetMap lorsque plusieurs contraintes spatiales "
-                "coexistent (ex. magasin de sport + numéro 45, ou pharmacie + arrêt de tram dans un rayon de 100 m). "
-                "OBLIGATOIRE : doit inclure `[out:json][timeout:15];`, une `bbox` réduite (<=0.5°) ou `(around:R,lat,lng)` "
-                "avec R<=5000, et se terminer strictement par `out center 25;`."
+                "Executes an Overpass QL query on OpenStreetMap when multiple spatial constraints "
+                "coexist (e.g. sports shop + house number 45, or pharmacy + tram stop within a 100 m radius). "
+                "REQUIRED: must include `[out:json][timeout:15];`, a small `bbox` (<=0.5°) or `(around:R,lat,lng)` "
+                "with R<=5000, and end strictly with `out center 25;`."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "purpose": types.Schema(
                         type=types.Type.STRING,
-                        description="Objectif court en français de cette requête spatiale.",
+                        description="Short description of the goal of this spatial query.",
                     ),
                     "query_ql": types.Schema(
                         type=types.Type.STRING,
-                        description="Requête Overpass QL complète respectant [out:json][timeout:15]; ... out center 25;",
+                        description="Complete Overpass QL query conforming to [out:json][timeout:15]; ... out center 25;",
                     ),
                 },
                 required=["purpose", "query_ql"],
@@ -124,33 +136,33 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="osm_proximity_search",
             description=(
-                "Outil combinatoire inspiré de Bellingcat OSM Search : trouve dans OpenStreetMap les lieux exacts "
-                "où un critère principal (ex. 'addr:housenumber=45' ou 'shop=sports') coexiste à proximité immédiate "
-                "(ex. <= 90 m) d'un ou plusieurs autres éléments (ex. ['amenity=cafe', 'highway=residential']). "
-                "Zéro erreur de syntaxe Overpass."
+                "Combinatorial tool inspired by Bellingcat OSM Search: finds exact locations in OpenStreetMap "
+                "where a primary criterion (e.g. 'addr:housenumber=45' or 'shop=sports') coexists in close proximity "
+                "(e.g. <= 90 m) to one or more other features (e.g. ['amenity=cafe', 'highway=residential']). "
+                "Zero Overpass syntax errors."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "purpose": types.Schema(type=types.Type.STRING, description="Objectif de cette intersection OSM."),
-                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude du centre de recherche."),
-                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude du centre de recherche."),
+                    "purpose": types.Schema(type=types.Type.STRING, description="Goal of this OSM spatial intersection."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Search center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Search center longitude."),
                     "search_radius_m": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Rayon global autour du centre en mètres (100 à 5000).",
+                        description="Overall search radius around center in meters (100 to 5000).",
                     ),
                     "primary_tag": types.Schema(
                         type=types.Type.STRING,
-                        description="Tag OSM principal (ex. 'addr:housenumber=45', 'shop=sports', 'name~GYD').",
+                        description="Primary OSM tag (e.g. 'addr:housenumber=45', 'shop=sports', 'name~GYD').",
                     ),
                     "nearby_tags": types.Schema(
                         type=types.Type.ARRAY,
                         items=types.Schema(type=types.Type.STRING),
-                        description="Jusqu'à 3 tags OSM voisins requis à proximité (ex. ['shop', 'highway=residential']).",
+                        description="Up to 3 nearby OSM tags required in proximity (e.g. ['shop', 'highway=residential']).",
                     ),
                     "proximity_m": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Distance maximale en mètres entre les éléments (défaut 90).",
+                        description="Maximum distance in meters between features (default 90).",
                     ),
                 },
                 required=["purpose", "center_lat", "center_lng", "search_radius_m", "primary_tag"],
@@ -159,15 +171,15 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="wikidata_spatial_search",
             description=(
-                "Interroge le graphe géospatial Wikidata SPARQL (wikibase:around) pour lister monuments, places, "
-                "gares, stations de métro, églises et bâtiments notables dans un rayon donné autour de (lat, lng)."
+                "Queries the Wikidata SPARQL geospatial graph (wikibase:around) to list monuments, squares, "
+                "train stations, metro stops, churches, and notable buildings within a given radius around (lat, lng)."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "lat": types.Schema(type=types.Type.NUMBER, description="Latitude."),
                     "lng": types.Schema(type=types.Type.NUMBER, description="Longitude."),
-                    "radius_km": types.Schema(type=types.Type.NUMBER, description="Rayon en km (0.2 à 10.0)."),
+                    "radius_km": types.Schema(type=types.Type.NUMBER, description="Radius in km (0.2 to 10.0)."),
                 },
                 required=["lat", "lng"],
             ),
@@ -175,9 +187,9 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="reverse_image_search",
             description=(
-                "Recherche d'image inversée critique (Google Images/Lens si clé SerpApi + Wikimedia Commons + DuckDuckGo Images) "
-                "avec vérification visuelle multimodale stricte : NE VALIDE UN RÉSULTAT QUE SI L'IDENTITÉ PHYSIQUE EXACTE DU BÂTIMENT "
-                "OU DU LIEU EST >= 95 %. En dessous de 95 %, l'outil rejette automatiquement les faux sosies."
+                "Critical reverse image search (Google Images/Lens if a SerpApi key is set + Wikimedia Commons + DuckDuckGo Images) "
+                "with strict multimodal visual verification: ONLY ACCEPTS A RESULT IF THE EXACT PHYSICAL IDENTITY OF THE BUILDING "
+                "OR PLACE IS >= 95%. Below 95%, the tool automatically rejects lookalikes."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -185,14 +197,14 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "visual_query": types.Schema(
                         type=types.Type.STRING,
                         description=(
-                            "Description visuelle/OCR précise du bâtiment, église, château, monument, devanture ou relief distinctif "
-                            "à rechercher par correspondance d'image."
+                            "Precise visual/OCR description of the distinctive building, church, castle, monument, storefront, or terrain feature "
+                            "to search by image match."
                         ),
                     ),
                     "crop_bbox": types.Schema(
                         type=types.Type.ARRAY,
                         items=types.Schema(type=types.Type.INTEGER),
-                        description="Optionnel : bounding box [ymin, xmin, ymax, xmax] sur [0, 1000] isolant le bâtiment/monument cible.",
+                        description="Optional: bounding box [ymin, xmin, ymax, xmax] on [0, 1000] isolating the target building/landmark.",
                     ),
                 },
                 required=["visual_query"],
@@ -201,26 +213,26 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="osm_village_topology_search",
             description=(
-                "Trouve les villages, bourgs ou petites communes exactes dans la zone d'intersection des indices "
-                "en croisant le type de localité ('village', 'town', 'hamlet' ou route 'ref~D 12') avec les éléments "
-                "topologiques visibles autour (ex. ['amenity=place_of_worship', 'waterway', 'railway', 'junction=roundabout']). "
-                "Idéal pour ne jamais se tromper de village sur Street View / Geotastic."
+                "Finds exact villages, towns, or small municipalities inside the clue convergence zone "
+                "by intersecting locality type ('village', 'town', 'hamlet', or road 'ref~D 12') with visible "
+                "surrounding topological features (e.g. ['amenity=place_of_worship', 'waterway', 'railway', 'junction=roundabout']). "
+                "Ideal for never picking the wrong village on Street View / Geotastic."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "purpose": types.Schema(type=types.Type.STRING, description="Objectif de la recherche de village/topologie."),
-                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude du centre de convergence."),
-                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude du centre de convergence."),
-                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Rayon en mètres (500 à 5000)."),
+                    "purpose": types.Schema(type=types.Type.STRING, description="Goal of the village/topology search."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Convergence center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Convergence center longitude."),
+                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Radius in meters (500 to 5000)."),
                     "place_or_road_tag": types.Schema(
                         type=types.Type.STRING,
-                        description="Ex. 'village', 'hamlet', 'town', ou tag routier 'ref~SP 14'.",
+                        description="E.g. 'village', 'hamlet', 'town', or road tag 'ref~SP 14'.",
                     ),
                     "nearby_features": types.Schema(
                         type=types.Type.ARRAY,
                         items=types.Schema(type=types.Type.STRING),
-                        description="Éléments proches requis (ex. ['amenity=place_of_worship', 'waterway=river']).",
+                        description="Required nearby features (e.g. ['amenity=place_of_worship', 'waterway=river']).",
                     ),
                 },
                 required=["purpose", "center_lat", "center_lng", "place_or_road_tag"],
@@ -229,33 +241,33 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="osm_road_geometry_search",
             description=(
-                "Matcher géométrique vectoriel sur les polylignes routières OpenStreetMap : trouve les tronçons exacts "
-                "dont l'orientation boussole (`road_azimuth_deg` en degrés 0..360), le sens du virage au fond "
-                "(`curve_direction`: 'straight', 'left', 'right', 'any') et la présence éventuelle d'un carrefour "
-                "reproduisent la géométrie vue sur la photo."
+                "Vector geometric matcher on OpenStreetMap road polylines: finds exact stretches "
+                "whose compass heading (`road_azimuth_deg` in degrees 0..360), curve direction ahead "
+                "(`curve_direction`: 'straight', 'left', 'right', 'any'), and optional junction ahead "
+                "reproduce the road geometry visible in the photo."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "purpose": types.Schema(type=types.Type.STRING, description="Objectif de la recherche géométrique."),
-                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude du centre."),
-                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude du centre."),
-                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Rayon en mètres (300 à 5000)."),
+                    "purpose": types.Schema(type=types.Type.STRING, description="Goal of the geometric road search."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Center longitude."),
+                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Radius in meters (300 to 5000)."),
                     "road_azimuth_deg": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Azimut boussole de la route devant la caméra (0=Nord, 90=Est, 180=Sud, 270=Ouest).",
+                        description="Compass azimuth of the road ahead of the camera (0=North, 90=East, 180=South, 270=West).",
                     ),
                     "curve_direction": types.Schema(
                         type=types.Type.STRING,
-                        description="Sens du virage visible au loin : 'straight', 'left', 'right' ou 'any'.",
+                        description="Direction of the curve visible ahead: 'straight', 'left', 'right', or 'any'.",
                     ),
                     "highway_filter": types.Schema(
                         type=types.Type.STRING,
-                        description="Classes OSM séparées par '|' (ex. 'secondary|tertiary|unclassified').",
+                        description="Pipe-separated OSM highway classes (e.g. 'secondary|tertiary|unclassified').",
                     ),
                     "require_junction_ahead": types.Schema(
                         type=types.Type.BOOLEAN,
-                        description="True si un carrefour ou rond-point est visible devant la caméra.",
+                        description="True if an intersection or roundabout is visible ahead of the camera.",
                     ),
                 },
                 required=["purpose", "center_lat", "center_lng", "road_azimuth_deg"],
@@ -264,28 +276,28 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="dem_horizon_search",
             description=(
-                "Triangulation d'horizon 3D par lancer de rayons sur Modèle Numérique de Terrain (tuiles AWS Terrarium 0 €) : "
-                "compare la hauteur angulaire (`observed_max_angle_deg`) et la forme de la ligne de crête/montagne "
+                "3D horizon triangulation via raycasting on a Digital Elevation Model (free AWS Terrarium tiles): "
+                "compares the angular elevation (`observed_max_angle_deg`) and silhouette shape of the ridge/mountain line "
                 "(`observed_shape`: 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall') "
-                "selon la direction de visée `viewing_azimuth_deg` pour localiser la vallée ou le piémont exact."
+                "along `viewing_azimuth_deg` to pinpoint the exact valley or foothill."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude centrale."),
-                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude centrale."),
-                    "search_radius_km": types.Schema(type=types.Type.NUMBER, description="Rayon d'analyse en km (2 à 20)."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Center longitude."),
+                    "search_radius_km": types.Schema(type=types.Type.NUMBER, description="Analysis radius in km (2 to 20)."),
                     "viewing_azimuth_deg": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Direction boussole vers laquelle l'horizon est observé (0..360).",
+                        description="Compass direction toward which the horizon is viewed (0..360).",
                     ),
                     "observed_max_angle_deg": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Angle vertical estimé du relief au-dessus de l'horizontale en degrés (ex. 0.5 plat, 5 collines, 14 montagne).",
+                        description="Estimated vertical angle of the terrain above horizontal in degrees (e.g. 0.5 flat, 5 hills, 14 mountains).",
                     ),
                     "observed_shape": types.Schema(
                         type=types.Type.STRING,
-                        description="Forme de la silhouette : 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall'.",
+                        description="Silhouette shape: 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall'.",
                     ),
                 },
                 required=["center_lat", "center_lng", "viewing_azimuth_deg", "observed_max_angle_deg"],
@@ -294,20 +306,52 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         types.FunctionDeclaration(
             name="osm_regional_brand_search",
             description=(
-                "Énumère TOUTES les succursales d'une enseigne / franchise commerciale (ex. 'TK Laser') à travers "
-                "toute une macro-région (jusqu'à 550 km autour du centre de convergence, incluant toutes les villes "
-                "moyennes et secondaires comme Ternopil, Ivano-Frankivsk, Rivne, etc.) pour ne jamais être piégé par "
-                "le biais SEO des seules capitales."
+                "Enumerates ALL branches of a retail chain / franchise (e.g. 'TK Laser') across "
+                "an entire macro-region (up to 550 km around the convergence center, covering all mid-sized "
+                "and secondary cities such as Ternopil, Ivano-Frankivsk, Rivne, etc.) so you are never trapped by "
+                "capital-city SEO bias."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "brand_name": types.Schema(type=types.Type.STRING, description="Nom exact de l'enseigne (ex. 'TK Laser')."),
-                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Latitude centrale de la région."),
-                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Longitude centrale de la région."),
-                    "span_deg": types.Schema(type=types.Type.NUMBER, description="Largeur régionale en degrés (2.0 à 6.0)."),
+                    "brand_name": types.Schema(type=types.Type.STRING, description="Exact brand/chain name (e.g. 'TK Laser')."),
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Region center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Region center longitude."),
+                    "span_deg": types.Schema(type=types.Type.NUMBER, description="Regional span in degrees (2.0 to 6.0)."),
                 },
                 required=["brand_name", "center_lat", "center_lng"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="zoom_inspect_image",
+            description=(
+                "High-resolution active zoom (DeepEyes / GeoVista method): crops a specific "
+                "`bbox` ([ymin, xmin, ymax, xmax] on [0..1000]) from the ORIGINAL full-resolution photo, "
+                "upscales it (with optional horizontal mirror for shop-window reflections and contrast boost), "
+                "and reads license plates, signs, street numbers, bollards, utility poles, or blurry storefronts in detail."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "bbox": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.INTEGER),
+                        description="Normalized [ymin, xmin, ymax, xmax] box on [0..1000].",
+                    ),
+                    "focus_question": types.Schema(
+                        type=types.Type.STRING,
+                        description="What to read or verify in this zoom crop (e.g. 'Read the phone prefix and name on the plaque').",
+                    ),
+                    "flip_horizontal": types.Schema(
+                        type=types.Type.BOOLEAN,
+                        description="True to un-mirror text reflected in a shop window or rearview mirror.",
+                    ),
+                    "enhance_contrast": types.Schema(
+                        type=types.Type.BOOLEAN,
+                        description="True to enhance contrast and sharpness on distant or dark text.",
+                    ),
+                },
+                required=["bbox", "focus_question"],
             ),
         ),
     ]
@@ -317,7 +361,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         region = str(args.get("region") or "wt-wt").strip()
         norm_key = " ".join(query.lower().split())
         if not norm_key:
-            return {"query": query, "result_count": 0, "results": [], "error": "Requête vide."}
+            return {"query": query, "result_count": 0, "results": [], "error": "Empty query."}
 
         if norm_key in ctx.executed_web_queries:
             return {
@@ -325,7 +369,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                 "skipped": True,
                 "result_count": 0,
                 "results": [],
-                "message": "Requête déjà exécutée précédemment — essaie une autre piste ou un autre outil (geocode_place / run_overpass_ql).",
+                "message": "Query already executed earlier — try another lead or tool (geocode_place / run_overpass_ql).",
             }
 
         cycle = ctx.state.current_cycle
@@ -337,8 +381,8 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                 "result_count": 0,
                 "results": [],
                 "message": (
-                    f"Budget de {MAX_WEB_SEARCHES_PER_CYCLE} recherches web atteint pour le cycle {cycle}. "
-                    "Passe immédiatement à geocode_place, run_overpass_ql (filtre addr:housenumber dans le quartier) ou à la synthèse."
+                    f"Budget of {MAX_WEB_SEARCHES_PER_CYCLE} web searches reached for cycle {cycle}. "
+                    "Switch immediately to geocode_place, run_overpass_ql (filter addr:housenumber in the district), or synthesis."
                 ),
             }
 
@@ -407,7 +451,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         }
 
     async def _handle_overpass_ql(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
-        purpose = str(args.get("purpose") or "Requête spatiale OSM").strip()
+        purpose = str(args.get("purpose") or "OSM spatial query").strip()
         query_ql = str(args.get("query_ql") or "").strip()
         outcome = await execute_overpass_ql(query_ql, user_agent=cfg.http_user_agent)
 
@@ -428,7 +472,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         return outcome
 
     async def _handle_osm_proximity(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
-        purpose = str(args.get("purpose") or "Intersection Bellingcat OSM").strip()
+        purpose = str(args.get("purpose") or "Bellingcat OSM intersection").strip()
         try:
             ql = build_bellingcat_proximity_ql(
                 center_lat=float(args["center_lat"]),
@@ -482,10 +526,20 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
 
         solar_info = None
         if ctx.state.exif and ctx.state.exif.datetime_original:
-            dt = parse_exif_datetime(ctx.state.exif.datetime_original)
+            raw_tags = ctx.state.exif.raw_tags or {}
+            offset_str = (
+                raw_tags.get("EXIF OffsetTimeOriginal")
+                or raw_tags.get("EXIF OffsetTime")
+                or raw_tags.get("EXIF OffsetTimeDigitized")
+            )
+            dt = parse_exif_datetime(ctx.state.exif.datetime_original, offset_str=offset_str)
             if dt:
-                az, el = compute_solar_position(lat, lng, dt)
-                solar_info = {"sun_azimuth_deg": az, "sun_elevation_deg": el}
+                az, el = compute_solar_position(lat, lng, dt, assume_local_solar_tz=True)
+                solar_info = {
+                    "sun_azimuth_deg": az,
+                    "sun_elevation_deg": el,
+                    "timezone_source": "exif_offset" if dt.tzinfo is not None else "estimated_local_longitude",
+                }
         return {"count": len(items), "places": items, "solar_check": solar_info}
 
     async def _handle_reverse_image(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
@@ -507,7 +561,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         snippets = (
             [
                 {
-                    "title": f"[VALIDÉ {m['identity_score']}%] {m['title']}",
+                    "title": f"[VERIFIED {m['identity_score']}%] {m['title']}",
                     "url": str(m.get("url") or ""),
                     "snippet": str(m.get("justification") or ""),
                 }
@@ -516,7 +570,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             if outcome.get("accepted")
             else [
                 {
-                    "title": f"[REJETÉ < 95% (max {outcome.get('best_rejected_score', 0)}%)] Sosies écartés",
+                    "title": f"[REJECTED < 95% (max {outcome.get('best_rejected_score', 0)}%)] Lookalikes discarded",
                     "url": "",
                     "snippet": str(outcome.get("message") or ""),
                 }
@@ -536,7 +590,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         return outcome
 
     async def _handle_village_topology(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
-        purpose = str(args.get("purpose") or "Topologie village/route OSM").strip()
+        purpose = str(args.get("purpose") or "OSM village/road topology").strip()
         try:
             ql = build_village_or_road_topology_ql(
                 center_lat=float(args["center_lat"]),
@@ -566,7 +620,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         return outcome
 
     async def _handle_road_geometry(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
-        purpose = str(args.get("purpose") or "Matcher géométrique route OSM").strip()
+        purpose = str(args.get("purpose") or "OSM road geometry matcher").strip()
         curve_raw = str(args.get("curve_direction") or "any").strip().lower()
         curve_dir = curve_raw if curve_raw in ("straight", "left", "right", "any") else "any"
         outcome = await search_osm_road_geometry(
@@ -582,7 +636,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         record = OverpassQueryRecord(
             id=f"ovp_{uuid.uuid4().hex[:8]}",
             cycle=ctx.state.current_cycle,
-            purpose=f"[Géométrie Route] {purpose}",
+            purpose=f"[Road Geometry] {purpose}",
             query_ql=str(outcome.get("query_ql") or ""),
             endpoint_used=str(outcome.get("endpoint_used") or ""),
             validated=bool(outcome.get("validated", True)),
@@ -618,11 +672,11 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         best_locs = outcome.get("best_locations") or []
         snippets = [
             {
-                "title": f"Score Horizon {loc['dem_horizon_score']}% · ({loc['lat']}, {loc['lng']})",
+                "title": f"Horizon Score {loc['dem_horizon_score']}% · ({loc['lat']}, {loc['lng']})",
                 "url": "",
                 "snippet": (
-                    f"Alt. obs {loc['observer_elevation_m']}m | crête max {loc['max_elevation_angle_deg']}° "
-                    f"({loc['profile_shape']}) à {loc['ridge_distance_km']} km"
+                    f"Obs. elev. {loc['observer_elevation_m']}m | max ridge {loc['max_elevation_angle_deg']}° "
+                    f"({loc['profile_shape']}) at {loc['ridge_distance_km']} km"
                 ),
             }
             for loc in best_locs[:4]
@@ -632,8 +686,8 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             cycle=ctx.state.current_cycle,
             source="dem_horizon",
             query=(
-                f"MNT 3D cap {float(args['viewing_azimuth_deg']):.0f}° · "
-                f"crête ~{float(args['observed_max_angle_deg']):.1f}° ({shape})"
+                f"3D DEM heading {float(args['viewing_azimuth_deg']):.0f}° · "
+                f"ridge ~{float(args['observed_max_angle_deg']):.1f}° ({shape})"
             ),
             result_count=len(best_locs),
             snippets=snippets,
@@ -655,7 +709,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         record = OverpassQueryRecord(
             id=f"ovp_{uuid.uuid4().hex[:8]}",
             cycle=ctx.state.current_cycle,
-            purpose=f"[Succursales Régionales] {brand}",
+            purpose=f"[Regional Branches] {brand}",
             query_ql=str(outcome.get("query_ql") or ""),
             endpoint_used=str(outcome.get("endpoint_used") or ""),
             validated=bool(outcome.get("validated", True)),
@@ -667,6 +721,142 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         ctx.state.overpass_queries.append(record)
         ctx.emit("overpass_query", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
         return outcome
+
+    async def _handle_zoom_inspect(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        t0 = time.monotonic()
+        raw_bbox = args.get("bbox")
+        if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
+            return {"zoomed": False, "error": "Invalid bbox: provide [ymin, xmin, ymax, xmax] on [0..1000]."}
+        try:
+            bbox_tuple = (int(raw_bbox[0]), int(raw_bbox[1]), int(raw_bbox[2]), int(raw_bbox[3]))
+        except Exception:
+            return {"zoomed": False, "error": "Non-integer bbox coordinates."}
+
+        focus_q = str(args.get("focus_question") or "Read all visible OCR text, plates, signs, or micro-clues.").strip()
+        flip_h = bool(args.get("flip_horizontal", False))
+        enhance = bool(args.get("enhance_contrast", True))
+        src_bytes = ctx.full_res_image_bytes or ctx.gemini_image_bytes
+        crop_bytes = crop_bbox_for_zoom(
+            src_bytes,
+            bbox_tuple,
+            flip_horizontal=flip_h,
+            enhance_contrast=enhance,
+            max_size=960,
+        )
+        if not crop_bytes:
+            return {"zoomed": False, "error": "Unable to crop this region."}
+
+        # Local optical OCR via RapidOCR (~120 ms CPU) directly on the HD crop before VLM call
+        local_ocr_hits: list[dict[str, Any]] = []
+        if is_local_ocr_available():
+            try:
+                local_ocr_hits = await extract_ocr_from_image_async(
+                    crop_bytes,
+                    try_mirror=False,
+                    min_score=0.55,
+                    max_side=960,
+                )
+            except Exception:
+                local_ocr_hits = []
+        local_ocr_texts = [str(h["text"]).strip() for h in local_ocr_hits if str(h.get("text") or "").strip()]
+        ocr_context_line = (
+            f"Local optical OCR (RapidOCR PP-OCRv6) detected on this zoom: {', '.join(repr(t) for t in local_ocr_texts[:8])} "
+            "(confirm or correct visually).\n"
+            if local_ocr_texts
+            else ""
+        )
+
+        prompt = (
+            "HIGH-RESOLUTION ZOOM INSPECTION (native crop from original photo):\n"
+            f"Investigator question: {focus_q}\n"
+            f"Horizontal mirror already applied: {'YES' if flip_h else 'NO'}.\n"
+            f"{ocr_context_line}"
+            "STRICTLY transcribe every genuinely readable character/digit/symbol without inventing anything "
+            "(use '?' for an unreadable character), describe physical details (bollard shape, pole holes, "
+            "plate colors, logo, arrows, sign typeface), and list compatible countries/regions."
+        )
+        try:
+            parsed, used_model = await ctx.gateway.generate_structured(
+                contents=[types.Part.from_bytes(data=crop_bytes, mime_type="image/jpeg"), prompt],
+                response_schema=_RawZoomInspectionOutput,
+                config=ctx.state.config,
+                role="fast",
+                system_instruction=(
+                    "You are an ultra-precise OSINT optical reader and micro-detail inspector. "
+                    "Never guess blurry text: faithfully transcribe only what is visibly present."
+                ),
+                thinking_level="low",
+                max_output_tokens=4096,
+                api_keys=ctx.api_keys,
+                paid_api_key=ctx.paid_api_key,
+                openrouter_api_keys=ctx.openrouter_api_keys,
+                timeout_override_s=ctx.call_timeout_seconds(floor_s=8.0, ceiling_s=18.0, reserve_s=6.0),
+                deadline_monotonic=ctx.sub_deadline(18.0, reserve_s=6.0, libre_max_s=24.0),
+                on_model_switch=None,
+            )
+        except Exception as exc:
+            if local_ocr_texts:
+                # Graceful fallback: if the VLM fails but RapidOCR read crisp text, return local readings
+                if ctx.state.forensic_report is not None:
+                    for t in local_ocr_texts:
+                        if t not in ctx.state.forensic_report.ocr_strings:
+                            ctx.state.forensic_report.ocr_strings.append(t)
+                return {
+                    "zoomed": True,
+                    "bbox": list(bbox_tuple),
+                    "flip_horizontal": flip_h,
+                    "model_used": "rapidocr_local_fallback",
+                    "exact_ocr_texts": local_ocr_texts,
+                    "local_rapidocr_texts": local_ocr_texts,
+                    "visual_details": f"Local RapidOCR reading only (VLM fallback: {exc}).",
+                    "symbols_or_markings": [],
+                    "geographic_hints": [],
+                    "confidence": 0.65,
+                }
+            return {"zoomed": False, "error": f"Zoom inspection failed: {exc}"}
+
+        clean_ocr = [t.strip() for t in parsed.exact_ocr_texts if t and t.strip()]
+        for h_item in local_ocr_hits:
+            t_loc = str(h_item.get("text") or "").strip()
+            if t_loc and float(h_item.get("score") or 0.0) >= 0.75 and t_loc not in clean_ocr:
+                clean_ocr.append(t_loc)
+        if ctx.state.forensic_report is not None:
+            for t in clean_ocr:
+                if t not in ctx.state.forensic_report.ocr_strings:
+                    ctx.state.forensic_report.ocr_strings.append(t)
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        summary_snip = parsed.visual_details.strip() or ", ".join(clean_ocr[:4])
+        record = WebSearchRecord(
+            id=f"zm_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="zoom_inspect",
+            query=f"[HD Zoom {list(bbox_tuple)}{' · Mirror' if flip_h else ''}] {focus_q[:90]}",
+            result_count=len(clean_ocr) + len(parsed.symbols_or_markings),
+            snippets=[
+                {
+                    "title": f"OCR: {', '.join(clean_ocr[:4])}" if clean_ocr else "HD Visual Details",
+                    "url": "",
+                    "snippet": summary_snip[:240],
+                }
+            ],
+            duration_ms=duration_ms,
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+
+        return {
+            "zoomed": True,
+            "bbox": list(bbox_tuple),
+            "flip_horizontal": flip_h,
+            "model_used": used_model,
+            "exact_ocr_texts": clean_ocr,
+            "local_rapidocr_texts": local_ocr_texts,
+            "visual_details": parsed.visual_details.strip(),
+            "symbols_or_markings": [s.strip() for s in parsed.symbols_or_markings if s and s.strip()],
+            "geographic_hints": [g.strip() for g in parsed.geographic_hints if g and g.strip()],
+            "confidence": round(float(parsed.confidence), 2),
+        }
 
     return ToolBundle(
         declarations=declarations,
@@ -682,5 +872,6 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "osm_road_geometry_search": _handle_road_geometry,
             "dem_horizon_search": _handle_dem_horizon,
             "osm_regional_brand_search": _handle_regional_brand,
+            "zoom_inspect_image": _handle_zoom_inspect,
         },
     )

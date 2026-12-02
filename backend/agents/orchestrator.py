@@ -1,4 +1,4 @@
-"""Agent 4 : OrchestratorAgent — Machine à états asynchrone, boucle critique et verdict final."""
+"""Agent 4: OrchestratorAgent — Asynchronous state machine, critique loop, and final verdict."""
 
 from __future__ import annotations
 
@@ -25,10 +25,13 @@ from backend.schemas.investigation import (
     ExifMetadata,
     FinalVerdict,
     GeoCandidate,
+    GeoZone,
     InvestigationState,
+    NeuralGeoCluster,
     VisualVerificationResult,
 )
 from backend.tools.external_links import build_verification_links
+from backend.tools.neural_geo_prior import is_neural_geo_prior_available, predict_neural_geo_prior
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +62,7 @@ class _RawFinalVerdictOutput(BaseModel):
 
 
 class OrchestratorAgent(BaseAgent):
-    """Pilote la machine à états complète et la boucle de raffinement critique (< 80 %)."""
+    """Drive the full state machine and critical refinement loop (< 80%)."""
 
     name = "OrchestratorAgent"
 
@@ -75,9 +78,9 @@ class OrchestratorAgent(BaseAgent):
         if ctx.state.config.time_budget_seconds is not None and ctx.deadline_monotonic is None:
             ctx.deadline_monotonic = time.monotonic() + float(ctx.state.config.time_budget_seconds)
         try:
-            # ÉTAPE 0 (nouvelle photo uniquement, jamais entre les cycles) :
-            # Sondage parallèle par paliers de toutes les clés API pour cibler immédiatement
-            # la clé la plus rapide sur le modèle le plus fort disponible !
+            # STEP 0 (new photo only, never between cycles):
+            # Tiered parallel probing of all API keys to immediately target
+            # the fastest key on the strongest available model!
             routing_plan = await ctx.gateway.probe_and_rank_keys(
                 config=ctx.state.config,
                 api_keys=ctx.api_keys,
@@ -90,7 +93,7 @@ class OrchestratorAgent(BaseAgent):
                 top_entry = next((e for e in routing_plan.entries if e.best_model), None)
                 if top_entry is not None and top_entry.best_model:
                     top_label = (
-                        f"{top_entry.best_model} (Clé #{top_entry.key_index})"
+                        f"{top_entry.best_model} (Key #{top_entry.key_index})"
                         if total_probed > 1
                         else top_entry.best_model
                     )
@@ -99,19 +102,92 @@ class OrchestratorAgent(BaseAgent):
                     "agent_started",
                     {
                         "agent": self.name,
-                        "step": "Sondage parallèle des clés API Gemini",
+                        "step": "Parallel Gemini API key probing",
                         "model": ctx.state.active_reasoning_model,
-                        "message": f"Routage ciblé établi : {routing_plan.describe_french()}",
+                        "message": f"Targeted routing established: {routing_plan.describe_french()}",
                     },
                     agent=self.name,
                 )
 
-            # ÉTAPE 1 : Extraction forensique & bounding boxes
-            await self._forensic.run(ctx, exif)
-            ctx.check_cancelled()
+            # STEP 1: Forensic extraction & Local neural prior (PLONK CVPR 2025 + GeoCLIP) IN PARALLEL!
+            # Zero added latency: the neural prior runs on CPU while Gemini extracts forensic clues.
+            is_mocked_gw = (
+                ctx.gateway._injected_clients is not None  # noqa: SLF001
+                or ctx.gateway._injected_paid_client is not None  # noqa: SLF001
+                or ctx.gateway._openrouter_http_client is not None  # noqa: SLF001
+            )
+            should_run_neural_prior = (
+                not is_mocked_gw
+                and ctx.state.predefined_area is None
+                and is_neural_geo_prior_available()
+                and not ctx.is_time_budget_low(reserve_s=22.0)
+            )
+            if should_run_neural_prior:
+                extra_geo_imgs = [ex.gemini_bytes for ex in ctx.additional_images[:2]]
 
-            # ÉTAPE 2 & 3 : Boucle Macro -> Micro + Vérification visuelle active
-            # En Recherche Spécifique (Région ou Ville prédéfinie), démarre directement au Cycle 2 !
+                async def _safe_neural_prior() -> tuple[list[NeuralGeoCluster], list[str], int]:
+                    try:
+                        return await asyncio.wait_for(
+                            predict_neural_geo_prior(
+                                ctx.gemini_image_bytes,
+                                extra_query_images=extra_geo_imgs,
+                                user_agent=ctx.http_user_agent,
+                                reverse_geocode=True,
+                                top_clusters=5,
+                            ),
+                            timeout=18.0,
+                        )
+                    except Exception as np_exc:
+                        logger.warning("Cycle 1 neural prior skipped (%s).", np_exc)
+                        return [], [], 0
+
+                forensic_report, (neural_clusters, neural_backends, neural_ms) = await asyncio.gather(
+                    self._forensic.run(ctx, exif),
+                    _safe_neural_prior(),
+                )
+                ctx.check_cancelled()
+                if neural_clusters and forensic_report is not None:
+                    forensic_report.neural_geo_clusters = neural_clusters
+                    forensic_report.neural_geo_backends = neural_backends
+                    top_nc = neural_clusters[0]
+                    ctx.emit(
+                        "agent_started",
+                        {
+                            "agent": "NeuralGeoPrior",
+                            "step": f"Global Neural Prior ({' + '.join(neural_backends)}) · {neural_ms / 1000.0:.1f}s",
+                            "model": " + ".join(neural_backends),
+                            "message": (
+                                f"Top #1: {top_nc.label} ({top_nc.lat:.3f}, {top_nc.lng:.3f} · ±{top_nc.radius_km:.0f} km · "
+                                f"mass {int(round(top_nc.probability_mass * 100))}%)"
+                                + (
+                                    f" | #2: {neural_clusters[1].label} ({int(round(neural_clusters[1].probability_mass * 100))}%)"
+                                    if len(neural_clusters) >= 2
+                                    else ""
+                                )
+                            ),
+                        },
+                        agent="NeuralGeoPrior",
+                    )
+                    if not forensic_report.convergence_zones:
+                        nc_zone = GeoZone(
+                            level="region" if top_nc.radius_km > 35.0 else "city",
+                            label=f"Neural prior · {top_nc.label}",
+                            center_lat=top_nc.lat,
+                            center_lng=top_nc.lng,
+                            radius_km=max(1.0, top_nc.radius_km),
+                        )
+                        ctx.state.zone_history.append(nc_zone)
+                        ctx.emit(
+                            "map_zone_updated",
+                            {"zone": nc_zone.model_dump(mode="json")},
+                            agent="NeuralGeoPrior",
+                        )
+            else:
+                await self._forensic.run(ctx, exif)
+                ctx.check_cancelled()
+
+            # STEP 2 & 3: Macro -> Micro loop + active visual verification
+            # In Targeted Search (Predefined Region or City), starts directly at Cycle 2!
             cycles_to_run = max(1, ctx.state.config.max_cycles)
             end_cycle = start_cycle + cycles_to_run - 1
             for cycle in range(start_cycle, end_cycle + 1):
@@ -122,7 +198,7 @@ class OrchestratorAgent(BaseAgent):
                 ctx.check_cancelled()
 
                 if not cycle_candidates:
-                    logger.warning("Aucun candidat généré au cycle %d.", cycle)
+                    logger.warning("No candidate generated in cycle %d.", cycle)
                     break
 
                 has_verifiable_cand = any(c.uncertainty_radius_m <= 3500.0 for c in cycle_candidates)
@@ -132,7 +208,7 @@ class OrchestratorAgent(BaseAgent):
                     except asyncio.CancelledError:
                         raise
                     except Exception as verif_exc:
-                        logger.warning("Vérification visuelle abrégée (%s) pour respecter le budget temps.", verif_exc)
+                        logger.warning("Visual verification cut short (%s) to stay within time budget.", verif_exc)
                         cycle_verifications = []
                     ctx.check_cancelled()
                 else:
@@ -142,7 +218,7 @@ class OrchestratorAgent(BaseAgent):
                 best_visual_score = max((v.visual_match_score for v in cycle_verifications), default=0)
                 best_prior_conf = max((c.prior_confidence for c in cycle_candidates), default=0.0)
 
-                # Décision d'arrêt ou de boucle critique (respecte le temps imparti)
+                # Stop or critical-refinement loop decision (respects time budget)
                 if ctx.is_time_budget_low(reserve_s=20.0):
                     break
                 if any_street_coverage and best_visual_score >= VISUAL_CONFIRMATION_THRESHOLD:
@@ -168,7 +244,7 @@ class OrchestratorAgent(BaseAgent):
                 ctx.state.critiques.append(critique)
                 ctx.emit("cycle_refined", critique.model_dump(mode="json"), agent=self.name, cycle=cycle)
 
-            # ÉTAPE 4 : Arbitrage final & liens de vérification manuelle
+            # STEP 4: Final arbitration & manual verification links
             ctx.check_cancelled()
             verdict = await self._produce_final_verdict(ctx)
             ctx.state.verdict = verdict
@@ -190,7 +266,7 @@ class OrchestratorAgent(BaseAgent):
         except asyncio.CancelledError:
             ctx.state.status = "cancelled"
             ctx.state.completed_at = datetime.now(timezone.utc)
-            ctx.state.error_message = "Enquête annulée par l'utilisateur."
+            ctx.state.error_message = "Investigation cancelled by user."
             if not ctx.event_bus.is_closed:
                 ctx.emit(
                     "cancelled",
@@ -202,7 +278,7 @@ class OrchestratorAgent(BaseAgent):
                 )
             raise
         except Exception as exc:
-            logger.exception("Erreur pipeline OrchestratorAgent (%s)", ctx.state.investigation_id)
+            logger.exception("OrchestratorAgent pipeline error (%s)", ctx.state.investigation_id)
             ctx.state.status = "failed"
             ctx.state.completed_at = datetime.now(timezone.utc)
             ctx.state.error_message = str(exc)
@@ -219,8 +295,8 @@ class OrchestratorAgent(BaseAgent):
 
     async def run_drilldown(self, ctx: AgentContext) -> InvestigationState:
         """
-        Reprend une enquête existante pour approfondir une zone choisie par l'utilisateur
-        (Ville -> Quartier -> Rue exacte) en réutilisant l'intégralité du contexte déjà acquis.
+        Resume an existing investigation to drill down into a user-selected area
+        (City -> District -> Exact street) while reusing all previously gathered context.
         """
         ctx.state.status = "running"
         ctx.state.error_message = None
@@ -229,19 +305,24 @@ class OrchestratorAgent(BaseAgent):
         try:
             ctx.state.current_cycle += 1
             stage_label = (
-                "Quartier" if (ctx.focus_constraint or {}).get("target_stage") == "district" else "Rue & Adresse exacte"
+                "District" if (ctx.focus_constraint or {}).get("target_stage") == "district" else "Exact Street & Address"
             )
-            focus_name = (ctx.focus_constraint or {}).get("focus_label", "Zone sélectionnée")
+            focus_name = (ctx.focus_constraint or {}).get("focus_label", "Selected zone")
+            budget_label = (
+                f"{ctx.state.config.time_budget_seconds}s"
+                if ctx.state.config.time_budget_seconds is not None
+                else "unlimited"
+            )
             ctx.emit(
                 "agent_started",
                 {
                     "agent": self.name,
-                    "step": f"Approfondissement ciblé → {stage_label} ({focus_name})",
+                    "step": f"Targeted drill-down → {stage_label} ({focus_name})",
                     "model": ctx.state.active_reasoning_model,
                     "thinking_level": ctx.state.config.thinking_level,
                     "message": (
-                        f"Reprise avec le contexte complet dans {focus_name} "
-                        f"(temps imparti : {ctx.state.config.time_budget_seconds or 'libre'}s)."
+                        f"Resuming with full context in {focus_name} "
+                        f"(time budget: {budget_label})."
                     ),
                 },
                 agent=self.name,
@@ -250,15 +331,45 @@ class OrchestratorAgent(BaseAgent):
             cycle_candidates = await self._hypothesizer.run(ctx)
             ctx.check_cancelled()
 
+            verifications: list[VisualVerificationResult] = []
             has_verifiable_cand = any(c.uncertainty_radius_m <= 3500.0 for c in cycle_candidates)
             if cycle_candidates and has_verifiable_cand and not ctx.is_time_budget_low(reserve_s=12.0):
                 try:
-                    await self._verifier.run(ctx, cycle_candidates)
+                    verifications = await self._verifier.run(ctx, cycle_candidates)
                 except asyncio.CancelledError:
                     raise
                 except Exception as verif_exc:
-                    logger.warning("Vérification visuelle drilldown abrégée (%s) pour respecter le budget temps.", verif_exc)
+                    logger.warning("Drill-down visual verification cut short (%s) to stay within time budget.", verif_exc)
                 ctx.check_cancelled()
+
+            # Critique loop & targeted retry during drill-down if street-level verification fails (< 68/100)
+            # and a comfortable time budget remains (>= 38 s) — avoids getting stuck on a single failed attempt!
+            best_drill_score = max((v.visual_match_score for v in verifications), default=0)
+            any_drill_street = any(v.street_coverage_found for v in verifications)
+            if (
+                any_drill_street
+                and best_drill_score < 68
+                and not ctx.is_time_budget_low(reserve_s=38.0)
+            ):
+                try:
+                    critique = await self._produce_critique(
+                        ctx=ctx,
+                        cycle=ctx.state.current_cycle,
+                        best_score=best_drill_score,
+                        candidates=cycle_candidates,
+                        verifications=verifications,
+                    )
+                    ctx.state.critiques.append(critique)
+                    ctx.emit("cycle_refined", critique.model_dump(mode="json"), agent=self.name)
+                    refined_candidates = await self._hypothesizer.run(ctx)
+                    ctx.check_cancelled()
+                    if refined_candidates and not ctx.is_time_budget_low(reserve_s=12.0):
+                        await self._verifier.run(ctx, refined_candidates)
+                        ctx.check_cancelled()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as retry_exc:
+                    logger.warning("Drill-down critique retry cut short (%s).", retry_exc)
 
             verdict = await self._produce_final_verdict(ctx)
             ctx.state.verdict = verdict
@@ -279,7 +390,7 @@ class OrchestratorAgent(BaseAgent):
         except asyncio.CancelledError:
             ctx.state.status = "cancelled"
             ctx.state.completed_at = datetime.now(timezone.utc)
-            ctx.state.error_message = "Approfondissement annulé par l'utilisateur."
+            ctx.state.error_message = "Drill-down cancelled by user."
             if not ctx.event_bus.is_closed:
                 ctx.emit(
                     "cancelled",
@@ -288,7 +399,7 @@ class OrchestratorAgent(BaseAgent):
                 )
             raise
         except Exception as exc:
-            logger.exception("Erreur drilldown OrchestratorAgent (%s)", ctx.state.investigation_id)
+            logger.exception("OrchestratorAgent drill-down error (%s)", ctx.state.investigation_id)
             ctx.state.status = "failed"
             ctx.state.completed_at = datetime.now(timezone.utc)
             ctx.state.error_message = str(exc)
@@ -314,10 +425,10 @@ class OrchestratorAgent(BaseAgent):
             "agent_started",
             {
                 "agent": self.name,
-                "step": f"Arbitrage critique & raffinement (Cycle {cycle} -> {cycle + 1})",
+                "step": f"Critical arbitration & refinement (Cycle {cycle} -> {cycle + 1})",
                 "model": ctx.state.active_reasoning_model,
                 "thinking_level": thinking,
-                "message": f"Meilleur score visuel {best_score}/100 (< 80 %). Analyse des discordances et relance ciblée.",
+                "message": f"Best visual score {best_score}/100 (< 80%). Analyzing mismatches and launching targeted retry.",
             },
             agent=self.name,
             cycle=cycle,
@@ -358,10 +469,10 @@ class OrchestratorAgent(BaseAgent):
             "agent_started",
             {
                 "agent": self.name,
-                "step": "Arbitrage final & compilation du dossier GEOINT",
+                "step": "Final arbitration & GEOINT dossier compilation",
                 "model": ctx.state.active_reasoning_model,
                 "thinking_level": thinking,
-                "message": "Consolidation des coordonnées finales, marge d'erreur, preuves visuelles et liens manuels.",
+                "message": "Consolidating final coordinates, error margin, visual evidence, and manual verification links.",
             },
             agent=self.name,
         )
@@ -403,10 +514,10 @@ class OrchestratorAgent(BaseAgent):
                 address_or_street=best_cand.street_hint,
                 summary=best_cand.rationale,
                 key_evidence=list(best_cand.supporting_clues[:5]),
-                caveats=["Synthèse consolidée directement dans le budget temps fixé par l'utilisateur."],
+                caveats=["Synthesis consolidated directly within the user-specified time budget."],
             )
 
-        # Si le budget temps est presque atteint (<= 14s), conclut instantanément en 0 ms sans nouvel appel LLM !
+        # If time budget is nearly exhausted (<= 14s), conclude immediately in 0 ms without another LLM call!
         if best_cand is not None and ctx.is_time_budget_low(reserve_s=14.0):
             raw_verdict = _deterministic_verdict()
         else:
@@ -436,7 +547,7 @@ class OrchestratorAgent(BaseAgent):
                 if best_cand is None:
                     raise
                 logger.warning(
-                    "Synthèse LLM du verdict indisponible (%s) -> repli déterministe sur le meilleur candidat %s",
+                    "LLM verdict synthesis unavailable (%s) -> deterministic fallback to best candidate %s",
                     verdict_exc,
                     best_cand.id,
                 )
@@ -449,9 +560,9 @@ class OrchestratorAgent(BaseAgent):
         best_photo = chosen_verif.best_photo if chosen_verif else None
 
         caveats = [c.strip() for c in raw_verdict.caveats if c.strip()]
-        if not street_available and not any("street" in c.lower() or "couverture" in c.lower() for c in caveats):
+        if not street_available and not any("street" in c.lower() or "coverage" in c.lower() for c in caveats):
             caveats.append(
-                "Aucune vérification visuelle street-level disponible pour cette zone ; vérification satellite / manuelle recommandée."
+                "No street-level visual verification available for this area; satellite / manual verification recommended."
             )
 
         lat = round(float(raw_verdict.lat), 6)

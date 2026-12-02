@@ -1,4 +1,4 @@
-"""Recherche Web OSINT gratuite via DuckDuckGo (ddgs) et Wikipedia / Wikidata."""
+"""Free OSINT web search via DuckDuckGo (ddgs) and Wikipedia / Wikidata."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ logger = logging.getLogger(__name__)
 
 
 def _run_ddgs_sync(query: str, region: str, max_results: int) -> list[dict[str, str]]:
-    """Exécute ddgs.text de manière synchrone sans le moteur wikipedia cassé sur wt-wt."""
+    """Runs ddgs.text synchronously without the broken wikipedia engine on wt-wt."""
     clean_results: list[dict[str, str]] = []
-    # Évite `backend="auto"` qui déclenche wt.wikipedia.org (DNSError) quand region="wt-wt"
+    # Avoid `backend="auto"` which triggers wt.wikipedia.org (DNSError) when region="wt-wt"
     for backend in ("duckduckgo", "yahoo", "bing"):
         try:
             with DDGS(timeout=12) as ddgs:
@@ -39,7 +39,7 @@ def _run_ddgs_sync(query: str, region: str, max_results: int) -> list[dict[str, 
                 if clean_results:
                     return clean_results
         except Exception as exc:
-            logger.debug("ddgs backend=%s échec pour %r : %s", backend, query, exc)
+            logger.debug("ddgs backend=%s failed for %r: %s", backend, query, exc)
             continue
     return clean_results
 
@@ -51,7 +51,7 @@ async def search_web_ddgs(
     max_results: int = 6,
     timeout_s: float = 18.0,
 ) -> tuple[list[dict[str, str]], int]:
-    """Recherche Web gratuite via ddgs. Retourne (snippets, duration_ms)."""
+    """Free web search via ddgs. Returns (snippets, duration_ms)."""
     t0 = time.monotonic()
     cleaned_query = query.strip()
     if not cleaned_query:
@@ -64,10 +64,10 @@ async def search_web_ddgs(
             timeout=timeout_s,
         )
     except asyncio.TimeoutError:
-        logger.warning("Timeout ddgs (%ss) pour la requête : %r", timeout_s, cleaned_query)
+        logger.warning("ddgs timeout (%ss) for query: %r", timeout_s, cleaned_query)
         results = []
     except Exception as exc:
-        logger.warning("Erreur ddgs pour %r : %s", cleaned_query, exc)
+        logger.warning("ddgs error for %r: %s", cleaned_query, exc)
         results = []
 
     duration_ms = int((time.monotonic() - t0) * 1000)
@@ -81,7 +81,7 @@ async def lookup_wikipedia_and_wikidata(
     limit: int = 4,
     user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)",
 ) -> tuple[list[dict[str, Any]], int]:
-    """Interroge Wikipedia (recherche + coordonnées) et Wikidata (entités + P625) gratuitement."""
+    """Queries Wikipedia (search + coordinates) and Wikidata (entities + P625) for free."""
     t0 = time.monotonic()
     cleaned_query = query.strip()
     if not cleaned_query:
@@ -193,13 +193,13 @@ async def search_wikidata_spatial_around(
     lng: float,
     *,
     radius_km: float = 1.5,
-    lang: str = "fr",
+    lang: str = "en",
     limit: int = 12,
     user_agent: str = "OpenRaven-GEOINT/1.0 (local OSINT tool; contact: local)",
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Interroge le service SPARQL géospatial Wikidata (`wikibase:around`, 0 €, sans clé)
-    pour extraire monuments, gares, places, églises et bâtiments notables autour d'un point.
+    Queries the Wikidata geospatial SPARQL service (`wikibase:around`, free, no API key)
+    to extract monuments, train stations, squares, churches, and notable buildings around a point.
     """
     t0 = time.monotonic()
     clamped_km = max(0.1, min(15.0, float(radius_km)))
@@ -251,6 +251,6 @@ async def search_wikidata_spatial_around(
                         }
                     )
     except Exception as exc:
-        logger.warning("Wikidata SPARQL around échec : %s", exc)
+        logger.warning("Wikidata SPARQL around failed: %s", exc)
 
     return items, int((time.monotonic() - t0) * 1000)

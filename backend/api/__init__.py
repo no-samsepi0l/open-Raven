@@ -1,1 +1,1 @@
-"""Endpoints REST et Server-Sent Events (SSE) pour Open-Raven."""
+"""REST and Server-Sent Events (SSE) endpoints for Open-Raven."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Script CLI de test GEOINT Open-Raven : exécute le pipeline multi-agents réel dans le terminal."""
+"""Open-Raven GEOINT CLI test script: runs the live multi-agent pipeline in the terminal."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-# Assure les imports `backend.*` même lancé via `python backend/cli_test.py <image>`
+# Ensure `backend.*` imports work even when launched via `python backend/cli_test.py <image>`
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -33,26 +33,26 @@ console = Console()
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Open-Raven CLI — Test de précision du pipeline GEOINT multi-agents sur une image réelle."
+        description="Open-Raven CLI — Accuracy test of the multi-agent GEOINT pipeline on a real image."
     )
-    parser.add_argument("image_path", type=Path, help="Chemin vers l'image à géolocaliser (JPEG, PNG, WEBP)")
-    parser.add_argument("--model", type=str, default=None, help="Surcharge reasoning_model (ex. gemini-4-hydrogen)")
-    parser.add_argument("--fast-model", type=str, default=None, help="Surcharge fast_model")
-    parser.add_argument("--fallback-model", type=str, default=None, help="Surcharge fallback_model")
+    parser.add_argument("image_path", type=Path, help="Path to the image to geolocate (JPEG, PNG, WEBP)")
+    parser.add_argument("--model", type=str, default=None, help="Override reasoning_model (e.g. gemini-4-hydrogen)")
+    parser.add_argument("--fast-model", type=str, default=None, help="Override fast_model")
+    parser.add_argument("--fallback-model", type=str, default=None, help="Override fallback_model")
     parser.add_argument(
         "--thinking",
         choices=["low", "medium", "high", "xhigh"],
         default=None,
-        help="Niveau de réflexion (défaut .env : medium, auto-élevé à high pour hypothèses/arbitrages)",
+        help="Thinking level (.env default: medium, auto-elevated to high for hypotheses/arbitration)",
     )
-    parser.add_argument("--cycles", type=int, choices=[1, 2, 3], default=None, help="Nombre maximal de cycles (1..3)")
+    parser.add_argument("--cycles", type=int, choices=[1, 2, 3], default=None, help="Maximum number of cycles (1..3)")
     parser.add_argument(
         "--grounding",
         action="store_true",
         default=None,
-        help="Active Google Search Grounding (désactivé par défaut pour le Free Tier)",
+        help="Enable Google Search Grounding (disabled by default on Free Tier)",
     )
-    parser.add_argument("--json-out", type=Path, default=None, help="Enregistre l'état complet JSON dans ce fichier")
+    parser.add_argument("--json-out", type=Path, default=None, help="Save the full JSON state to this file")
     return parser.parse_args()
 
 
@@ -65,52 +65,52 @@ async def _print_sse_stream(event_bus) -> None:
         elif etype == "agent_started":
             console.print(
                 f"[bold cyan]▶ [{event.agent}][/bold cyan] {p.get('step')} "
-                f"[dim](modèle={p.get('model')}, thinking={p.get('thinking_level')})[/dim]"
+                f"[dim](model={p.get('model')}, thinking={p.get('thinking_level')})[/dim]"
             )
         elif etype == "model_switched":
             console.print(
-                f"[bold yellow]⚡ BASCULE MODÈLE[/bold yellow] {p.get('from_model')} → {p.get('to_model')} "
-                f"[dim](raison: {p.get('reason')})[/dim]"
+                f"[bold yellow]⚡ MODEL SWITCH[/bold yellow] {p.get('from_model')} → {p.get('to_model')} "
+                f"[dim](reason: {p.get('reason')})[/dim]"
             )
         elif etype == "exif_extracted":
             gps = (
                 f"{p['gps_lat']:.6f}, {p['gps_lng']:.6f}"
                 if p.get("gps_lat") is not None and p.get("gps_lng") is not None
-                else "Aucun"
+                else "None"
             )
             console.print(
-                f"  [dim]EXIF : {p.get('width')}x{p.get('height')} ({p.get('format')}) | "
-                f"exif_transpose={'oui' if p.get('orientation_applied') else 'non'} | GPS={gps}[/dim]"
+                f"  [dim]EXIF: {p.get('width')}x{p.get('height')} ({p.get('format')}) | "
+                f"exif_transpose={'yes' if p.get('orientation_applied') else 'no'} | GPS={gps}[/dim]"
             )
         elif etype == "clue_detected":
             conf = int(float(p.get("confidence", 0)) * 100)
             bbox = p.get("bbox")
             box_txt = f" [{bbox['ymin']},{bbox['xmin']},{bbox['ymax']},{bbox['xmax']}]" if bbox else ""
             console.print(
-                f"  [cyan]• Indice[/cyan] [bold]{p.get('label')}[/bold] "
+                f"  [cyan]• Clue[/cyan] [bold]{p.get('label')}[/bold] "
                 f"({p.get('category')}, {conf}%){box_txt} → {p.get('geo_implication')}"
             )
         elif etype == "bbox_ready":
             console.print(
-                f"  [green]✓ {p.get('count', 0)} bounding boxes normalisées [0, 1000] prêtes.[/green]"
+                f"  [green]✓ {p.get('count', 0)} normalized [0, 1000] bounding boxes ready.[/green]"
             )
         elif etype == "web_search":
             console.print(
                 f"  [blue]🔎 [{p.get('source')}][/blue] {p.get('query')} "
-                f"[dim]→ {p.get('result_count', 0)} résultats ({p.get('duration_ms', 0)} ms)[/dim]"
+                f"[dim]→ {p.get('result_count', 0)} results ({p.get('duration_ms', 0)} ms)[/dim]"
             )
         elif etype == "overpass_query":
             if p.get("validated"):
                 err_txt = f" [yellow]({p.get('error')})[/yellow]" if p.get("error") else ""
-                status_tag = f"[green]VALIDÉE ({p.get('elements_found', 0)} pts)[/green]{err_txt}"
+                status_tag = f"[green]VALIDATED ({p.get('elements_found', 0)} pts)[/green]{err_txt}"
             else:
-                status_tag = f"[red]REJETÉE ({p.get('error')})[/red]"
+                status_tag = f"[red]REJECTED ({p.get('error')})[/red]"
             console.print(f"  [magenta]◈ Overpass QL[/magenta] {p.get('purpose')} — {status_tag}")
         elif etype == "map_zone_updated":
             z = p.get("zone", {})
             console.print(
                 f"  [yellow]◎ Zone ({z.get('level')})[/yellow] {z.get('label')} "
-                f"({z.get('center_lat')}, {z.get('center_lng')}) rayon≈{z.get('radius_km')} km"
+                f"({z.get('center_lat')}, {z.get('center_lng')}) radius≈{z.get('radius_km')} km"
             )
         elif etype == "candidate_verified":
             cov = p.get("street_coverage_found")
@@ -122,44 +122,44 @@ async def _print_sse_stream(event_bus) -> None:
                     else ""
                 )
                 console.print(
-                    f"  [#10b981]✓ Vérification {p.get('candidate_id')}[/#10b981] : "
-                    f"score visuel = [bold]{p.get('visual_match_score')}/100[/bold]{prov_info}"
+                    f"  [#10b981]✓ Verification {p.get('candidate_id')}[/#10b981]: "
+                    f"visual score = [bold]{p.get('visual_match_score')}/100[/bold]{prov_info}"
                 )
                 if p.get("matches"):
-                    console.print(f"    [green]+ Concordances :[/green] {'; '.join(p['matches'][:3])}")
+                    console.print(f"    [green]+ Matches:[/green] {'; '.join(p['matches'][:3])}")
                 if p.get("mismatches"):
-                    console.print(f"    [yellow]- Discordances :[/yellow] {'; '.join(p['mismatches'][:2])}")
+                    console.print(f"    [yellow]- Mismatches:[/yellow] {'; '.join(p['mismatches'][:2])}")
                 if bp.get("viewer_url"):
-                    console.print(f"    [dim]Preuve : {bp['viewer_url']}[/dim]")
+                    console.print(f"    [dim]Evidence: {bp['viewer_url']}[/dim]")
             else:
                 console.print(
-                    f"  [dim]○ {p.get('candidate_id')} : {p.get('satellite_fallback_note')}[/dim]"
+                    f"  [dim]○ {p.get('candidate_id')}: {p.get('satellite_fallback_note')}[/dim]"
                 )
         elif etype == "cycle_refined":
             console.print(
-                f"[bold yellow]↻ Raffinement Cycle {p.get('cycle')}[/bold yellow] "
-                f"(meilleur score {p.get('best_score')}/100) : "
+                f"[bold yellow]↻ Cycle {p.get('cycle')} Refinement[/bold yellow] "
+                f"(best score {p.get('best_score')}/100): "
                 + "; ".join(p.get("refinement_directives", []))
             )
         elif etype == "error":
-            console.print(f"[bold red]✖ Erreur ({p.get('code')}) :[/bold red] {p.get('message')}")
+            console.print(f"[bold red]✖ Error ({p.get('code')}):[/bold red] {p.get('message')}")
         elif etype == "cancelled":
-            console.print(f"[bold yellow]■ Annulé :[/bold yellow] {p.get('reason')}")
+            console.print(f"[bold yellow]■ Cancelled:[/bold yellow] {p.get('reason')}")
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
     image_path: Path = args.image_path
     if not image_path.is_file():
-        console.print(f"[bold red]Erreur :[/bold red] Fichier introuvable : {image_path}")
+        console.print(f"[bold red]Error:[/bold red] File not found: {image_path}")
         return 1
 
     settings = get_settings()
     if not settings.has_gemini_key:
         console.print(
             Panel(
-                "GEMINI_API_KEY est absente ou non configurée.\n"
-                "Copiez [bold].env.example[/bold] vers [bold].env[/bold] et renseignez votre clé gratuite Google AI Studio.",
-                title="Configuration requise",
+                "GEMINI_API_KEY is missing or not configured.\n"
+                "Copy [bold].env.example[/bold] to [bold].env[/bold] and add your free Google AI Studio key.",
+                title="Configuration Required",
                 border_style="red",
             )
         )
@@ -180,13 +180,13 @@ async def _run_cli(args: argparse.Namespace) -> int:
 
     console.print(
         Panel(
-            f"[bold]Image :[/bold] {image_path.name} ({prepared.width}x{prepared.height} après exif_transpose, "
-            f"copie Gemini {prepared.gemini_width}x{prepared.gemini_height})\n"
-            f"[bold]Modèles :[/bold] reasoning={resolved_cfg.reasoning_model} | "
+            f"[bold]Image:[/bold] {image_path.name} ({prepared.width}x{prepared.height} after exif_transpose, "
+            f"Gemini copy {prepared.gemini_width}x{prepared.gemini_height})\n"
+            f"[bold]Models:[/bold] reasoning={resolved_cfg.reasoning_model} | "
             f"fallback={resolved_cfg.fallback_model} | fast={resolved_cfg.fast_model}\n"
-            f"[bold]Paramètres :[/bold] thinking={resolved_cfg.thinking_level} | "
+            f"[bold]Parameters:[/bold] thinking={resolved_cfg.thinking_level} | "
             f"cycles={resolved_cfg.max_cycles} | grounding={resolved_cfg.enable_search_grounding}",
-            title="OPEN-RAVEN // CLI GEOINT",
+            title="OPEN-RAVEN // GEOINT CLI",
             border_style="cyan",
         )
     )
@@ -221,20 +221,20 @@ async def _run_cli(args: argparse.Namespace) -> int:
     try:
         state = await orchestrator.run(ctx, prepared.exif)
     except GeminiConfigError as exc:
-        console.print(f"[bold red]Configuration Gemini :[/bold red] {exc}")
+        console.print(f"[bold red]Gemini Configuration:[/bold red] {exc}")
         return 2
     finally:
         session.event_bus.close()
         await stream_task
 
-    # Tableau des candidats
+    # Candidate table
     if state.candidates:
-        table = Table(title="Candidats Géographiques Classés", border_style="cyan")
+        table = Table(title="Ranked Geographic Candidates", border_style="cyan")
         table.add_column("#", justify="center")
         table.add_column("Cycle", justify="center")
-        table.add_column("Lieu / Rue")
-        table.add_column("Coordonnées")
-        table.add_column("Rayon ±m", justify="right")
+        table.add_column("Place / Street")
+        table.add_column("Coordinates")
+        table.add_column("Radius ±m", justify="right")
         table.add_column("Prior", justify="right")
         table.add_column("Source")
         for c in state.candidates:
@@ -252,40 +252,40 @@ async def _run_cli(args: argparse.Namespace) -> int:
             )
         console.print(table)
 
-    # Verdict final
+    # Final verdict
     if state.verdict:
         v = state.verdict
         links = v.verification_links
-        addr_line = f"[bold]Adresse / Rue :[/bold] {v.address_or_street}\n" if v.address_or_street else ""
+        addr_line = f"[bold]Address / Street:[/bold] {v.address_or_street}\n" if v.address_or_street else ""
         evidence_line = (
-            f"[bold]Preuve Street-Level ({v.best_evidence_photo.provider}) :[/bold] {v.best_evidence_photo.viewer_url}\n"
+            f"[bold]Street-Level Evidence ({v.best_evidence_photo.provider}):[/bold] {v.best_evidence_photo.viewer_url}\n"
             if v.best_evidence_photo and v.best_evidence_photo.viewer_url
             else ""
         )
         verdict_body = (
             f"[bold green]{v.location_label}[/bold green]\n"
             f"{addr_line}"
-            f"[bold]Coordonnées :[/bold] {v.lat:.6f}, {v.lng:.6f} (±{v.estimated_error_m:.0f} m)\n"
-            f"[bold]Confiance :[/bold] {v.confidence_score}/100 | "
-            f"[bold]Score visuel :[/bold] {v.visual_match_score}/100\n\n"
+            f"[bold]Coordinates:[/bold] {v.lat:.6f}, {v.lng:.6f} (±{v.estimated_error_m:.0f} m)\n"
+            f"[bold]Confidence:[/bold] {v.confidence_score}/100 | "
+            f"[bold]Visual Score:[/bold] {v.visual_match_score}/100\n\n"
             f"{v.summary}\n\n"
             f"{evidence_line}"
-            f"[bold]Google Maps :[/bold] {links.google_maps}\n"
-            f"[bold]Street View :[/bold] {links.google_street_view}\n"
-            f"[bold]OpenStreetMap :[/bold] {links.openstreetmap}\n"
-            f"[bold]Panoramax :[/bold] {links.panoramax}\n"
-            f"[bold]Mapillary :[/bold] {links.mapillary}"
+            f"[bold]Google Maps:[/bold] {links.google_maps}\n"
+            f"[bold]Street View:[/bold] {links.google_street_view}\n"
+            f"[bold]OpenStreetMap:[/bold] {links.openstreetmap}\n"
+            f"[bold]Panoramax:[/bold] {links.panoramax}\n"
+            f"[bold]Mapillary:[/bold] {links.mapillary}"
         )
         if v.caveats:
-            verdict_body += "\n\n[yellow]Réserves :[/yellow] " + " | ".join(v.caveats)
-        console.print(Panel(verdict_body, title="VERDICT FINAL GEOINT", border_style="green"))
+            verdict_body += "\n\n[yellow]Caveats:[/yellow] " + " | ".join(v.caveats)
+        console.print(Panel(verdict_body, title="FINAL GEOINT VERDICT", border_style="green"))
 
     if args.json_out:
         args.json_out.write_text(
             json.dumps(state.model_dump(mode="json"), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        console.print(f"[dim]Rapport JSON enregistré dans {args.json_out}[/dim]")
+        console.print(f"[dim]JSON report saved to {args.json_out}[/dim]")
 
     return 0 if state.status == "completed" else 1
 
@@ -295,7 +295,7 @@ def main() -> None:
     try:
         code = asyncio.run(_run_cli(args))
     except KeyboardInterrupt:
-        console.print("\n[yellow]Interruption clavier reçue — arrêt propre.[/yellow]")
+        console.print("\n[yellow]Keyboard interrupt received — shutting down cleanly.[/yellow]")
         code = 130
     sys.exit(code)
 

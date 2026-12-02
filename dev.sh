@@ -15,7 +15,7 @@ fi
 
 cleanup() {
   echo ""
-  echo "[open-Raven] Arrêt des services..."
+  echo "[open-Raven] Stopping services..."
   if [ -n "${BACKEND_PID:-}" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
     kill "$BACKEND_PID" 2>/dev/null || true
   fi
@@ -25,16 +25,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "[open-Raven] Démarrage du backend FastAPI sur http://${BACKEND_HOST}:${BACKEND_PORT}..."
+echo "[open-Raven] Starting FastAPI backend on http://${BACKEND_HOST}:${BACKEND_PORT}..."
 "$UVICORN_BIN" backend.main:app --host "$BACKEND_HOST" --port "$BACKEND_PORT" --reload &
 BACKEND_PID=$!
 
 if [ -f "$ROOT_DIR/frontend/package.json" ]; then
-  echo "[open-Raven] Démarrage du frontend Vite..."
+  echo "[open-Raven] Starting Vite frontend..."
   (cd "$ROOT_DIR/frontend" && npm run dev) &
   FRONTEND_PID=$!
 else
-  echo "[open-Raven] Frontend non encore initialisé (Phase 3). Backend actif uniquement."
+  echo "[open-Raven] Frontend not initialized yet. Backend running standalone."
 fi
 
 wait
