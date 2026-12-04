@@ -17,17 +17,23 @@ import {
   MapPin,
   Play,
   RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { resolveApiUrl } from "../../config";
 import type {
+  AdversarialAuditReport,
+  ArbiterVerdictKind,
+  CausalSceneReconstruction,
   DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
   InvestigationStatus,
   ModelConfigOverride,
+  NeuralGeoCluster,
   PredefinedSearchArea,
   ReverseImageSample,
   ThinkingLevel,
@@ -52,6 +58,9 @@ interface CenterWorkflowOverlayProps {
   errorMessage: string | null;
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarialAudits: AdversarialAuditReport[];
+  causalScene: CausalSceneReconstruction | null;
+  neuralGeoClusters: NeuralGeoCluster[];
   reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedCandidateId: string | null;
@@ -86,11 +95,33 @@ const THINKING_CHOICES: Array<{ value: ThinkingLevel; label: string }> = [
 ];
 
 const PIPELINE_STEPS = [
-  { id: "ForensicExtractorAgent", label: "Forensic Extraction & Multi-Crop HD OCR Zoom" },
-  { id: "GeoHypothesizerAgent", label: "OSINT Triangulation (DDG · Bellingcat OSM · Wikidata)" },
-  { id: "StreetImageryVerifierAgent", label: "Multi-Angle Street Scout (Panoramax · Mapillary)" },
+  { id: "ForensicExtractorAgent", label: "Forensic Extraction, Neural Prior & Causal Scene" },
+  { id: "GeoHypothesizerAgent", label: "OSINT Triangulation (DDG · OSM · Wikidata · Local VPR)" },
+  { id: "StreetImageryVerifierAgent", label: "Multi-Angle Street Scout & Cross-View OSM BEV" },
+  { id: "AdversarialArbiterAgent", label: "Adversarial ACH Falsification & Provenance Audit" },
   { id: "OrchestratorAgent", label: "Cycle Arbitration & Radius Estimation" },
 ] as const;
+
+const AGENT_STEP_INDEX: Record<string, number> = {
+  ForensicExtractorAgent: 0,
+  NeuralGeoPrior: 0,
+  GeoHypothesizerAgent: 1,
+  PyTorchLocalVision: 1,
+  CrossViewOSMMatcher: 2,
+  StreetImageryVerifierAgent: 2,
+  AdversarialArbiterAgent: 3,
+  OrchestratorAgent: 4,
+};
+
+function achBadgeClasses(verdict: ArbiterVerdictKind): string {
+  if (verdict === "SUPPORT") {
+    return "border-emerald-400/45 bg-emerald-500/15 text-emerald-300";
+  }
+  if (verdict === "REFUTE") {
+    return "border-red-400/45 bg-red-500/15 text-red-300";
+  }
+  return "border-amber-400/45 bg-amber-500/15 text-amber-200";
+}
 
 function formatTimer(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -130,6 +161,7 @@ export function CenterWorkflowOverlay({
   errorMessage,
   candidates,
   verifications,
+  adversarialAudits,
   reverseSamples,
   verdict,
   selectedCandidateId,
@@ -150,16 +182,42 @@ export function CenterWorkflowOverlay({
   const [chosenBudget, setChosenBudget] = useState<number | null>(defaultTimeBudget);
   const [chosenThinking, setChosenThinking] = useState<ThinkingLevel>(defaultThinking);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [highWaterStep, setHighWaterStep] = useState(0);
 
   useEffect(() => {
     setChosenBudget(defaultTimeBudget);
   }, [defaultTimeBudget]);
 
   useEffect(() => {
-    if (status !== "running" && status !== "queued") return;
+    if (status !== "running" && status !== "queued") {
+      setHighWaterStep(0);
+      return;
+    }
     const id = window.setInterval(() => setNowMs(Date.now()), 400);
     return () => window.clearInterval(id);
   }, [status]);
+
+  useEffect(() => {
+    setHighWaterStep(0);
+  }, [currentCycle, startedAtMs]);
+
+  const mappedStepIdx =
+    activeAgent && activeAgent in AGENT_STEP_INDEX ? AGENT_STEP_INDEX[activeAgent] : -1;
+
+  useEffect(() => {
+    if ((status === "running" || status === "queued") && mappedStepIdx >= 0) {
+      setHighWaterStep((prev) => Math.max(prev, mappedStepIdx));
+    }
+  }, [status, mappedStepIdx]);
+
+  const latestAudit = useMemo(() => {
+    if (adversarialAudits.length === 0) return null;
+    return (
+      adversarialAudits.find((a) => a.cycle === currentCycle) ??
+      adversarialAudits[adversarialAudits.length - 1] ??
+      null
+    );
+  }, [adversarialAudits, currentCycle]);
 
   const latestCandidates = useMemo(() => {
     if (candidates.length === 0) return [];
@@ -420,16 +478,22 @@ export function CenterWorkflowOverlay({
   if (status === "running" || status === "queued") {
     const elapsedS = startedAtMs ? Math.max(0, (nowMs - startedAtMs) / 1000) : 0;
     const remainingS = activeTimeBudget ? Math.max(0, activeTimeBudget - elapsedS) : null;
-    const activeIdx = Math.max(
-      0,
-      PIPELINE_STEPS.findIndex((s) => s.id === activeAgent)
-    );
+    const activeIdx =
+      mappedStepIdx >= 0 ? Math.max(highWaterStep, mappedStepIdx) : highWaterStep;
 
     return (
       <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[440px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <div className="flex items-center gap-2.5">
-            <Loader2 className="h-4 w-4 text-zinc-200 animate-spin" />
+            <div className="relative flex h-8 w-10 items-center justify-center rounded-lg border border-white/15 bg-black/80 px-1.5">
+              <img
+                src="/open-raven-mark.png"
+                alt="Open-Raven"
+                className="h-4.5 w-auto object-contain animate-pulse select-none"
+                draggable={false}
+              />
+              <Loader2 className="absolute -bottom-1 -right-1 h-3 w-3 rounded-full bg-zinc-950 text-zinc-200 animate-spin" />
+            </div>
             <div>
               <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
                 Cycle #{currentCycle} running
@@ -663,6 +727,12 @@ export function CenterWorkflowOverlay({
           : "Stage 3/3 · Exact Road / Location";
 
     const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
+    const displayAchVerdict: ArbiterVerdictKind | null =
+      latestAudit?.overall_verdict ?? verdict?.ach_verdict ?? null;
+    const displayProvenancePct: number | null =
+      latestAudit !== null
+        ? Math.round(latestAudit.provenance_verified_ratio * 100)
+        : verdict?.provenance_score ?? null;
 
     const triggerContinue = () => {
       if (confirmedSample && confirmedSample.lat !== null && confirmedSample.lng !== null) {
@@ -743,9 +813,29 @@ export function CenterWorkflowOverlay({
         {/* Cycle result header + candidate #1/#2/#3 selector */}
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-2.5">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
               <span>{currentStageBadge}</span>
               {excludedCount > 0 && <span>· {excludedCount} false locations excluded</span>}
+              {displayAchVerdict && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.2 text-[9px] font-semibold tracking-normal normal-case ${achBadgeClasses(
+                    displayAchVerdict
+                  )}`}
+                  title={
+                    latestAudit?.hallucination_flags.length
+                      ? `Flags: ${latestAudit.hallucination_flags.join(" | ")}`
+                      : "Adversarial ACH audit verdict & provenance ratio"
+                  }
+                >
+                  {displayAchVerdict === "SUPPORT" ? (
+                    <ShieldCheck className="h-2.5 w-2.5 shrink-0" />
+                  ) : (
+                    <ShieldAlert className="h-2.5 w-2.5 shrink-0" />
+                  )}
+                  <span>ACH {displayAchVerdict}</span>
+                  {displayProvenancePct !== null && <span>· {displayProvenancePct}% prov</span>}
+                </span>
+              )}
             </div>
             <div className="mt-0.5 text-sm font-semibold text-white truncate">
               {focusedCandidate ? focusedCandidate.name : verdict?.location_label}
@@ -757,6 +847,11 @@ export function CenterWorkflowOverlay({
                 : focusedCandidate
                   ? ` · Confidence ${Math.round(focusedCandidate.prior_confidence * 100)}%`
                   : ""}
+              {focusedVerif &&
+              focusedVerif.crossview_osm_score !== null &&
+              focusedVerif.crossview_osm_score !== undefined
+                ? ` · OSM BEV ${focusedVerif.crossview_osm_score}/100`
+                : ""}
             </div>
           </div>
 

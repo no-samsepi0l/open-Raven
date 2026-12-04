@@ -1,4 +1,4 @@
-import { Columns2, Crosshair, Network, OctagonX } from "lucide-react";
+import { Columns2, Network, OctagonX } from "lucide-react";
 import type { StoredAiSettings } from "../../hooks/useModelSettings";
 import type { InvestigationStatus, ModelInfo, ProviderStatusItem } from "../../types/geoint";
 import { AiSettingsPanel } from "./AiSettingsPanel";
@@ -61,9 +61,14 @@ export function TopBar({
   return (
     <header className="relative z-40 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-black/80 px-3.5 backdrop-blur-2xl">
       <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2">
-          <div className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-white/[0.05]">
-            <Crosshair className="h-4 w-4 text-zinc-200" />
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex h-7 w-10 items-center justify-center rounded-lg border border-white/15 bg-black/85 px-1.5 shadow-[0_0_16px_rgba(255,255,255,0.08)]">
+            <img
+              src="/open-raven-mark.png"
+              alt="Open-Raven"
+              className="h-4.5 w-auto object-contain select-none"
+              draggable={false}
+            />
             {isRunning && (
               <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-white animate-ping" />
             )}

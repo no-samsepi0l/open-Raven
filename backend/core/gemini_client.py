@@ -34,7 +34,7 @@ _TRANSPORT_EXCEPTIONS: tuple[type[BaseException], ...] = (
     else (httpx.TransportError,)
 )
 
-from backend.core.config import Settings, get_settings
+from backend.core.config import Settings, get_settings, parse_api_key_list
 from backend.core.model_registry import clamp_thinking_level, get_model_spec
 from backend.core.openrouter_client import (
     DEFAULT_OPENROUTER_FREE_FALLBACKS,
@@ -219,6 +219,18 @@ def _extract_response_text(response: Any) -> str:
             if isinstance(txt, str) and txt:
                 chunks.append(txt)
     return "".join(chunks).strip()
+
+
+def _is_max_tokens_finish_reason(response: Any) -> bool:
+    """Return True when the model's first candidate finished due to MAX_TOKENS / output length truncation."""
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return False
+    fr = getattr(candidates[0], "finish_reason", None)
+    if fr is None:
+        return False
+    fr_name = str(getattr(fr, "name", None) or getattr(fr, "value", None) or fr).strip().upper()
+    return "MAX_TOKENS" in fr_name or fr_name in ("LENGTH", "MAX_OUTPUT_TOKENS")
 
 
 def _describe_empty_response(response: Any) -> str:
@@ -472,6 +484,14 @@ class GeminiGateway:
         self._circuit_breaker = ModelCircuitBreaker()
         self._model_overload_strikes: dict[str, int] = {}
         self._routing_plans: dict[tuple[tuple[int, int], ...], KeyRoutingPlan] = {}
+        # Round-robin cursor keyed by (provider, model_id) so large multi-key pools (e.g. 16 keys)
+        # spread load evenly across Keys #1..#N instead of repeatedly hammering Keys #1..#6.
+        self._rr_cursor_by_model: dict[tuple[str, str], int] = {}
+        # Last monotonic timestamp when a Gemini key hit 429 on ANY model (used to softly deprioritize
+        # recently rate-limited keys behind untouched keys when failing over across model tiers).
+        self._key_last_429_monotonic: dict[int, float] = {}
+        # Consecutive 429 count per (model, key) slot without an intervening success.
+        self._consecutive_429_by_slot: dict[str, int] = {}
         # Disabled by default in production: burst probing consumed precious RPD on
         # Hydrogen and sidelined thinking models whenever a cold start exceeded 5-7s.
         self._enable_key_probing = bool(enable_key_probing)
@@ -520,6 +540,40 @@ class GeminiGateway:
     def _clear_model_overload(self, model_id: str) -> None:
         self._model_overload_strikes.pop(model_id, None)
 
+    def _advance_rr_cursor(self, provider: str, model_id: str, key_index: int, pool_size: int) -> None:
+        """Advance the round-robin start offset for (provider, model_id) past `key_index` (1-based)."""
+        if pool_size <= 1 or key_index <= 0:
+            return
+        self._rr_cursor_by_model[(provider, model_id)] = key_index % pool_size
+
+    def _rotate_pool_by_cursor(self, items: list[Any], provider: str, model_id: str) -> list[Any]:
+        """Rotate `items` so the key at `_rr_cursor_by_model[(provider, model_id)]` comes first."""
+        n = len(items)
+        if n <= 1:
+            return list(items)
+        start = self._rr_cursor_by_model.get((provider, model_id), 0) % n
+        if start == 0:
+            return list(items)
+        return list(items[start:]) + list(items[:start])
+
+    def _is_key_recently_rate_limited(self, key_index: int, window_s: float = 90.0) -> bool:
+        ts = self._key_last_429_monotonic.get(key_index)
+        if ts is None:
+            return False
+        if (time.monotonic() - ts) >= window_s:
+            self._key_last_429_monotonic.pop(key_index, None)
+            return False
+        return True
+
+    @staticmethod
+    def _max_503_keys_for_pool(pool_size: int) -> int:
+        """Scale distinct-key 503 threshold with pool size while preventing multi-minute stalls."""
+        if pool_size >= 12:
+            return 4
+        if pool_size >= 6:
+            return 3
+        return 2
+
     def _get_key_rpm_limiter(self, key_index: int) -> SlidingWindowRateLimiter:
         limiter = self._rpm_limiters_by_key.get(key_index)
         if limiter is None:
@@ -540,11 +594,10 @@ class GeminiGateway:
 
     def _resolve_openrouter_key_pool(self, override_openrouter_keys: list[str] | None = None) -> list[tuple[int, str]]:
         """Return [(key_index_1based, api_key), ...] for OpenRouter without ever logging secrets."""
-        merged: list[str] = []
-        for raw in list(override_openrouter_keys or []) + self._settings.all_openrouter_api_keys:
-            k = raw.strip()
-            if k and k != "your_openrouter_api_key_here" and k not in merged:
-                merged.append(k)
+        merged = parse_api_key_list(
+            list(override_openrouter_keys or []) + self._settings.all_openrouter_api_keys,
+            placeholder="your_openrouter_api_key_here",
+        )
         return [(idx, key) for idx, key in enumerate(merged, start=1)]
 
     @staticmethod
@@ -823,7 +876,10 @@ class GeminiGateway:
         slots: list[tuple[str, int, Any, str]] = []
         for model_id in active_chain:
             if is_openrouter_model(model_id):
-                for or_idx, or_key in openrouter_pool:
+                rotated_or = self._rotate_pool_by_cursor(openrouter_pool, "openrouter", model_id)
+                for or_idx, or_key in rotated_or:
+                    if self._circuit_breaker.is_open(f"{model_id}@or_key{or_idx}"):
+                        continue
                     slots.append((model_id, or_idx, or_key, "openrouter"))
                 continue
 
@@ -847,34 +903,44 @@ class GeminiGateway:
             if not base_gemini_keys:
                 continue
 
-            def _tier_sort_key(item: tuple[int, Any, KeyProbeEntry | None]) -> tuple[int, int, float, int]:
-                k_idx, _cli, entry = item
-                if entry is None:
-                    return (1, 999, float("inf"), k_idx)
-                exact_hit = 0 if entry.best_model == model_id else 1
-                return (exact_hit, entry.best_model_tier, entry.latency_ms, k_idx)
+            if plan is not None:
+                def _tier_sort_key(item: tuple[int, Any, KeyProbeEntry | None]) -> tuple[int, int, float, int]:
+                    k_idx, _cli, entry = item
+                    if entry is None:
+                        return (1, 999, float("inf"), k_idx)
+                    exact_hit = 0 if entry.best_model == model_id else 1
+                    return (exact_hit, entry.best_model_tier, entry.latency_ms, k_idx)
 
-            tier_keys = sorted(base_gemini_keys, key=_tier_sort_key) if plan is not None else base_gemini_keys
-            for k_idx, cli, entry in tier_keys:
-                if (
-                    entry is not None
-                    and model_id in entry.exhausted_models
-                    and self._circuit_breaker.is_open(f"{model_id}@key{k_idx}")
-                ):
-                    continue
-                slots.append((model_id, k_idx, cli, "gemini"))
+                tier_keys = sorted(base_gemini_keys, key=_tier_sort_key)
+                for k_idx, cli, _entry in tier_keys:
+                    if self._circuit_breaker.is_open(f"{model_id}@key{k_idx}"):
+                        continue
+                    slots.append((model_id, k_idx, cli, "gemini"))
+            else:
+                rotated_keys = self._rotate_pool_by_cursor(base_gemini_keys, "gemini", model_id)
+                fresh_keys: list[tuple[int, Any]] = []
+                soft_429_keys: list[tuple[int, Any]] = []
+                for k_idx, cli, _entry in rotated_keys:
+                    if self._circuit_breaker.is_open(f"{model_id}@key{k_idx}"):
+                        continue
+                    if self._is_key_recently_rate_limited(k_idx):
+                        soft_429_keys.append((k_idx, cli))
+                    else:
+                        fresh_keys.append((k_idx, cli))
+                for k_idx, cli in fresh_keys + soft_429_keys:
+                    slots.append((model_id, k_idx, cli, "gemini"))
 
         if not slots:
             for model_id in active_chain:
                 if is_openrouter_model(model_id):
-                    for or_idx, or_key in openrouter_pool:
+                    for or_idx, or_key in self._rotate_pool_by_cursor(openrouter_pool, "openrouter", model_id):
                         slots.append((model_id, or_idx, or_key, "openrouter"))
                 elif _is_paid_only_gemini_model(model_id) and paid_client is not None:
                     slots.append((model_id, 0, paid_client, "gemini_paid"))
                 else:
                     if paid_client is not None and not base_gemini_keys:
                         slots.append((model_id, 0, paid_client, "gemini_paid"))
-                    for k_idx, cli, _ in base_gemini_keys:
+                    for k_idx, cli, _ in self._rotate_pool_by_cursor(base_gemini_keys, "gemini", model_id):
                         slots.append((model_id, k_idx, cli, "gemini"))
         return slots, entries_map
 
@@ -901,11 +967,10 @@ class GeminiGateway:
         if self._injected_clients is not None:
             return [(idx + 1, cli) for idx, cli in enumerate(self._injected_clients)]
 
-        merged_keys: list[str] = []
-        for raw in list(override_api_keys or []) + self._settings.all_gemini_api_keys:
-            k = raw.strip()
-            if k and k != "your_gemini_api_key_here" and k not in merged_keys:
-                merged_keys.append(k)
+        merged_keys = parse_api_key_list(
+            list(override_api_keys or []) + self._settings.all_gemini_api_keys,
+            placeholder="your_gemini_api_key_here",
+        )
 
         if not merged_keys:
             return []
@@ -1213,11 +1278,14 @@ class GeminiGateway:
             or self._openrouter_http_client is not None
         )
         last_error: Exception | None = None
-        switched_from_first = False
+        has_probe_plan = bool(entries_by_key)
+        switched_from_first = bool(slots and slots[0][0] != chain[0])
         skipped_by_cb = False
         attempted_slots = 0
         consecutive_503_by_model: dict[str, int] = {}
+        elapsed_503_by_model: dict[str, float] = {}
         skipped_models_this_call: set[str] = set()
+        keys_429_this_call: set[int] = set()
         timeout_floor = 0.05 if is_mocked else 6.0
         effective_timeout = max(timeout_floor, min(self._call_timeout, timeout_override_s or self._call_timeout))
         # In "Unlimited" mode (deadline_monotonic is None), NO synthetic cap should ever raise
@@ -1229,18 +1297,85 @@ class GeminiGateway:
                 return None
             return effective_deadline - time.monotonic()
 
-        def _find_next_distinct_model_slot(from_pos: int, cur_model: str) -> tuple[str, int, Any, str] | None:
-            for cand_m, cand_k, cand_cli, cand_prov in slots[from_pos + 1 :]:
+        def _provider_pool_size(s_provider: str) -> int:
+            if s_provider == "openrouter":
+                return total_or_keys
+            if s_provider == "gemini":
+                return total_gemini_keys
+            return 1
+
+        def _is_slot_blocked(s_model: str, s_key: int, s_prov: str) -> bool:
+            if s_model in skipped_models_this_call:
+                return True
+            if s_prov != "gemini_paid" and self._is_model_overloaded(s_model):
+                return True
+            return self._circuit_breaker.is_open(self._cb_key_for_slot(s_model, s_key, s_prov))
+
+        def _reprioritize_model_slots_from(start_pos: int, target_model: str) -> None:
+            """Stably place fresh Gemini keys ahead of keys that already hit 429 during this call."""
+            if has_probe_plan or not keys_429_this_call:
+                return
+            block_start: int | None = None
+            block_end = start_pos
+            for idx in range(start_pos, len(slots)):
+                cand_m, _cand_k, _cand_cli, cand_prov = slots[idx]
+                if cand_m == target_model and cand_prov == "gemini":
+                    if block_start is None:
+                        block_start = idx
+                    block_end = idx + 1
+                elif block_start is not None:
+                    break
+            if block_start is None or (block_end - block_start) <= 1:
+                return
+            block = slots[block_start:block_end]
+            fresh_block = [s for s in block if s[1] not in keys_429_this_call]
+            soft_block = [s for s in block if s[1] in keys_429_this_call]
+            if fresh_block and soft_block:
+                slots[block_start:block_end] = fresh_block + soft_block
+
+        def _find_next_distinct_model_slot(
+            from_pos: int,
+            cur_model: str,
+            *,
+            allow_reprioritize: bool = True,
+        ) -> tuple[str, int, Any, str] | None:
+            seen_reprioritized: set[str] = set()
+            idx = from_pos + 1
+            while idx < len(slots):
+                cand_m, cand_k, cand_cli, cand_prov = slots[idx]
                 if cand_m == cur_model:
+                    idx += 1
                     continue
-                if cand_m in skipped_models_this_call or self._is_model_overloaded(cand_m):
-                    continue
-                if self._circuit_breaker.is_open(self._cb_key_for_slot(cand_m, cand_k, cand_prov)):
+                if allow_reprioritize and cand_prov == "gemini" and cand_m not in seen_reprioritized:
+                    seen_reprioritized.add(cand_m)
+                    _reprioritize_model_slots_from(idx, cand_m)
+                    cand_m, cand_k, cand_cli, cand_prov = slots[idx]
+                if _is_slot_blocked(cand_m, cand_k, cand_prov):
+                    idx += 1
                     continue
                 return cand_m, cand_k, cand_cli, cand_prov
             return None
 
-        for slot_pos, (model_id, key_idx, client_or_key, provider) in enumerate(slots):
+        def _find_next_available_slot(
+            from_pos: int,
+            cur_model: str,
+            *,
+            allow_reprioritize: bool = True,
+        ) -> tuple[str, int, Any, str] | None:
+            for idx in range(from_pos + 1, len(slots)):
+                cand_m, cand_k, cand_cli, cand_prov = slots[idx]
+                if cand_m != cur_model:
+                    break
+                if not _is_slot_blocked(cand_m, cand_k, cand_prov):
+                    return cand_m, cand_k, cand_cli, cand_prov
+            return _find_next_distinct_model_slot(
+                from_pos,
+                cur_model,
+                allow_reprioritize=allow_reprioritize,
+            )
+
+        for slot_pos in range(len(slots)):
+            model_id, key_idx, client_or_key, provider = slots[slot_pos]
             rem_before_slot = _budget_remaining()
             if rem_before_slot is not None and rem_before_slot <= 2.5:
                 raise GeminiBudgetExceededError(
@@ -1258,21 +1393,25 @@ class GeminiGateway:
                     else self._get_key_rpm_limiter(key_idx)
                 )
             )
-            next_slot = slots[slot_pos + 1] if slot_pos + 1 < len(slots) else None
+            peek_next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=False)
             current_label = _slot_label(model_id, key_idx, provider)
-            next_label = _slot_label(next_slot[0], next_slot[1], next_slot[3]) if next_slot else None
+            peek_next_label = (
+                _slot_label(peek_next_slot[0], peek_next_slot[1], peek_next_slot[3])
+                if peek_next_slot
+                else None
+            )
 
             # Skip in 0 ms any model explicitly sidelined for this call or in global cooldown (Free Tier isolated from Tier 1)
             if (
                 model_id in skipped_models_this_call
                 or (provider != "gemini_paid" and self._is_model_overloaded(model_id))
-            ) and next_slot is not None:
+            ) and peek_next_slot is not None:
                 switched_from_first = True
                 continue
 
-            if self._circuit_breaker.is_open(cb_key) and next_slot is not None:
+            if self._circuit_breaker.is_open(cb_key) and peek_next_slot is not None:
                 reason = self._circuit_breaker.open_reason(cb_key) or "circuit_breaker_open"
-                logger.debug("Slot %s in cooldown (%s) -> skipping to %s", current_label, reason, next_label)
+                logger.debug("Slot %s in cooldown (%s) -> skipping to %s", current_label, reason, peek_next_label)
                 switched_from_first = True
                 skipped_by_cb = True
                 continue
@@ -1284,6 +1423,7 @@ class GeminiGateway:
 
             current_attempt_rank = attempted_slots
             attempted_slots += 1
+            slot_started_at = time.monotonic()
 
             # When switching to a fallback model or another key, inject the continuity summary!
             effective_sys = system_instruction or ""
@@ -1299,7 +1439,7 @@ class GeminiGateway:
             downgraded_for_empty = False
             timeout_downgrades = 0
             transient_retries_on_slot = 0
-            if not is_mocked and next_slot is not None:
+            if not is_mocked and peek_next_slot is not None:
                 if deadline_monotonic is None:
                     # Unlimited mode: allow real compute time for thinking models (Hydrogen / 3.8-Flash / 3.6-Flash)
                     base_slot_cap = min(
@@ -1314,7 +1454,7 @@ class GeminiGateway:
             else:
                 base_slot_cap = (
                     min(effective_timeout, 30.0 if deadline_monotonic is not None else 55.0)
-                    if (current_attempt_rank >= 1 and next_slot is not None)
+                    if (current_attempt_rank >= 1 and peek_next_slot is not None)
                     else effective_timeout
                 )
             slot_tools: list[types.Tool] | None = (
@@ -1388,7 +1528,7 @@ class GeminiGateway:
                         "Cycle time budget reached — stopping AI attempts."
                     )
                 if rem_attempt is not None:
-                    if next_slot is not None and rem_attempt > 10.0:
+                    if peek_next_slot is not None and rem_attempt > 10.0:
                         fair_share = max(5.5, rem_attempt * (0.52 if current_attempt_rank == 0 else 0.45))
                         slot_timeout = min(base_slot_cap, fair_share)
                     else:
@@ -1493,6 +1633,13 @@ class GeminiGateway:
                                     )
                                     continue
 
+                            next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                            next_label = (
+                                _slot_label(next_slot[0], next_slot[1], next_slot[3])
+                                if next_slot
+                                else None
+                            )
+                            self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
                             if next_slot is not None and next_label:
                                 switched_from_first = True
                                 logger.warning(
@@ -1514,6 +1661,15 @@ class GeminiGateway:
                             ) from last_error
 
                     self._clear_model_overload(winning_model_id)
+                    self._consecutive_429_by_slot.pop(cb_key, None)
+                    if winning_provider == "gemini":
+                        self._key_last_429_monotonic.pop(winning_key_idx, None)
+                    self._advance_rr_cursor(
+                        winning_provider,
+                        winning_model_id,
+                        winning_key_idx,
+                        _provider_pool_size(winning_provider),
+                    )
                     return response, winning_label, winning_thinking
                 except asyncio.CancelledError:
                     raise
@@ -1523,11 +1679,11 @@ class GeminiGateway:
                     lower_thinking = _step_down_thinking_level(
                         model_id,
                         effective_thinking,  # type: ignore[arg-type]
-                        aggressive=(deadline_monotonic is not None),
+                        aggressive=(deadline_monotonic is not None or switched_from_first or slot_timeout >= 40.0),
                     )
                     can_step_down = (
                         lower_thinking is not None
-                        and not (provider == "openrouter" and next_slot is not None)
+                        and not (provider == "openrouter" and peek_next_slot is not None)
                         and timeout_downgrades < 1
                         and attempt + 1 < max_slot_attempts
                         and (rem_after_timeout is None or rem_after_timeout >= 12.0)
@@ -1545,13 +1701,17 @@ class GeminiGateway:
                         )
                         continue
 
+                    self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
                     if provider == "openrouter":
                         skipped_models_this_call.add(model_id)
-                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id) or next_slot
+                        jump_slot = (
+                            _find_next_distinct_model_slot(slot_pos, model_id, allow_reprioritize=True)
+                            or _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                        )
                     else:
                         # On Gemini, a timeout NEVER bans the model globally across all keys:
                         # cleanly move to the next slot (another key of the same strong model or next tier).
-                        jump_slot = next_slot
+                        jump_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
                     jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3]) if jump_slot else None
                     logger.warning(
                         "Persistent timeout (%.1fs) on %s (thinking=%s) -> switching to %s (key quota preserved)",
@@ -1605,10 +1765,29 @@ class GeminiGateway:
                     if is_rate_limit:
                         daily = _is_daily_quota_error(exc)
                         retry_after = _extract_retry_after(exc)
-                        cooldown = 900.0 if daily else max(55.0, (retry_after or 0.0) + 2.0)
+                        strikes = self._consecutive_429_by_slot.get(cb_key, 0) + 1
+                        self._consecutive_429_by_slot[cb_key] = strikes
+                        if daily:
+                            cooldown = 900.0
+                        elif strikes >= 3:
+                            cooldown = 600.0
+                        elif strikes == 2:
+                            cooldown = 180.0
+                        else:
+                            cooldown = max(55.0, (retry_after or 0.0) + 2.0)
                         if key_entry is not None:
                             key_entry.exhausted_models.add(model_id)
+                        if provider == "gemini":
+                            self._key_last_429_monotonic[key_idx] = time.monotonic()
+                            keys_429_this_call.add(key_idx)
+                        self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
 
+                        next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                        next_label = (
+                            _slot_label(next_slot[0], next_slot[1], next_slot[3])
+                            if next_slot
+                            else None
+                        )
                         if next_slot is not None and next_label:
                             same_model_next_key = (
                                 next_slot[0] == model_id
@@ -1696,6 +1875,13 @@ class GeminiGateway:
                                 )
                                 continue
 
+                            self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
+                            next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                            next_label = (
+                                _slot_label(next_slot[0], next_slot[1], next_slot[3])
+                                if next_slot
+                                else None
+                            )
                             if next_slot is not None and next_label:
                                 switched_from_first = True
                                 if on_model_switch:
@@ -1705,7 +1891,7 @@ class GeminiGateway:
 
                         # Transient HTTP 500/502/503 or transport error:
                         # 1) One polite retry on the model's 1st key (recovers isolated 503 spikes in ~2s without losing the strong model),
-                        #    but NO double-retry on Key #2 if Key #1 already confirmed a 503 wave!
+                        #    but NO double-retry on Key #2+ if Key #1 already confirmed a 503 wave!
                         prior_503_count = consecutive_503_by_model.get(model_id, 0)
                         if prior_503_count == 0 and transient_retries_on_slot < 1 and self._max_retries >= 1:
                             backoff = (
@@ -1725,19 +1911,44 @@ class GeminiGateway:
                                 await asyncio.sleep(backoff)
                                 continue
 
-                        # 2) If still 503 after retry: PER-KEY cooldown (45s) + horizontal rotation to Key #2
-                        #    of the SAME strong model; once 2 distinct projects/keys fail with 503 on this model,
-                        #    confirm a global 503 wave and quickly move to the next strong tier!
+                        # 2) If still 503 after retry: PER-KEY cooldown (45s) + advance round-robin cursor +
+                        #    horizontal rotation to the next distinct key of the SAME strong model.
+                        #    The confirmation threshold scales gently with pool size (2 for <=5 keys, 3 for 6-11,
+                        #    4 for 12+ keys) bounded by a 25s per-model 503 time cap so a slow outage still exits fast.
                         consecutive_503_by_model[model_id] = prior_503_count + 1
+                        elapsed_503_by_model[model_id] = (
+                            elapsed_503_by_model.get(model_id, 0.0) + max(0.0, time.monotonic() - slot_started_at)
+                        )
                         self._circuit_breaker.trip(cb_key, cooldown_seconds=45.0, reason="503_key_cooldown")
+                        self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
 
+                        next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=False)
+                        next_label = (
+                            _slot_label(next_slot[0], next_slot[1], next_slot[3])
+                            if next_slot
+                            else None
+                        )
                         same_model_next_key = (
                             next_slot is not None
                             and next_slot[0] == model_id
                             and next_slot[3] == provider
                             and next_slot[1] != key_idx
                         )
-                        if same_model_next_key and next_label and consecutive_503_by_model[model_id] < 2:
+                        max_503_keys = self._max_503_keys_for_pool(_provider_pool_size(provider))
+                        rem_after_503 = _budget_remaining()
+                        within_503_time_cap = (
+                            consecutive_503_by_model[model_id] < 2
+                            or (
+                                elapsed_503_by_model[model_id] < 25.0
+                                and (rem_after_503 is None or rem_after_503 >= 20.0)
+                            )
+                        )
+                        if (
+                            same_model_next_key
+                            and next_label
+                            and consecutive_503_by_model[model_id] < max_503_keys
+                            and within_503_time_cap
+                        ):
                             switched_from_first = True
                             logger.warning(
                                 "Persistent HTTP %s on %s -> horizontal rotation to %s (same strong model)",
@@ -1757,7 +1968,7 @@ class GeminiGateway:
                                 reason="503_model_overloaded_skip",
                                 base_cooldown_s=60.0,
                             )
-                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id)
+                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id, allow_reprioritize=True)
                         if jump_slot is not None:
                             jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3])
                             switched_from_first = True
@@ -1796,7 +2007,7 @@ class GeminiGateway:
                     if status == 404:
                         skipped_models_this_call.add(model_id)
                         self._trip_model_overload(model_id, reason="http_404_model_not_found", base_cooldown_s=600.0)
-                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id)
+                        jump_slot = _find_next_distinct_model_slot(slot_pos, model_id, allow_reprioritize=True)
                         if jump_slot is not None:
                             jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3])
                             switched_from_first = True
@@ -1804,22 +2015,30 @@ class GeminiGateway:
                                 on_model_switch(current_label, jump_label, "http_404_key_or_model_error", 404, None)
                             break
 
-                    if status in (401, 402, 403, 404) and next_slot is not None and next_label:
-                        reason = (
-                            "http_402_insufficient_credits"
-                            if status == 402
-                            else f"http_{status}_key_or_model_error"
+                    if status in (401, 402, 403, 404):
+                        self._advance_rr_cursor(provider, model_id, key_idx, _provider_pool_size(provider))
+                        next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                        next_label = (
+                            _slot_label(next_slot[0], next_slot[1], next_slot[3])
+                            if next_slot
+                            else None
                         )
-                        if key_entry is not None:
-                            if status in (401, 403):
-                                key_entry.invalid_key = True
-                            else:
-                                key_entry.exhausted_models.add(model_id)
-                        self._circuit_breaker.trip(cb_key, cooldown_seconds=600.0, reason=reason)
-                        switched_from_first = True
-                        if on_model_switch:
-                            on_model_switch(current_label, next_label, reason, status, None)
-                        break
+                        if next_slot is not None and next_label:
+                            reason = (
+                                "http_402_insufficient_credits"
+                                if status == 402
+                                else f"http_{status}_key_or_model_error"
+                            )
+                            if key_entry is not None:
+                                if status in (401, 403):
+                                    key_entry.invalid_key = True
+                                else:
+                                    key_entry.exhausted_models.add(model_id)
+                            self._circuit_breaker.trip(cb_key, cooldown_seconds=600.0, reason=reason)
+                            switched_from_first = True
+                            if on_model_switch:
+                                on_model_switch(current_label, next_label, reason, status, None)
+                            break
 
                     if isinstance(exc, (genai_errors.APIError, OpenRouterAPIError)):
                         raise
@@ -1880,67 +2099,86 @@ class GeminiGateway:
                 raise GeminiBudgetExceededError(
                     f"Insufficient time budget to repair JSON for {response_schema.__name__}"
                 ) from parse_err
-            logger.warning("JSON repair required for %s (%s)", response_schema.__name__, parse_err)
-            repair_prompt = (
-                "Fix and strictly reformat the following JSON so that it conforms to the expected schema. "
-                "Do not alter any factual values and return only valid JSON.\n\n"
-                f"{raw_text}"
-            )
-            try:
-                repaired_resp, _, _ = await self._invoke_raw(
-                    contents=repair_prompt,
-                    config=config,
-                    role="fast",
-                    thinking_level="low",
-                    response_schema=response_schema,
-                    max_output_tokens=max_output_tokens,
-                    api_keys=api_keys,
-                    paid_api_key=paid_api_key,
-                    openrouter_api_keys=openrouter_api_keys,
-                    timeout_override_s=timeout_override_s,
-                    deadline_monotonic=deadline_monotonic,
-                    require_non_empty=True,
-                    on_model_switch=on_model_switch,
+
+            truncated_by_max_tokens = _is_max_tokens_finish_reason(response)
+            if not truncated_by_max_tokens:
+                logger.warning("JSON repair required for %s (%s)", response_schema.__name__, parse_err)
+                repair_prompt = (
+                    "Fix and strictly reformat the following JSON so that it conforms to the expected schema. "
+                    "Do not alter any factual values and return only valid JSON.\n\n"
+                    f"{raw_text}"
                 )
-                repaired_parsed = getattr(repaired_resp, "parsed", None)
-                if isinstance(repaired_parsed, response_schema):
-                    return repaired_parsed, model_used
-                repaired_clean = _strip_json_fences(_extract_response_text(repaired_resp))
-                return response_schema.model_validate_json(repaired_clean), model_used
-            except Exception as repair_err:
+                try:
+                    repaired_resp, _, _ = await self._invoke_raw(
+                        contents=repair_prompt,
+                        config=config,
+                        role="fast",
+                        thinking_level="low",
+                        response_schema=response_schema,
+                        max_output_tokens=max_output_tokens,
+                        api_keys=api_keys,
+                        paid_api_key=paid_api_key,
+                        openrouter_api_keys=openrouter_api_keys,
+                        timeout_override_s=timeout_override_s,
+                        deadline_monotonic=deadline_monotonic,
+                        require_non_empty=True,
+                        on_model_switch=on_model_switch,
+                    )
+                    repaired_parsed = getattr(repaired_resp, "parsed", None)
+                    if isinstance(repaired_parsed, response_schema):
+                        return repaired_parsed, model_used
+                    repaired_clean = _strip_json_fences(_extract_response_text(repaired_resp))
+                    return response_schema.model_validate_json(repaired_clean), model_used
+                except Exception as repair_err:
+                    if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 8.0:
+                        raise GeminiBudgetExceededError(
+                            f"Time budget reached during JSON repair for {response_schema.__name__}"
+                        ) from repair_err
+                    logger.warning(
+                        "JSON repair failed (%s) -> regenerating directly on fallback model %s",
+                        repair_err,
+                        config.fallback_model,
+                    )
+            else:
                 if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 8.0:
                     raise GeminiBudgetExceededError(
-                        f"Time budget reached during JSON repair for {response_schema.__name__}"
-                    ) from repair_err
-                # Last-resort safety net: regenerate directly on the fallback model with thinking_level="low"
+                        f"Time budget reached after MAX_TOKENS truncation for {response_schema.__name__}"
+                    ) from parse_err
                 logger.warning(
-                    "JSON repair failed (%s) -> regenerating directly on fallback model %s",
-                    repair_err,
-                    config.fallback_model,
+                    "JSON output truncated by MAX_TOKENS for %s on %s -> skipping flash-lite repair and regenerating with higher max_output_tokens",
+                    response_schema.__name__,
+                    model_used,
                 )
-                fallback_cfg = config.model_copy(update={"reasoning_model": config.fallback_model})
-                fb_resp, fb_model, _ = await self._invoke_raw(
-                    contents=contents,
-                    config=fallback_cfg,
-                    role="reasoning",
-                    system_instruction=system_instruction,
-                    thinking_level="low",
-                    response_schema=response_schema,
-                    max_output_tokens=max_output_tokens,
-                    api_keys=api_keys,
-                    paid_api_key=paid_api_key,
-                    openrouter_api_keys=openrouter_api_keys,
-                    timeout_override_s=timeout_override_s,
-                    deadline_monotonic=deadline_monotonic,
-                    handoff_context=handoff_context,
-                    require_non_empty=True,
-                    on_model_switch=on_model_switch,
-                )
-                fb_parsed = getattr(fb_resp, "parsed", None)
-                if isinstance(fb_parsed, response_schema):
-                    return fb_parsed, fb_model
-                fb_clean = _strip_json_fences(_extract_response_text(fb_resp))
-                return response_schema.model_validate_json(fb_clean), fb_model
+
+            # Regeneration fallback (bump max_output_tokens directly when output was truncated by MAX_TOKENS)
+            regen_max_tokens = (
+                min(32768, max(24576, (max_output_tokens or 16384) * 2))
+                if truncated_by_max_tokens
+                else max_output_tokens
+            )
+            fallback_cfg = config.model_copy(update={"reasoning_model": config.fallback_model})
+            fb_resp, fb_model, _ = await self._invoke_raw(
+                contents=contents,
+                config=fallback_cfg,
+                role="reasoning",
+                system_instruction=system_instruction,
+                thinking_level="low",
+                response_schema=response_schema,
+                max_output_tokens=regen_max_tokens,
+                api_keys=api_keys,
+                paid_api_key=paid_api_key,
+                openrouter_api_keys=openrouter_api_keys,
+                timeout_override_s=timeout_override_s,
+                deadline_monotonic=deadline_monotonic,
+                handoff_context=handoff_context,
+                require_non_empty=True,
+                on_model_switch=on_model_switch,
+            )
+            fb_parsed = getattr(fb_resp, "parsed", None)
+            if isinstance(fb_parsed, response_schema):
+                return fb_parsed, fb_model
+            fb_clean = _strip_json_fences(_extract_response_text(fb_resp))
+            return response_schema.model_validate_json(fb_clean), fb_model
 
     async def generate_with_tools(
         self,
@@ -2038,18 +2276,14 @@ class GeminiGateway:
             if candidates and getattr(candidates[0], "content", None) is not None:
                 conversation.append(candidates[0].content)
 
-            response_parts: list[types.Part] = []
-            for call in function_calls:
+            async def _execute_one_tool(call: Any) -> types.Part:
+                tool_name = getattr(call, "name", "")
                 rem_tool = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else None
                 if rem_tool is not None and rem_tool <= 10.0:
-                    response_parts.append(
-                        types.Part.from_function_response(
-                            name=getattr(call, "name", ""),
-                            response={"result": {"skipped": "time_budget_reached_conclude_now"}},
-                        )
+                    return types.Part.from_function_response(
+                        name=tool_name,
+                        response={"result": {"skipped": "time_budget_reached_conclude_now"}},
                     )
-                    continue
-                tool_name = getattr(call, "name", "")
                 raw_args = getattr(call, "args", None) or {}
                 tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
                 tool_timeout = min(14.0, max(3.0, rem_tool - 8.0)) if rem_tool is not None else 20.0
@@ -2062,12 +2296,17 @@ class GeminiGateway:
                 except Exception as tool_exc:
                     result = {"error": str(tool_exc)}
 
-                response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response={"result": json.loads(json.dumps(result, default=str))},
-                    )
+                return types.Part.from_function_response(
+                    name=tool_name,
+                    response={"result": json.loads(json.dumps(result, default=str))},
                 )
+
+            if len(function_calls) > 1:
+                response_parts: list[types.Part] = list(
+                    await asyncio.gather(*(_execute_one_tool(call) for call in function_calls))
+                )
+            else:
+                response_parts = [await _execute_one_tool(function_calls[0])]
 
             conversation.append(types.Content(role="user", parts=response_parts))
 

@@ -115,23 +115,38 @@ def _pil_from_bytes(image_bytes: bytes) -> Image.Image:
         return rgb
 
 
+_VPR_CALIBRATION: dict[str, tuple[float, float, float, float]] = {
+    # (cosine_floor, cosine_span, lock_floor, cross_season_floor)
+    "megaloc_dinov2_salad_8448": (0.12, 0.68, 0.28, 0.55),
+    "eigenplaces_resnet50_512": (0.18, 0.68, 0.34, 0.62),
+    "convnext_tiny_gem_768": (0.35, 0.55, 0.50, 0.74),
+    "spatial_hog_hsv_offline": (0.55, 0.42, 0.68, 0.84),
+    "histogram_fallback": (0.55, 0.42, 0.68, 0.84),
+}
+
+
 def compute_vpr_geometric_score(
     *,
     vpr_cosine: float,
     inliers: int,
     inlier_ratio: float,
     spatial_spread: float,
+    vpr_backend: str = "",
 ) -> int:
     """
-    Fuse global VPR similarity (MegaLoc/EigenPlaces) and RANSAC/MAGSAC geometric evidence onto [0, 100]
-    (CVPRW 2025 "To Match or Not to Match" principle: fuse global score + spatially spread inliers).
-    A score >= 75 requires genuine wide-spread 3D geometric consistency (anti-false-positive guard).
+    Fuse global VPR similarity (MegaLoc/EigenPlaces/ConvNeXt/HOG) and RANSAC/MAGSAC geometric evidence
+    onto [0, 100] (CVPRW 2025 "To Match or Not to Match" principle: fuse calibrated global score +
+    4x4 grid-spread inliers). A score >= 75 requires genuine wide-spread 3D geometric consistency.
     """
-    vpr_norm = max(0.0, min(1.0, (vpr_cosine - 0.15) / 0.72))
+    cos_floor, cos_span, lock_floor, cs_floor = _VPR_CALIBRATION.get(
+        vpr_backend,
+        (0.15, 0.72, 0.32, 0.62),
+    )
+    vpr_norm = max(0.0, min(1.0, (vpr_cosine - cos_floor) / max(1e-6, cos_span)))
     vpr_pts = vpr_norm * 100.0
 
-    # Penalize tiny clustered keypoints (e.g., an isolated logo)
-    spread_factor = 1.0 if spatial_spread >= 0.08 else (0.78 if spatial_spread >= 0.04 else 0.55)
+    # Penalize tightly clustered keypoints (e.g., all inliers inside 1/16th of the image on a single logo)
+    spread_factor = 1.0 if spatial_spread >= 0.125 else (0.78 if spatial_spread >= 0.06 else 0.55)
     eff_inliers = inliers * spread_factor
 
     if eff_inliers >= 45:
@@ -143,12 +158,12 @@ def compute_vpr_geometric_score(
     else:
         geo_pts = eff_inliers * 3.6
 
-    if inliers >= 28 and spatial_spread >= 0.05 and vpr_cosine >= 0.32:
+    if inliers >= 28 and spatial_spread >= 0.12 and vpr_cosine >= lock_floor:
         combined = 0.70 * geo_pts + 0.30 * vpr_pts
         return max(0, min(99, int(round(combined))))
 
     # Cross-season consensus (capped at 79 < auto-lock threshold 80: surfaces to Gemini without false auto-lock)
-    if inliers >= 22 and spatial_spread >= 0.12 and inlier_ratio >= 0.65 and vpr_cosine >= 0.62:
+    if inliers >= 22 and spatial_spread >= 0.12 and inlier_ratio >= 0.65 and vpr_cosine >= cs_floor:
         combined = 0.58 * geo_pts + 0.42 * vpr_pts
         return max(0, min(79, int(round(combined))))
 
@@ -376,13 +391,43 @@ class _LocalVisionEngine:
             return self._aliked_model, self._aliked_matcher
 
     def status(self) -> dict[str, Any]:
+        use_hub = os.environ.get("OPEN_RAVEN_DISABLE_HUB", "0") != "1"
+        disable_megaloc = os.environ.get("OPEN_RAVEN_DISABLE_MEGALOC", "0") == "1"
+        disable_xfeat = os.environ.get("OPEN_RAVEN_DISABLE_XFEAT", "0") == "1"
+        lg_capable = is_lightglue_available() and use_hub
+
+        if torch is None or tv_models is None:
+            vpr_backend = "histogram_fallback"
+        elif not use_hub:
+            vpr_backend = "spatial_hog_hsv_offline"
+        elif self._vpr_loaded:
+            vpr_backend = self._vpr_backend
+        elif disable_megaloc:
+            vpr_backend = "eigenplaces_resnet50_512 (lazy)"
+        else:
+            vpr_backend = "megaloc_dinov2_salad_8448 (lazy)"
+
+        if not use_hub:
+            matcher_backend = "opencv_sift_magsac" if (cv2 is not None and np is not None) else "unavailable"
+        elif self._matcher_loaded:
+            matcher_backend = self._matcher_backend
+        elif lg_capable:
+            if KF is not None and hasattr(KF, "XFeat") and not disable_xfeat:
+                matcher_backend = "kornia_xfeat_lighterglue_magsac (lazy)"
+            elif KF is not None and hasattr(KF, "ALIKED"):
+                matcher_backend = "kornia_aliked_lightglue_magsac (lazy)"
+            else:
+                matcher_backend = "kornia_disk_lightglue_magsac (lazy)"
+        elif cv2 is not None and np is not None:
+            matcher_backend = "opencv_sift_magsac"
+        else:
+            matcher_backend = "unavailable"
+
         return {
             "available": is_local_vision_available(),
-            "lightglue_capable": is_lightglue_available(),
-            "vpr_backend": self._vpr_backend if self._vpr_loaded else "megaloc_dinov2_salad_8448 (lazy)",
-            "matcher_backend": (
-                self._matcher_backend if self._matcher_loaded else "kornia_xfeat_lighterglue_magsac (lazy)"
-            ),
+            "lightglue_capable": lg_capable,
+            "vpr_backend": vpr_backend,
+            "matcher_backend": matcher_backend,
             "device": "cpu",
             "torch_version": getattr(torch, "__version__", None),
             "cpu_threads": torch.get_num_threads() if torch is not None else 0,
@@ -392,9 +437,20 @@ class _LocalVisionEngine:
 
     @staticmethod
     def _pil_to_vpr_tensor(pil_img: Image.Image, size: int = 256) -> Any:
+        """Resize while strictly preserving aspect ratio via ImageNet-mean letterboxing (no squishing)."""
         assert torch is not None and np is not None
-        resized = pil_img.resize((size, size), Image.Resampling.BILINEAR)
-        arr = np.asarray(resized, dtype=np.float32) / 255.0  # [H, W, 3]
+        w, h = pil_img.size
+        if w <= 0 or h <= 0 or w == h:
+            letterboxed = pil_img.resize((size, size), Image.Resampling.BILINEAR)
+        else:
+            scale = float(size) / float(max(w, h))
+            nw = max(1, min(size, int(round(w * scale))))
+            nh = max(1, min(size, int(round(h * scale))))
+            resized = pil_img.resize((nw, nh), Image.Resampling.BILINEAR)
+            # Fill letterbox borders with ImageNet mean RGB so normalized padding equals ~0.0
+            letterboxed = Image.new("RGB", (size, size), color=(124, 116, 104))
+            letterboxed.paste(resized, ((size - nw) // 2, (size - nh) // 2))
+        arr = np.asarray(letterboxed, dtype=np.float32) / 255.0  # [H, W, 3]
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         arr = (arr - mean) / std
@@ -535,9 +591,11 @@ class _LocalVisionEngine:
             return inliers, 0.0
 
         in_pts = pts0_f[inlier_mask]
-        dx = float(in_pts[:, 0].max() - in_pts[:, 0].min()) / max(1.0, float(q_w))
-        dy = float(in_pts[:, 1].max() - in_pts[:, 1].min()) / max(1.0, float(q_h))
-        spread = max(0.0, min(1.0, dx * dy))
+        # Fraction of occupied cells on a 4x4 grid (robust against 2-outlier bounding-box spoofing)
+        gx = np.clip((in_pts[:, 0] * 4.0 / max(1.0, float(q_w))).astype(np.int32), 0, 3)
+        gy = np.clip((in_pts[:, 1] * 4.0 / max(1.0, float(q_h))).astype(np.int32), 0, 3)
+        occupied_cells = len(set(zip(gx.tolist(), gy.tolist(), strict=True)))
+        spread = max(0.0, min(1.0, occupied_cells / 16.0))
         return inliers, round(spread, 4)
 
     def _extract_kornia_features(
@@ -772,6 +830,7 @@ class _LocalVisionEngine:
                 inliers=inliers,
                 inlier_ratio=in_ratio,
                 spatial_spread=spread,
+                vpr_backend=vpr_backend,
             )
             results.append(
                 LocalVisionMatch(
@@ -793,28 +852,31 @@ class _LocalVisionEngine:
             if rank_pos >= max(lg_limit, top_k_return) + 4:
                 break
 
-        # STEP 2b: High-precision ALIKED-n16 + LightGlue arbitration on ambiguous XFeat candidates (10..54 inliers)
-        # Dual critical role:
-        #   - Rejects false XFeat inliers on repetitive textures (trees, bricks, foliage -> ALIKED drops to ~0)
-        #   - Confirms and boosts hard true matches (viewpoint or season changes)
-        borderline_indices = [
-            idx for idx, m in enumerate(results) if 10 <= m.inliers < 55
-        ]
+        # STEP 2b: High-precision ALIKED-n16 + LightGlue arbitration on:
+        #   - Top-3 candidates by VPR cosine (recovers true matches with hard season/viewpoint shifts missed by XFeat)
+        #   - ANY candidate with XFeat inliers >= 12 (INCLUDING >= 55, so repetitive brick/window/foliage textures
+        #     cannot spoof a high-inlier lock without independent ALIKED confirmation!)
+        top_vpr_indices = sorted(
+            range(len(results)),
+            key=lambda idx: results[idx].vpr_cosine,
+            reverse=True,
+        )[:3]
+        geo_flagged_indices = sorted(
+            [idx for idx, m in enumerate(results) if m.inliers >= 12],
+            key=lambda idx: (results[idx].inliers, results[idx].vpr_cosine),
+            reverse=True,
+        )
+        arbiter_indices = list(dict.fromkeys([*geo_flagged_indices[:4], *top_vpr_indices]))[:6]
         has_time_for_aliked = deadline_monotonic is None or (deadline_monotonic - time.monotonic()) >= 5.5
         if (
             matcher_backend == "kornia_xfeat_lighterglue_magsac"
-            and borderline_indices
+            and arbiter_indices
             and has_time_for_aliked
         ):
             aliked_model, aliked_lg = self._ensure_aliked_confirmer()
             if aliked_model is not None and aliked_lg is not None:
                 aliked_q_caches: dict[int, dict[str, Any] | None] = {}
-                top_borderline = sorted(
-                    borderline_indices,
-                    key=lambda idx: (results[idx].inliers, results[idx].vpr_cosine),
-                    reverse=True,
-                )[:3]
-                for res_idx in top_borderline:
+                for res_idx in arbiter_indices:
                     if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 2.5:
                         break
                     orig_idx, best_q_idx = result_refs[res_idx]
@@ -840,8 +902,9 @@ class _LocalVisionEngine:
                         inliers=a_inliers,
                         inlier_ratio=a_ratio,
                         spatial_spread=a_spread,
+                        vpr_backend=vpr_backend,
                     )
-                    # ALIKED (128-d deformable) is authoritative in the ambiguous XFeat band (anti-false-positive AND hard recall)
+                    # ALIKED (128-d deformable) is authoritative for both anti-false-positive verification and hard recall
                     results[res_idx].raw_matches = a_raw
                     results[res_idx].inliers = a_inliers
                     results[res_idx].inlier_ratio = a_ratio

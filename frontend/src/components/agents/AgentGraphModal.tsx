@@ -1,4 +1,4 @@
-import { Cpu, Network, X } from "lucide-react";
+import { Cpu, X } from "lucide-react";
 import { useState } from "react";
 import type { ActiveInvestigation } from "../../hooks/useInvestigation";
 
@@ -26,37 +26,37 @@ const GRAPH_NODES: GraphNodeDef[] = [
     title: "Image & EXIF",
     subtitle: "Normalized Input",
     kind: "source",
-    x: 90,
-    y: 230,
+    x: 95,
+    y: 260,
     role: "Extracts EXIF/GPS/XMP metadata from the raw file, applies exif_transpose(), and produces the full-resolution UI image + 2048px working copy.",
     methods: ["Raw ExifRead", "PIL.ImageOps.exif_transpose", "Normalized [0, 1000] scale"],
   },
   {
-    id: "ForensicExtractorAgent",
-    title: "Forensic Extractor",
-    subtitle: "Agent 1 · Vision & HD OCR",
-    kind: "agent",
-    x: 295,
-    y: 230,
-    role: "Inspects the image using the GEOINT Playbook, extracts 8 to 16 micro-clues (lighting, vegetation, soil, utility poles, bollards, architecture), and maps the geographic footprint of each element.",
+    id: "NeuralGeoPrior",
+    title: "Neural Geo-Prior",
+    subtitle: "PLONK S² · GeoCLIP",
+    kind: "tool",
+    x: 305,
+    y: 95,
+    role: "Computes a global probabilistic location prior in parallel with Cycle 1 forensic extraction using local spherical diffusion and CLIP geo-embeddings.",
     methods: [
-      "Per-element Multi-Zone Intersection (GeoSpy-style)",
-      "Regional playbook (flora, soil, poles, bollards)",
-      "Multi-Crop HD OCR Zoom + Road Azimuth",
+      "PLONK CVPR 2025 S² Flow Matching",
+      "GeoCLIP multi-scale GPS gallery",
+      "Optional local Chipoint-2 index + spherical clustering",
     ],
   },
   {
-    id: "GeoHypothesizerAgent",
-    title: "Geo Hypothesizer",
-    subtitle: "Agent 2 · Convergence & >=95%",
+    id: "ForensicExtractorAgent",
+    title: "Forensic Extractor",
+    subtitle: "Agent 1 · Vision & Causal",
     kind: "agent",
-    x: 545,
-    y: 230,
-    role: "Targets the mathematical intersection where all element zones converge, filters reverse image matches below 95%, and pinpoints the exact village or street.",
+    x: 305,
+    y: 260,
+    role: "Inspects the image using the GEOINT Playbook, reconstructs causal scene context (platform, negative evidence, contradictions), extracts micro-clues, and maps per-element footprints.",
     methods: [
-      "Weighted spatial convergence + Anti-urban bias",
-      "Strict reverse image search (>= 95% threshold)",
-      "OSM village topology & Exclusion memory",
+      "Causal Scene Reconstruction ('Play the Scene')",
+      "Per-element Multi-Zone Intersection (GeoSpy-style)",
+      "Multi-Crop HD OCR Zoom + Road Azimuth",
     ],
   },
   {
@@ -64,67 +64,129 @@ const GRAPH_NODES: GraphNodeDef[] = [
     title: "Reverse >=95% & Web",
     subtitle: "Images · DDGS · Wikidata",
     kind: "tool",
-    x: 545,
-    y: 75,
-    role: "Runs reverse image search (rejecting any lookalike < 95%), DuckDuckGo, Wikipedia, and the Wikidata SPARQL geospatial graph.",
+    x: 550,
+    y: 95,
+    role: "Runs reverse image search (rejecting any lookalike < 95%), DuckDuckGo, Wikipedia, GeoMeta RAG, Overture Places, and the Wikidata SPARQL geospatial graph.",
     methods: [
       "Strict >= 95% reverse visual audit",
       "DuckDuckGo Search (ddgs) & Images",
-      "Wikidata SPARQL wikibase:around",
+      "Wikidata SPARQL wikibase:around & Overture Places",
+    ],
+  },
+  {
+    id: "GeoHypothesizerAgent",
+    title: "Geo Hypothesizer",
+    subtitle: "Agent 2 · Convergence",
+    kind: "agent",
+    x: 550,
+    y: 260,
+    role: "Targets the mathematical intersection where all element zones and neural priors converge, runs Cycle 2 Venn overlays and Cycle 3 street hunts, and ranks exact candidates.",
+    methods: [
+      "Weighted spatial convergence + Anti-urban bias",
+      "Cycle 2 2D dense-grid Venn intersection",
+      "OSM village topology & Exclusion memory",
     ],
   },
   {
     id: "ToolOSM",
     title: "OSM Geometry & 3D DEM",
-    subtitle: "Vectors · DEM Horizon · Sun",
+    subtitle: "Vectors · DEM · Sun",
     kind: "tool",
-    x: 545,
-    y: 385,
+    x: 550,
+    y: 425,
     role: "Mathematically aligns road azimuth and curvature against OSM polylines, triangulates 3D ridgelines on Terrarium DEM tiles, and verifies solar azimuth.",
     methods: [
       "OSM vector matcher (Azimuth + Curve + Junction)",
       "3D horizon triangulation (AWS Terrarium DEM)",
-      "Bellingcat OSM Proximity & Village Topology",
+      "Bellingcat OSM Proximity & QLever SPARQL",
+    ],
+  },
+  {
+    id: "PyTorchLocalVision",
+    title: "PyTorch Local Vision",
+    subtitle: "DINOv2 · LightGlue",
+    kind: "tool",
+    x: 795,
+    y: 95,
+    role: "Runs local GPU/CPU Visual Place Recognition (DINOv2 / MegaLoc embeddings) and SuperPoint + LightGlue geometric keypoint verification on Cycle 3 street-level galleries.",
+    methods: [
+      "Local DINOv2 / MegaLoc dense VPR reranking",
+      "SuperPoint + LightGlue homography inliers",
+      "6-view gnomonic 360° panorama slicing",
     ],
   },
   {
     id: "StreetImageryVerifierAgent",
     title: "Street & Aerial Verifier",
-    subtitle: "Agent 3 · Ground & Orthophoto",
+    subtitle: "Agent 3 · 360° & BEV",
     kind: "agent",
-    x: 790,
-    y: 230,
-    role: "Verifies multi-angle facades (±85°) on Panoramax/KartaView/Mapillary and, when street coverage is absent, stitches a centered HD satellite orthophoto verified by Gemini.",
+    x: 795,
+    y: 260,
+    role: "Verifies multi-angle facades via 6-view gnomonic 360° projection + Ground-to-OSM BEV across Panoramax, KartaView, Mapillary, Geograph, and StreetLevel plugins, with Esri orthophoto fallback.",
     methods: [
-      "Panoramax STAC + KartaView + Mapillary + Wikimedia",
+      "Panoramax STAC + KartaView + Mapillary + Geograph + Wikimedia",
+      "6-view gnomonic 360° projection + Ground-to-OSM BEV",
       "Aerial Verification via Esri Orthophoto Zoom 18/19",
-      "±85° lateral slicing of 360° panoramas",
       "6-view contact-sheet triage in 1 call",
+    ],
+  },
+  {
+    id: "CrossViewOSMMatcher",
+    title: "Cross-View OSM BEV",
+    subtitle: "GeoCalib · Road BEV",
+    kind: "tool",
+    x: 795,
+    y: 425,
+    role: "Estimates camera FOV, pitch, roll, and horizon geometry, inverse-projects the ground plane into a Bird's-Eye View, and scores alignment against OSM road and building vectors.",
+    methods: [
+      "Vanishing-point / GeoCalib camera calibration (FOV & pitch)",
+      "Inverse-perspective ground-to-BEV projection",
+      "OSM road + building footprint pose scoring",
+    ],
+  },
+  {
+    id: "AdversarialArbiterAgent",
+    title: "Adversarial Arbiter",
+    subtitle: "Agent 4 · ACH Audit",
+    kind: "agent",
+    x: 1025,
+    y: 260,
+    role: "Runs Analysis of Competing Hypotheses (ACH) falsification and provenance verification against tool outputs to emit SUPPORT, REFINE, or REFUTE verdicts and flag hallucinations.",
+    methods: [
+      "ACH falsification matrix across competing hypotheses",
+      "Tool-trace provenance ratio & hallucination flagging",
+      "Targeted refinement directives when REFINE / REFUTE",
     ],
   },
   {
     id: "OrchestratorAgent",
     title: "Orchestrator",
-    subtitle: "Agent 4 · Arbitration & Cycles",
+    subtitle: "Agent 5 · Arbitration",
     kind: "agent",
-    x: 1010,
-    y: 230,
-    role: "Drives the state machine, manages per-cycle time budgets, rotates automatically across Gemini API keys while preserving context, and locks the final verdict.",
+    x: 1225,
+    y: 260,
+    role: "Drives the state machine, manages per-cycle time budgets, rotates automatically across Gemini/OpenRouter API keys while preserving context, and locks the final verdict.",
     methods: [
       "Multi-Key API Pool + Full context handoff",
-      "Interactive cycle-by-cycle control",
-      "Street View / OSM links & Export generation",
+      "Interactive cycle-by-cycle control & rollback",
+      "ACH-aware final verdict & Export generation",
     ],
   },
 ];
 
 const GRAPH_EDGES: Array<{ from: string; to: string }> = [
+  { from: "InputImage", to: "NeuralGeoPrior" },
   { from: "InputImage", to: "ForensicExtractorAgent" },
+  { from: "NeuralGeoPrior", to: "ForensicExtractorAgent" },
   { from: "ForensicExtractorAgent", to: "GeoHypothesizerAgent" },
   { from: "ToolOSINT", to: "GeoHypothesizerAgent" },
   { from: "ToolOSM", to: "GeoHypothesizerAgent" },
+  { from: "GeoHypothesizerAgent", to: "PyTorchLocalVision" },
+  { from: "PyTorchLocalVision", to: "StreetImageryVerifierAgent" },
   { from: "GeoHypothesizerAgent", to: "StreetImageryVerifierAgent" },
-  { from: "StreetImageryVerifierAgent", to: "OrchestratorAgent" },
+  { from: "CrossViewOSMMatcher", to: "StreetImageryVerifierAgent" },
+  { from: "StreetImageryVerifierAgent", to: "AdversarialArbiterAgent" },
+  { from: "AdversarialArbiterAgent", to: "OrchestratorAgent" },
 ];
 
 export function AgentGraphModal({
@@ -151,14 +213,42 @@ export function AgentGraphModal({
       }
     }
     if (id === "InputImage" && investigation.imageUrl) return "done";
+    if (
+      id === "NeuralGeoPrior" &&
+      (investigation.neuralGeoClusters.length > 0 ||
+        investigation.feedEvents.some((e) => e.agent === "NeuralGeoPrior"))
+    ) {
+      return "done";
+    }
     if (id === "ForensicExtractorAgent" && investigation.clues.length > 0) return "done";
     if (id === "ToolOSINT" && investigation.webSearches.length > 0) return "done";
     if (id === "ToolOSM" && investigation.overpassQueries.length > 0) return "done";
     if (id === "GeoHypothesizerAgent" && investigation.candidates.length > 0) return "done";
+    if (
+      id === "PyTorchLocalVision" &&
+      (investigation.candidates.some((c) => c.source === "local_vpr_lightglue") ||
+        investigation.feedEvents.some((e) => e.agent === "PyTorchLocalVision"))
+    ) {
+      return "done";
+    }
+    if (
+      id === "CrossViewOSMMatcher" &&
+      (investigation.verifications.some((v) => v.crossview_osm_score !== null && v.crossview_osm_score !== undefined) ||
+        investigation.webSearches.some((w) => w.source === "crossview_osm") ||
+        investigation.feedEvents.some((e) => e.agent === "CrossViewOSMMatcher"))
+    ) {
+      return "done";
+    }
     if (id === "StreetImageryVerifierAgent" && investigation.verifications.length > 0) return "done";
+    if (id === "AdversarialArbiterAgent" && investigation.adversarialAudits.length > 0) return "done";
     if (id === "OrchestratorAgent" && investigation.verdict) return "done";
     return "idle";
   };
+
+  const latestAudit =
+    investigation.adversarialAudits.length > 0
+      ? investigation.adversarialAudits[investigation.adversarialAudits.length - 1]
+      : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xl">
@@ -166,7 +256,14 @@ export function AgentGraphModal({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <Network className="h-4 w-4 text-zinc-200" />
+            <div className="flex h-7 w-9 items-center justify-center rounded-lg border border-white/15 bg-black/80 px-1.5">
+              <img
+                src="/open-raven-mark.png"
+                alt="Open-Raven"
+                className="h-4 w-auto object-contain select-none"
+                draggable={false}
+              />
+            </div>
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-zinc-100">
                 Architecture &amp; Live Agent Graph
@@ -188,7 +285,7 @@ export function AgentGraphModal({
         {/* Body: Interactive SVG graph + Detail panel */}
         <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
           <div className="relative flex-1 min-h-0 bg-black/40 p-4 flex items-center justify-center overflow-auto">
-            <svg viewBox="0 0 1120 460" className="w-full h-full max-h-[480px] select-none">
+            <svg viewBox="0 0 1330 520" className="w-full h-full max-h-[500px] select-none">
               {/* Curved connections */}
               {GRAPH_EDGES.map((edge) => {
                 const a = nodeById.get(edge.from)!;
@@ -218,8 +315,8 @@ export function AgentGraphModal({
               {GRAPH_NODES.map((node) => {
                 const st = getNodeStatus(node.id);
                 const isSel = node.id === selectedNode.id;
-                const w = node.kind === "agent" ? 186 : 164;
-                const h = 68;
+                const w = node.kind === "agent" ? 176 : 162;
+                const h = 64;
                 const x0 = node.x - w / 2;
                 const y0 = node.y - h / 2;
 
@@ -343,6 +440,20 @@ export function AgentGraphModal({
               <div className="flex items-center justify-between">
                 <span>Verified candidates</span>
                 <span className="text-zinc-200">{investigation.verifications.length}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Neural geo clusters</span>
+                <span className="text-zinc-200">{investigation.neuralGeoClusters.length}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Adversarial ACH audits</span>
+                <span className="text-zinc-200">
+                  {latestAudit
+                    ? `${investigation.adversarialAudits.length} · ${latestAudit.overall_verdict} (${Math.round(
+                        latestAudit.provenance_verified_ratio * 100
+                      )}%)`
+                    : "0"}
+                </span>
               </div>
             </div>
           </div>

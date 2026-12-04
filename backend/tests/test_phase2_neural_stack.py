@@ -140,7 +140,7 @@ def test_neural_geo_prior_prompt_injection_and_markdown_export() -> None:
         previous_critiques=[],
         stage="region_city",
     )
-    assert "GLOBAL NEURAL PIXEL PRIOR" in prompt
+    assert "MACRO REGIONAL PIXEL PRIOR" in prompt
     assert "Salzburg, Austria" in prompt
     assert "PLONK_OSV_5M + GeoCLIP" in prompt
 

@@ -77,6 +77,9 @@ export function App() {
             status={state.status}
             exif={state.exif}
             clues={state.clues}
+            causalScene={state.causalScene}
+            neuralGeoClusters={state.neuralGeoClusters}
+            convergenceSummary={state.convergenceSummary}
             selectedClueId={selectedClueId}
             onSelectClue={setSelectedClueId}
             onUploadFiles={stageFilesForCycle1}
@@ -113,6 +116,9 @@ export function App() {
           intersectionOverlay={state.intersectionOverlay}
           candidates={state.candidates}
           verifications={state.verifications}
+          adversarialAudits={state.adversarialAudits}
+          causalScene={state.causalScene}
+          neuralGeoClusters={state.neuralGeoClusters}
           reverseSamples={state.reverseSamples}
           verdict={state.verdict}
           selectedCandidateId={selectedCandidateId}
@@ -149,6 +155,9 @@ export function App() {
                 zoneHistory={state.zoneHistory}
                 candidates={state.candidates}
                 verifications={state.verifications}
+                adversarialAudits={state.adversarialAudits}
+                causalScene={state.causalScene}
+                neuralGeoClusters={state.neuralGeoClusters}
                 reverseSamples={state.reverseSamples}
                 verdict={state.verdict}
                 selectedClueId={selectedClueId}

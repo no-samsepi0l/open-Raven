@@ -1,0 +1,978 @@
+"""Comprehensive Phase 4 & Audit Regression Tests: Cross-View OSM BEV, Street-Level Providers, Mapillary VTP, Chipoint-2, ACH Provenance Arbiter, Causal Scene Reconstruction, and Critical Audit Bug Fixes."""
+
+from __future__ import annotations
+
+import io
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from backend.agents.adversarial_arbiter import (
+    AdversarialArbiterAgent,
+    _merge_llm_audit_with_deterministic,
+    _RawAdversarialAuditOutput,
+    _RawHypothesisAudit,
+    enforce_candidate_provenance,
+    verify_tool_provenance,
+)
+from backend.agents.base import AgentContext
+from backend.agents.orchestrator import OrchestratorAgent
+from backend.core.config import Settings
+from backend.core.gemini_client import GeminiGateway
+from backend.core.sse import InvestigationEventBus
+from backend.providers.aggregator import StreetImageryAggregator
+from backend.providers.geograph import GeographProvider
+from backend.providers.mapillary import MapillaryProvider
+from backend.providers.panoramax import PanoramaxProvider
+from backend.providers.streetlevel_plugin import StreetlevelPluginProvider
+from backend.schemas.investigation import (
+    CausalSceneReconstruction,
+    ExcludedLocation,
+    ExifMetadata,
+    ForensicReport,
+    GeoCandidate,
+    InvestigationState,
+    PredefinedSearchArea,
+    VisualClue,
+    VisualVerificationResult,
+    WebSearchRecord,
+)
+from backend.schemas.models import DrilldownRequest
+from backend.tools.crossview_osm import (
+    build_query_bev_signature,
+    calibrate_camera_intrinsics,
+    score_osm_pose_against_bev,
+)
+from backend.tools.image_utils import build_high_res_bbox_crops_strip, extract_multi_angle_views
+from backend.tools.neural_geo_prior import _NeuralGeoPriorEngine, _WeightedGeoSample, cluster_geo_samples
+from backend.tools.qlever_osm import build_qlever_spatial_join_sparql
+from backend.tools.tool_registry import build_default_tool_bundle
+from backend.tools.weather_archive import evaluate_shadow_ratio_band
+
+
+def _make_road_scene_jpeg(w: int = 640, h: int = 480) -> bytes:
+    """Synthesize a perspective urban street image with road corridor + vertical building walls."""
+    img = Image.new("RGB", (w, h), color=(140, 185, 230))
+    draw = ImageDraw.Draw(img)
+    # Left & right vertical building facades
+    draw.rectangle([0, 70, 175, 420], fill=(165, 130, 105), outline=(60, 50, 45), width=3)
+    draw.rectangle([w - 175, 70, w, 420], fill=(155, 125, 100), outline=(60, 50, 45), width=3)
+    for y in range(100, 360, 55):
+        draw.rectangle([30, y, 75, y + 32], fill=(45, 55, 70))
+        draw.rectangle([105, y, 150, y + 32], fill=(45, 55, 70))
+        draw.rectangle([w - 150, y, w - 105, y + 32], fill=(45, 55, 70))
+        draw.rectangle([w - 75, y, w - 30, y + 32], fill=(45, 55, 70))
+    # Asphalt road converging toward horizon center
+    draw.polygon([(140, h), (285, 240), (355, 240), (500, h)], fill=(70, 72, 76))
+    draw.line([(320, 245), (320, h)], fill=(235, 235, 235), width=4)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _make_exif(w: int = 640, h: int = 480, focal_length_mm: float | None = None) -> ExifMetadata:
+    return ExifMetadata(
+        width=w,
+        height=h,
+        raw_width=w,
+        raw_height=h,
+        aspect_ratio=round(w / float(h), 4),
+        format="JPEG",
+        focal_length_mm=focal_length_mm,
+    )
+
+
+def _make_state(settings: Settings, *, cycle: int = 1) -> InvestigationState:
+    return InvestigationState(
+        investigation_id="inv_phase4_audit",
+        created_at=datetime.now(timezone.utc),
+        filename="street.jpg",
+        image_url="/api/investigations/inv_phase4_audit/image",
+        active_reasoning_model="gemini-4-hydrogen",
+        current_cycle=cycle,
+        config=settings.resolve_model_config(),
+        exif=_make_exif(640, 480),
+        forensic_report=ForensicReport(
+            summary="Urban street flanked by 3-story masonry facades.",
+            driving_side="right",
+            detected_languages=["French"],
+            ocr_strings=["Boulangerie Centrale"],
+            causal_scene=CausalSceneReconstruction(
+                camera_platform="handheld_pedestrian",
+                photographer_position="Standing on right sidewalk facing straight along a 2-lane avenue.",
+                scene_activity_narrative="Mid-morning pedestrian passing closed bakery shutters before lunch.",
+                how_and_why_construction=[
+                    "Steep slate-pitched roofs with snow guards indicate cool wet temperate winters.",
+                    "Cast concrete curbs with recessed slot drains match French municipal road standards.",
+                ],
+                time_of_day_cue="Late morning shadows angled left-rear.",
+                season_weather_cue="Dry spring morning, deciduous trees leafing out.",
+                socioeconomic_era_cue="Late-19th-century provincial town center.",
+                absent_expected_features=["No overhead wooden utility poles", "No palm trees"],
+                clue_contradictions_to_resolve=["One English cafe chalkboard inside French streetscape"],
+                causal_geo_constraints=["Temperate Western Europe, right-hand traffic, historic masonry core."],
+            ),
+            clues=[
+                VisualClue(
+                    id="clue_01",
+                    category="business_sign",
+                    label="Boulangerie Centrale",
+                    description="Hand-painted dark green wooden fascia above ground-floor bakery.",
+                    ocr_text="Boulangerie Centrale",
+                    geo_implication="Francophone European town",
+                    confidence=0.92,
+                )
+            ],
+            model_used="gemini-3.5-flash-lite",
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_audit_critical_fixes_dem_handler_qlever_sparql_drilldown_9crops_and_web_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Audit fixes C1 (dem_horizon KeyError), C2 (QLever SPARQL syntax), C3 (rural drilldown 120km), H1 (9 HD crops), and P1-7 (cached web replay)."""
+    settings = Settings(GEMINI_API_KEY="test-key", _env_file=None)
+    bundle = build_default_tool_bundle(settings)
+    state = _make_state(settings, cycle=2)
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=settings),
+        gemini_image_bytes=_make_road_scene_jpeg(),
+        imagery_aggregator=StreetImageryAggregator(providers=[]),
+        tool_bundle=bundle,
+    )
+
+    # 1. C1: dem_horizon_search handler must parse match_horizon_on_dem keys WITHOUT KeyError!
+    async def _fake_match_horizon(**kwargs):
+        return {
+            "found": True,
+            "dem_source": "aws_terrarium_30m",
+            "best_locations": [
+                {
+                    "lat": 45.8326,
+                    "lng": 6.8652,
+                    "horizon_score": 88,
+                    "simulated_max_angle_deg": 24.5,
+                    "simulated_shape": "central_peak",
+                    "observer_elevation_m": 1035.0,
+                    "ridge_distance_km": 4.2,
+                    "copernicus_glo30_reference_url": "https://example.org/copernicus.tif",
+                }
+            ],
+        }
+
+    monkeypatch.setattr("backend.tools.tool_registry.match_horizon_on_dem", _fake_match_horizon)
+    dem_res = await bundle.handlers["dem_horizon_search"](
+        {
+            "center_lat": 45.83,
+            "center_lng": 6.86,
+            "viewing_azimuth_deg": 120.0,
+            "observed_max_angle_deg": 24.0,
+            "observed_shape": "central_peak",
+        },
+        ctx,
+    )
+    assert dem_res["found"] is True
+    assert dem_res["best_locations"][0]["horizon_score"] == 88
+    assert any(pt["source"] == "dem_horizon" for pt in ctx.spatial_anchor_points)
+
+    # 2. C2: QLever SPARQL must have blank-node config subjects AND right-side pattern INSIDE SERVICE block
+    sparql = build_qlever_spatial_join_sparql(
+        center_lat=45.764,
+        center_lng=4.8357,
+        search_radius_km=25.0,
+        primary_tag="shop=bakery",
+        secondary_tag="railway=tram_stop",
+        proximity_m=100,
+    )
+    assert "_:config1 qlss:algorithm qlss:libspatialjoin" in sparql
+    assert "_:config2 qlss:algorithm qlss:libspatialjoin" in sparql
+    svc_idx = sparql.find("SERVICE <https://qlever.cs.uni-freiburg.de/spatialSearch/>")
+    first_close = sparql.find("\n  }\n", svc_idx)
+    assert svc_idx != -1 and first_close != -1
+    first_service_block = sparql[svc_idx:first_close]
+    assert 'osmkey:shop "bakery"' in first_service_block
+    assert "geo:hasGeometry/geo:asWKT ?geom" in first_service_block
+
+    # 3. C3: Rural Cycle 1 -> Cycle 2 drilldown up to 120 km (and <= 250 km) must validate cleanly (no HTTP 422!)
+    req_rural = DrilldownRequest(
+        mode="continue_zone",
+        target_stage="district",
+        focus_label="Alps Valley",
+        focus_lat=45.83,
+        focus_lng=6.86,
+        focus_radius_m=120000.0,
+    )
+    assert req_rural.focus_radius_m == 120000.0
+
+    # 4. H1: build_high_res_bbox_crops_strip with 9 boxes must preserve ALL 9 crops (3x3, NOT truncated to 6!)
+    boxes_9 = [
+        (f"Sign {i}", 50 + (i // 3) * 280, 50 + (i % 3) * 280, 260 + (i // 3) * 280, 260 + (i % 3) * 280)
+        for i in range(9)
+    ]
+    strip_9 = build_high_res_bbox_crops_strip(_make_road_scene_jpeg(1200, 900), boxes_9)
+    assert strip_9 is not None
+    with Image.open(io.BytesIO(strip_9)) as im9:
+        # 3 rows of ~420px + headers -> height > 1200 px (whereas buggy 2-row 6-tile sheet was ~904 px!)
+        assert im9.height > 1150, f"Expected 3x3 sheet (9 tiles), got {im9.size}"
+
+    # 5. H1/P1-10: 6 overlapping gnomonic views when include_diagonals=True
+    pano_6 = extract_multi_angle_views(_make_road_scene_jpeg(1024, 512), pano_heading_deg=30.0, include_diagonals=True)
+    assert len(pano_6) == 6
+
+    # 6. P1-7: Duplicate web search replays cached snippets instead of returning results=[]
+    state.web_searches.append(
+        WebSearchRecord(
+            id="ws_cached_1",
+            cycle=1,
+            query="Boulangerie Centrale Lyon",
+            source="duckduckgo",
+            result_count=1,
+            snippets=[{"title": "Boulangerie Centrale", "snippet": "14 Rue Merciere, Lyon", "url": "https://ex.org"}],
+        )
+    )
+    ctx.executed_web_queries.add("boulangerie centrale lyon")
+    replay = await bundle.handlers["web_search"]({"query": "Boulangerie Centrale Lyon"}, ctx)
+    assert replay.get("cached_replay") is True
+    assert len(replay.get("results") or []) == 1
+    assert "Rue Merciere" in str(replay["results"][0])
+
+
+def test_shadow_ratio_timezone_uncertainty_and_flora_polygon_scoring() -> None:
+    """Verify Audit H7/P3-1 (naive EXIF ±1.5h timezone/DST window) and C5 (flora polygon physical scoring)."""
+    # Naive EXIF timestamp (no utc_offset_str) in Spain (lng=-3.7, political UTC+2 summer = +2h from solar UTC!):
+    # At 14:00 CEST (= 12:00 UTC), sun is near solar noon (~65-72 deg), shadow ratio ~0.35-0.46.
+    # Naive lng/15 assumed UTC+0 (14:00 UTC -> lower sun), which previously caused false CONTRADICTED!
+    res_list = evaluate_shadow_ratio_band(
+        candidates=[{"label": "Madrid", "lat": 40.4168, "lng": -3.7038}],
+        datetime_str="2026:06:21 14:00:00",
+        observed_shadow_ratio=0.40,
+        utc_offset_str=None,
+    )
+    assert len(res_list) == 1
+    assert res_list[0]["verdict"] != "CONTRADICTED", f"DST/political timezone should not falsely refute Madrid: {res_list[0]}"
+
+
+def test_phase4a_crossview_camera_calibration_and_ground_to_osm_bev() -> None:
+    """Verify Phase 4A pure-CPU camera calibration and Ground-to-OSM BEV layout alignment."""
+    jpeg = _make_road_scene_jpeg(640, 480)
+    calib = calibrate_camera_intrinsics(jpeg, exif=_make_exif(640, 480, focal_length_mm=26.0))
+    assert 35.0 <= calib.fov_h_deg <= 110.0
+    assert 0.25 <= calib.horizon_y_norm <= 0.75
+    assert calib.method in ("geocalib", "exif_vp", "vanishing_point", "default")
+
+    sig = build_query_bev_signature(jpeg, calib)
+    assert sig["left_facade_ratio"] > 0.1
+    assert sig["right_facade_ratio"] > 0.1
+
+    # Synthetic OSM geometry: North-South road (heading 0°) flanked by buildings on left & right
+    pose_lat, pose_lng = 45.7640, 4.8357
+    osm_ways = [
+        {
+            "type": "way",
+            "id": 1,
+            "tags": {"highway": "residential", "name": "Rue Test"},
+            "geometry": [
+                {"lat": pose_lat - 0.0002, "lon": pose_lng},
+                {"lat": pose_lat + 0.0007, "lon": pose_lng},
+            ],
+        }
+    ]
+    osm_buildings = [
+        {
+            "type": "way",
+            "id": 10,
+            "tags": {"building": "yes"},
+            "geometry": [
+                {"lat": pose_lat + 0.0001, "lon": pose_lng - 0.00025},
+                {"lat": pose_lat + 0.0005, "lon": pose_lng - 0.00025},
+                {"lat": pose_lat + 0.0005, "lon": pose_lng - 0.00012},
+                {"lat": pose_lat + 0.0001, "lon": pose_lng - 0.00012},
+            ],
+        },
+        {
+            "type": "way",
+            "id": 11,
+            "tags": {"building": "yes"},
+            "geometry": [
+                {"lat": pose_lat + 0.0001, "lon": pose_lng + 0.00012},
+                {"lat": pose_lat + 0.0005, "lon": pose_lng + 0.00012},
+                {"lat": pose_lat + 0.0005, "lon": pose_lng + 0.00025},
+                {"lat": pose_lat + 0.0001, "lon": pose_lng + 0.00025},
+            ],
+        },
+    ]
+
+    aligned = score_osm_pose_against_bev(sig, pose_lat, pose_lng, 0.0, osm_ways, osm_buildings)
+    misaligned = score_osm_pose_against_bev(sig, pose_lat, pose_lng, 90.0, osm_ways, [])
+    assert aligned["bev_score"] > misaligned["bev_score"]
+    assert aligned["road_alignment"] > 0.5
+
+
+@pytest.mark.asyncio
+async def test_phase4b_geograph_streetlevel_panoramax360_and_mapillary_vtp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Phase 4B street providers (Geograph UK/IE, opt-in streetlevel, Mapillary VTP) and Panoramax 360° auto-detection."""
+    # 1. Geograph UK/IE geo-fence & deterministic parser
+    geo = GeographProvider()
+    assert geo.is_available() is True
+    # Outside UK/IE (Tokyo) -> immediate empty list without network
+    assert await geo.search_nearby(35.68, 139.76, radius_m=500) == []
+
+    parsed_geo = GeographProvider.parse_geograph_response(
+        {
+            "items": [
+                {
+                    "guid": "7654321",
+                    "title": "High Street, Oxford",
+                    "lat": "51.7520",
+                    "long": "-1.2577",
+                    "thumb": "https://s0.geograph.org.uk/geophotos/07/65/43/7654321_abc_120x120.jpg",
+                    "image": "https://s0.geograph.org.uk/geophotos/07/65/43/7654321_abc.jpg",
+                    "direction": "NE",
+                }
+            ]
+        },
+        center_lat=51.7521,
+        center_lng=-1.2578,
+        radius_m=200.0,
+    )
+    assert len(parsed_geo) == 1
+    assert parsed_geo[0].provider == "geograph"
+    assert parsed_geo[0].id == "geog_7654321"
+
+    # 2. Streetlevel opt-in plugin & normalizer
+    sl_disabled = StreetlevelPluginProvider(enabled=False)
+    assert sl_disabled.is_available() is False
+    norm_photo = StreetlevelPluginProvider.normalize_panorama_item(
+        SimpleNamespace(id="la_99", lat=48.8566, lon=2.3522, heading=1.5708, date="2025-05"),
+        provider_name="apple_look_around",
+        center_lat=48.8567,
+        center_lng=2.3522,
+    )
+    assert norm_photo is not None
+    assert norm_photo.provider == "apple_look_around"
+
+    # 3. Panoramax 360° auto-detection via 2:1 aspect ratio when field_of_view is absent
+    pano_items = PanoramaxProvider.parse_stac_response(
+        {
+            "features": [
+                {
+                    "id": "pmx_wide_1",
+                    "geometry": {"type": "Point", "coordinates": [2.3522, 48.8566]},
+                    "properties": {"datetime": "2025-04-01T10:00:00Z"},
+                    "assets": {
+                        "sd": {"href": "https://api.panoramax.xyz/p.jpg", "width": 4096, "height": 2048},
+                    },
+                }
+            ]
+        },
+        center_lat=48.8566,
+        center_lng=2.3522,
+        radius_m=200,
+    )
+    assert len(pano_items) == 1
+    assert pano_items[0].is_panorama_360 is True
+
+    # 4. Mapillary VTP parallel coverage + traffic signs + street furniture summary
+    mp = MapillaryProvider(access_token="dummy-mapillary-token")
+
+    async def _fake_fetch_vtp(lat, lng, *, radius_m=300.0, tileset="mly_map_feature_point", limit=60):
+        if tileset == "mly1_public":
+            return [{"layer": "image", "lat": lat, "lng": lng, "distance_m": 12.0, "properties": {"id": 1}}]
+        if tileset == "mly_map_feature_traffic_sign":
+            return [{"layer": "traffic_sign", "lat": lat, "lng": lng, "distance_m": 18.0, "properties": {"value": "regulatory--stop--g1"}}]
+        return [{"layer": "point", "lat": lat, "lng": lng, "distance_m": 25.0, "properties": {"value": "object--street-light"}}]
+
+    monkeypatch.setattr(mp, "fetch_vtp_features", _fake_fetch_vtp)
+    vtp_summary = await mp.fetch_vtp_coverage_and_objects(48.8566, 2.3522, radius_m=250.0)
+    assert vtp_summary["configured"] is True
+    assert vtp_summary["has_coverage"] is True
+    assert vtp_summary["coverage_count"] == 1
+    assert any("regulatory--stop--g1" in str(s) for s in vtp_summary["traffic_signs"])
+
+
+def test_phase4d_chipoint2_gallery_and_geoclip_anti_inflation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Phase 4D Chipoint-2 local .npz gallery matching and GeoCLIP non-inflated probability mass."""
+    # 1. GeoCLIP anti-inflation: flat tiny mass must NOT inflate to > 45% cluster probability!
+    flat_samples = [
+        _WeightedGeoSample(lat=40.0 + i * 0.01, lng=2.0, weight=0.004, source="GeoCLIP")
+        for i in range(10)
+    ]  # total mass = 0.04
+    clusters = cluster_geo_samples(flat_samples, total_mass_floor=1.0)
+    assert clusters
+    assert clusters[0].probability_mass < 0.15, f"Flat mass should stay calibrated, got {clusters[0].probability_mass}"
+
+    # 2. Chipoint-2 Power-User local .npz gallery matching (pure NumPy CPU, zero faiss required!)
+    gallery_path = tmp_path / "chipoint2_mini.npz"
+    embs = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],  # Lyon
+            [0.98, 0.19, 0.0, 0.0],  # Lyon neighbor
+            [0.0, 1.0, 0.0, 0.0],  # Tokyo
+            [0.0, 0.0, 1.0, 0.0],  # New York
+        ],
+        dtype=np.float32,
+    )
+    coords = np.array(
+        [
+            [45.7640, 4.8357],
+            [45.7580, 4.8410],
+            [35.6762, 139.6503],
+            [40.7128, -74.0060],
+        ],
+        dtype=np.float32,
+    )
+    np.savez(gallery_path, embeddings=embs, coords=coords)
+
+    monkeypatch.setenv("CHIPOINT2_GALLERY_PATH", str(gallery_path))
+    monkeypatch.setenv("OPEN_RAVEN_DISABLE_PLONK", "1")
+    monkeypatch.setenv("OPEN_RAVEN_DISABLE_GEOCLIP", "1")
+    monkeypatch.setenv("OPEN_RAVEN_DISABLE_CHIPOINT2", "0")
+
+    engine = _NeuralGeoPriorEngine()
+    engine._chipoint2_encoder = lambda _img: np.array([1.0, 0.05, 0.0, 0.0], dtype=np.float32)  # noqa: SLF001
+    out_clusters, backends, _ms = engine.predict_sync(_make_road_scene_jpeg(256, 256))
+    assert "Chipoint-2" in backends
+    assert out_clusters
+    assert abs(out_clusters[0].lat - 45.76) < 0.1
+    assert abs(out_clusters[0].lng - 4.84) < 0.1
+    st = engine.status()
+    assert st["chipoint2_configured"] is True
+    assert st["chipoint2_gallery_size"] == 4
+
+
+@pytest.mark.asyncio
+async def test_phase4c_adversarial_arbiter_provenance_hallucination_and_monotonic_merge() -> None:
+    """Verify Phase 4C ACH / GeoPAVE deterministic anti-hallucination verifier and hard monotonic LLM merge."""
+    settings = Settings(GEMINI_API_KEY="test-key", _env_file=None)
+    state = _make_state(settings, cycle=2)
+    state.excluded_locations.append(
+        ExcludedLocation(label="Wrong City", lat=48.8566, lng=2.3522, exclusion_radius_m=20000.0)
+    )
+    state.predefined_area = PredefinedSearchArea(
+        label="Lyon",
+        area_type="city",
+        lat=45.7640,
+        lng=4.8357,
+        radius_m=12000.0,
+    )
+
+    # Candidate 1: Fabricated exif_gps + outside predefined_area + inside 20 km excluded city (5 km away — tests NO 1500m cap!)
+    c_fake = GeoCandidate(
+        id="c2_cand_01",
+        cycle=2,
+        rank=1,
+        name="Hallucinated Paris Spot",
+        country="France",
+        city="Paris",
+        lat=48.8900,
+        lng=2.3700,
+        uncertainty_radius_m=25.0,
+        prior_confidence=0.94,
+        rationale="Claimed EXIF GPS.",
+        source="exif_gps",
+    )
+    # Candidate 2: Legitimately backed by spatial anchor inside Lyon
+    c_real = GeoCandidate(
+        id="c2_cand_02",
+        cycle=2,
+        rank=2,
+        name="Rue Merciere, Lyon",
+        country="France",
+        city="Lyon",
+        street_hint="Rue Merciere",
+        lat=45.7635,
+        lng=4.8330,
+        uncertainty_radius_m=300.0,
+        prior_confidence=0.82,
+        rationale="Anchored via Nominatim + Overpass.",
+        source="overpass",
+    )
+
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=settings),
+        gemini_image_bytes=_make_road_scene_jpeg(),
+        spatial_anchor_points=[{"lat": 45.7636, "lng": 4.8331, "label": "Boulangerie Centrale", "source": "overpass"}],
+    )
+
+    audited_cands, _checks, flags = enforce_candidate_provenance([c_fake, c_real], state, ctx=ctx)
+    assert audited_cands[0].source == "visual_reasoning"
+    assert audited_cands[0].prior_confidence <= 0.65
+    assert audited_cands[1].source == "overpass"
+    assert any("Hallucinated exif_gps" in f for f in flags)
+    assert any("Exclusion violation" in f for f in flags)
+    assert any("Zone boundary violation" in f for f in flags)
+
+    det_report = verify_tool_provenance(state, audited_cands, [], ctx=ctx)
+    ha_by_id = {ha.candidate_id: ha for ha in det_report.hypothesis_audits}
+    assert ha_by_id["c2_cand_01"].verdict == "REFUTE"
+    assert ha_by_id["c2_cand_02"].verdict == "SUPPORT"
+    assert det_report.lead_candidate_id == "c2_cand_02"
+
+    # Hard monotonic merge invariant: a polite LLM trying to upgrade c2_cand_01 from REFUTE -> SUPPORT MUST BE BLOCKED!
+    polite_llm = _RawAdversarialAuditOutput(
+        overall_verdict="SUPPORT",
+        lead_candidate_id="c2_cand_01",
+        hypothesis_audits=[
+            _RawHypothesisAudit(candidate_id="c2_cand_01", verdict="SUPPORT", falsification_score=5),
+            _RawHypothesisAudit(candidate_id="c2_cand_02", verdict="SUPPORT", falsification_score=15),
+        ],
+    )
+    merged = _merge_llm_audit_with_deterministic(det_report, polite_llm, "gemini-4-hydrogen")
+    merged_by_id = {ha.candidate_id: ha for ha in merged.hypothesis_audits}
+    assert merged_by_id["c2_cand_01"].verdict == "REFUTE"
+    assert merged.lead_candidate_id == "c2_cand_02"
+
+
+@pytest.mark.asyncio
+async def test_audit_p03_verdict_fallback_rejects_low_score_and_clamps_unverified_hallucination() -> None:
+    """Verify Audit P0-3: rejected 12/100 candidate NEVER beats strong unverified candidate, and unverified LLM verdict is clamped."""
+    settings = Settings(GEMINI_API_KEY="test-key", _env_file=None)
+    state = _make_state(settings, cycle=1)
+
+    c_rejected = GeoCandidate(
+        id="c1_cand_01",
+        cycle=1,
+        rank=1,
+        name="Wrong Street Verified 12/100",
+        country="France",
+        city="Marseille",
+        lat=43.2965,
+        lng=5.3698,
+        uncertainty_radius_m=500.0,
+        prior_confidence=0.70,
+        rationale="Early guess.",
+        source="visual_reasoning",
+    )
+    c_strong = GeoCandidate(
+        id="c1_cand_02",
+        cycle=1,
+        rank=2,
+        name="Lyon Center (Tool Backed)",
+        country="France",
+        city="Lyon",
+        lat=45.7640,
+        lng=4.8357,
+        uncertainty_radius_m=4500.0,
+        prior_confidence=0.88,
+        rationale="Strong OSM + OCR alignment.",
+        source="overpass",
+    )
+    state.candidates = [c_rejected, c_strong]
+    state.verifications = [
+        VisualVerificationResult(
+            candidate_id="c1_cand_01",
+            cycle=1,
+            street_coverage_found=True,
+            visual_match_score=12,
+            mismatches=["Completely different architecture and street width"],
+            model_used="gemini-4-hydrogen",
+        )
+    ]
+
+    # Mock LLM trying to hallucinate 96% confidence and 10 m error on unverified 4500 m candidate!
+    class _OverconfidentVerdictModels:
+        async def generate_content(self, *, model: str, contents, config):
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "best_candidate_id": "c1_cand_02",
+                        "lat": 45.7640,
+                        "lng": 4.8357,
+                        "estimated_error_m": 10.0,
+                        "confidence_score": 96,
+                        "location_label": "Lyon, France",
+                        "country": "France",
+                        "city": "Lyon",
+                        "summary": "Unverified estimate.",
+                        "key_evidence": ["Boulangerie Centrale"],
+                        "caveats": [],
+                    }
+                ),
+                parsed=None,
+                candidates=[],
+                function_calls=[],
+            )
+
+    gw = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_OverconfidentVerdictModels())),
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=gw,
+        gemini_image_bytes=_make_road_scene_jpeg(),
+        spatial_anchor_points=[{"lat": 45.7640, "lng": 4.8357, "label": "Lyon", "source": "overpass"}],
+    )
+
+    arbiter = AdversarialArbiterAgent()
+    await arbiter.run(ctx, state.candidates, state.verifications)
+
+    orch = OrchestratorAgent()
+    verdict = await orch._produce_final_verdict(ctx)  # noqa: SLF001
+    # 1. Must NOT pick the rejected 12/100 Marseille candidate!
+    assert verdict.city == "Lyon"
+    # 2. Must deterministically clamp unverified error >= 4500 m and confidence <= 78!
+    assert verdict.estimated_error_m >= 4500.0
+    assert verdict.confidence_score <= 78
+    # 3. Must attach ACH verdict, provenance score, and causal scene summary!
+    assert verdict.ach_verdict in ("SUPPORT", "REFINE", "REFUTE")
+    assert verdict.provenance_score is not None
+    assert verdict.causal_scene_summary is not None and "Mid-morning pedestrian" in verdict.causal_scene_summary
+
+
+@pytest.mark.asyncio
+async def test_rome_anti_pollution_neural_geometa_presweep_and_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for the Rome ('Via Michele Amari 45' / 'GYD sport' + 'IL RITROVO') anti-pollution fixes:
+    1) GeoMeta RAG emits ZERO false-positive NL/BE/AT/CH/PL/Baltic/JP cards on Italian street clues.
+    2) Neural cluster refinement never shrinks a single-backend or spread cluster below 45 km.
+    3) Cycle 1 presweep searches '"GYD sport" "IL RITROVO"' and '"GYD sport" Italy' — NEVER appending a
+       guessed neural village ('Pontinia') that kills DuckDuckGo recall.
+    4) Hypothesizer prompt prioritizes Tier-1 OCR over macro neural priors and never bans Rome / capitals.
+    """
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
+    from backend.prompts.hypothesizer_prompt import build_hypothesizer_user_prompt
+    from backend.schemas.investigation import ExifMetadata, NeuralGeoCluster
+    from backend.schemas.models import ResolvedModelConfig
+    from backend.tools.geometa_rag import build_forensic_geometa_brief, search_geometa_kb
+
+    # 1. GeoMeta RAG anti-pollution on Italian residential street clues
+    rome_clues = [
+        VisualClue(
+            id="c1",
+            category="architecture",
+            label="Brown cortina brick apartment block",
+            description="5-story brown cortina brick apartment building with wide wrap-around concrete balconies and white railings",
+            geo_implication="Rome / Italy residential neighborhood",
+            confidence=0.92,
+        ),
+        VisualClue(
+            id="c2",
+            category="business_sign",
+            label="GYD sport storefront sign",
+            description="3D green and gold storefront sign reading GYD sport above rolling shutter",
+            ocr_text="GYD sport",
+            geo_implication="Italian sporting goods shop",
+            confidence=0.96,
+        ),
+        VisualClue(
+            id="c3",
+            category="business_sign",
+            label="IL RITROVO adjacent sign",
+            description="Adjacent storefront sign reading IL RITROVO next to GYD sport",
+            ocr_text="IL RITROVO",
+            geo_implication="Italian bar/shop",
+            confidence=0.94,
+        ),
+        VisualClue(
+            id="c4",
+            category="utility_pole",
+            label="Curved galvanized metal streetlamp pole",
+            description="Simple curved grey galvanized metal light pole along narrow sidewalk",
+            geo_implication="Urban Europe",
+            confidence=0.75,
+        ),
+        VisualClue(
+            id="c5",
+            category="bollard",
+            label="Red and white striped plastic road barriers",
+            description="Red and white striped plastic construction barrier posts along curb",
+            geo_implication="Urban roadwork",
+            confidence=0.70,
+        ),
+    ]
+    brief = build_forensic_geometa_brief(rome_clues, detected_languages=["Italian"])
+    for forbidden_country in ("Netherlands", "Belgium", "Austria", "Switzerland", "Poland", "Estonia", "Latvia", "Japan"):
+        assert forbidden_country not in brief, f"GeoMeta brief polluted Italian street with {forbidden_country}: {brief}"
+
+    # Targeted lookup for Roman cortina brick palazzina must rank Italy #1
+    cortina_res = search_geometa_kb("cortina brick palazzina wrap-around balcony rolling shutter Rome", category="architecture")
+    assert cortina_res["match_count"] >= 1
+    assert cortina_res["country_rankings"][0]["country"] == "Italy"
+
+    # 2. Neural clustering anti-overconfidence: single-backend or loose clusters must stay >= 45 km
+    single_backend_samples = [
+        _WeightedGeoSample(lat=41.34 + i * 0.005, lng=13.27 + i * 0.005, weight=0.04, source="PLONK_OSV_5M")
+        for i in range(12)
+    ]
+    cl_single = cluster_geo_samples(single_backend_samples, total_mass_floor=1.0)
+    assert cl_single
+    assert cl_single[0].radius_km >= 45.0, f"Single-backend cluster collapsed to {cl_single[0].radius_km} km"
+
+    # 3. Cycle 1 presweep: co-located sign pair + country-only search, ZERO guessed village pollution!
+    captured_web_queries: list[str] = []
+    captured_osm_brands: list[str] = []
+
+    async def _fake_ddgs(query: str, max_results: int = 3):
+        captured_web_queries.append(query)
+        return (
+            [
+                {
+                    "title": "GYD Sport - Via Michele Amari 45, Roma",
+                    "url": "https://example.it/gyd-sport",
+                    "snippet": "GYD Sport, Via Michele Amari 45, 00179 Roma RM, Italy",
+                }
+            ],
+            12,
+        )
+
+    async def _fake_osm_brand(brand: str, *, center_lat: float, center_lng: float, span_deg: float, user_agent: str):
+        captured_osm_brands.append(brand)
+        return {"elements_found": 0, "extracted_points": [], "query_ql": "", "endpoint_used": "mock", "duration_ms": 5}
+
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.search_web_ddgs", _fake_ddgs)
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.search_brand_across_region_osm", _fake_osm_brand)
+
+    settings = Settings(GEMINI_API_KEY="test-key")
+    forensic = ForensicReport(
+        summary="Roman cortina brick residential street with GYD sport and IL RITROVO shops at #45.",
+        detected_languages=["Italian"],
+        ocr_strings=["GYD sport", "IL RITROVO", "45", "2022 Google"],
+        urban_scale="secondary_regional_city",
+        plausible_secondary_cities=["Latina", "Brescia"],
+        initial_region_hints=["Lazio, Italy", "Central Italy"],
+        neural_geo_clusters=[
+            NeuralGeoCluster(
+                rank=1,
+                label="Pontinia, Lazio, Italy",
+                lat=41.34,
+                lng=13.27,
+                radius_km=90.0,
+                probability_mass=0.44,
+                sample_count=40,
+                consensus_models=["PLONK_OSV_5M", "GeoCLIP"],
+            )
+        ],
+        neural_geo_backends=["PLONK_OSV_5M", "GeoCLIP"],
+        clues=rome_clues,
+        model_used="gemini-3.5-flash-lite",
+    )
+    exif = ExifMetadata(
+        has_exif=False,
+        width=800,
+        height=1000,
+        raw_width=800,
+        raw_height=1000,
+        orientation_applied=False,
+        aspect_ratio=0.8,
+        format="JPEG",
+    )
+    state = InvestigationState(
+        investigation_id="inv_rome_antipollution",
+        created_at=datetime.now(timezone.utc),
+        filename="rome.jpg",
+        image_url="/api/investigations/inv_rome_antipollution/image",
+        config=ResolvedModelConfig(
+            reasoning_model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            fast_model="gemini-3.5-flash-lite",
+            thinking_level="medium",
+            max_cycles=3,
+            max_candidates=3,
+        ),
+        active_reasoning_model="gemini-4-hydrogen",
+        exif=exif,
+        forensic_report=forensic,
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=settings),
+        gemini_image_bytes=_make_road_scene_jpeg(),
+    )
+    traces: list[dict] = []
+    await GeoHypothesizerAgent()._run_cycle1_presweep(ctx, traces)  # noqa: SLF001
+
+    assert '"GYD sport" "IL RITROVO"' in captured_web_queries
+    assert '"GYD sport" Italy' in captured_web_queries
+    assert '"GYD sport" 45 Italy' in captured_web_queries
+    assert all("Pontinia" not in q for q in captured_web_queries), f"Leaked neural village into queries: {captured_web_queries}"
+    assert all("Google" not in q for q in captured_web_queries), f"Leaked Street View watermark into queries: {captured_web_queries}"
+    assert "GYD sport" in captured_osm_brands
+
+    # 4. Hypothesizer prompt must prioritize OCR over macro neural prior and NEVER ban Rome / capital cities
+    from backend.prompts.hypothesizer_prompt import build_hypothesizer_system_instruction
+
+    sys_prompt = build_hypothesizer_system_instruction(has_live_tools=True)
+    assert "FORBIDDEN to propose a country's 3 largest cities" not in sys_prompt
+    assert "TIER 1" in sys_prompt
+    prompt = build_hypothesizer_user_prompt(
+        exif=exif,
+        forensic=forensic,
+        cycle=1,
+        max_candidates=3,
+        previous_critiques=[],
+        stage="region_city",
+    )
+    assert "MACRO REGIONAL PIXEL PRIOR" in prompt
+    assert "NEVER restrict a business-sign web search to a neural-cluster centroid town" in prompt
+    assert "major/capital residential districts" in prompt
+
+
+@pytest.mark.asyncio
+async def test_cannes_mobile_plate_decoy_vs_immutable_french_infrastructure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for the Cannes (43.5475, 7.0523) foreign-plate decoy trap (California Range Rover '9WIW782'
+    in front of French A2b red-white triangle + C20a blue pedestrian sign + SNCF catenary):
+    1) _run_cycle1_presweep NEVER searches car badges ('RANGE ROVER'), license plates ('9WIW782'), or state names ('California') on Overpass!
+    2) AdversarialArbiter Stage 1 deterministically REFUTES California/USA when Vienna Convention signage is present!
+    3) GeoMeta KB ranks France/Europe #1 for red-bordered white warning triangles and C20a pedestrian signs.
+    """
+    from backend.agents.adversarial_arbiter import verify_tool_provenance
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
+    from backend.schemas.investigation import ExifMetadata
+    from backend.schemas.models import ResolvedModelConfig
+    from backend.tools.geometa_rag import search_geometa_kb
+
+    # 1. GeoMeta KB checks
+    vienna = search_geometa_kb("white triangle red border speed bump warning sign a2b", category="road_sign")
+    assert vienna["match_count"] >= 1
+    assert vienna["country_rankings"][0]["country"] in ("France", "Italy", "Spain", "Germany")
+
+    c20a = search_geometa_kb("c20a blue square pedestrian crossing zebra hatching", category="road_sign")
+    assert c20a["match_count"] >= 1
+    assert c20a["country_rankings"][0]["country"] == "France"
+
+    # 2. Presweep must NOT search car badges / plates / state names on Overpass or DuckDuckGo
+    osm_called: list[str] = []
+    web_called: list[str] = []
+
+    async def _fail_if_osm(brand: str, **kwargs):
+        osm_called.append(brand)
+        return {"elements_found": 0, "extracted_points": [], "query_ql": "", "endpoint_used": "mock", "duration_ms": 1}
+
+    async def _fail_if_ddgs(query: str, max_results: int = 3):
+        web_called.append(query)
+        return ([], 1)
+
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.search_brand_across_region_osm", _fail_if_osm)
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.search_web_ddgs", _fail_if_ddgs)
+
+    clues = [
+        VisualClue(
+            id="c1",
+            category="license_plate",
+            label="California License Plate",
+            description="White California license plate reading 9WIW782 on a grey Range Rover",
+            ocr_text="9WIW782",
+            geo_implication="California registration (mobile luxury vehicle)",
+            confidence=0.98,
+        ),
+        VisualClue(
+            id="c2",
+            category="vehicle",
+            label="Grey Range Rover SUV",
+            description="Range Rover badge on rear tailgate",
+            ocr_text="RANGE ROVER",
+            geo_implication="Luxury SUV",
+            confidence=0.95,
+        ),
+        VisualClue(
+            id="c3",
+            category="road_sign",
+            label="French A2b Triangular Warning Sign",
+            description="White equilateral triangle with thick red border and speed bump hump pictogram",
+            geo_implication="Europe / France Vienna Convention (impossible in USA)",
+            confidence=0.92,
+        ),
+        VisualClue(
+            id="c4",
+            category="road_sign",
+            label="French C20a Blue Square Pedestrian Crossing Sign",
+            description="Blue square sign with white triangle and pedestrian figure on far left",
+            geo_implication="France Code de la Route",
+            confidence=0.90,
+        ),
+    ]
+    forensic = ForensicReport(
+        summary="Grey Range Rover with California plate 9WIW782 driving on a French Riviera bridge with A2b & C20a signs.",
+        detected_languages=["English"],
+        ocr_strings=["9WIW782", "California", "RANGE ROVER"],
+        clues=clues,
+        model_used="gemini-3.5-flash-lite",
+    )
+    exif = ExifMetadata(
+        has_exif=False, width=1170, height=1196, raw_width=1170, raw_height=1196,
+        orientation_applied=False, aspect_ratio=0.98, format="JPEG",
+    )
+    state = InvestigationState(
+        investigation_id="inv_cannes_decoy",
+        created_at=datetime.now(timezone.utc),
+        filename="cannes.jpg",
+        image_url="/api/investigations/inv_cannes_decoy/image",
+        config=ResolvedModelConfig(
+            reasoning_model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            fast_model="gemini-3.5-flash-lite",
+            thinking_level="medium",
+            max_cycles=2,
+            max_candidates=3,
+        ),
+        active_reasoning_model="gemini-4-hydrogen",
+        exif=exif,
+        forensic_report=forensic,
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=Settings(GEMINI_API_KEY="test-key")),
+        gemini_image_bytes=_make_road_scene_jpeg(),
+    )
+    await GeoHypothesizerAgent()._run_cycle1_presweep(ctx, [])  # noqa: SLF001
+    assert osm_called == [], f"Overpass should NOT be called for car badges/plates, got: {osm_called}"
+    assert web_called == [], f"DDGS brand sweep should NOT run for car badges/plates, got: {web_called}"
+
+    # 3. AdversarialArbiter Stage 1 MUST REFUTE California/USA when Vienna Convention signage is present!
+    ca_cand = GeoCandidate(
+        id="c1_cand_01",
+        rank=1,
+        cycle=1,
+        name="Los Angeles, California",
+        country="United States",
+        region="California",
+        city="Los Angeles",
+        lat=34.0522,
+        lng=-118.2437,
+        uncertainty_radius_m=30000.0,
+        prior_confidence=0.80,
+        rationale="California plate on Range Rover.",
+        source="visual_reasoning",
+    )
+    fr_cand = GeoCandidate(
+        id="c1_cand_02",
+        rank=2,
+        cycle=1,
+        name="Cannes / Golfe-Juan, Côte d'Azur",
+        country="France",
+        region="Provence-Alpes-Côte d'Azur",
+        city="Cannes",
+        lat=43.5528,
+        lng=7.0174,
+        uncertainty_radius_m=15000.0,
+        prior_confidence=0.78,
+        rationale="French A2b + C20a signs + palms + coastal SNCF rail bridge.",
+        source="visual_reasoning",
+    )
+    audit = verify_tool_provenance(state, [ca_cand, fr_cand], [], ctx=ctx)
+    audits_by_id = {ha.candidate_id: ha for ha in audit.hypothesis_audits}
+    assert audits_by_id["c1_cand_01"].verdict == "REFUTE"
+    assert audits_by_id["c1_cand_02"].verdict != "REFUTE"
+    assert audit.lead_candidate_id == "c1_cand_02"

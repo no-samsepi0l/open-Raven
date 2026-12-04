@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Literal
 
 from google.genai import types
@@ -15,6 +17,7 @@ from backend.prompts.forensic_prompt import (
 )
 from backend.schemas.investigation import (
     BoundingBox,
+    CausalSceneReconstruction,
     ClueCategory,
     ClueFootprintZone,
     EnvironmentType,
@@ -28,9 +31,50 @@ from backend.tools.image_utils import build_exhaustiveness_inspection_sheet, bui
 from backend.tools.local_ocr import extract_ocr_from_image_async, extract_ocr_on_crops_async, is_local_ocr_available
 from backend.tools.spatial_intersection import compute_clue_zone_intersections
 
+logger = logging.getLogger(__name__)
+
 _TEXT_CLUE_CATEGORIES: frozenset[str] = frozenset(
     {"business_sign", "road_sign", "license_plate", "language_script", "reflection_interior", "transit", "other"}
 )
+
+_PASS2_CATEGORY_PRIORITY: dict[str, int] = {
+    "reflection_interior": 0,
+    "road_sign": 1,
+    "license_plate": 2,
+    "business_sign": 3,
+    "street_furniture": 4,
+    "bollard": 5,
+    "utility_pole": 6,
+    "architecture": 7,
+    "language_script": 8,
+    "transit": 9,
+}
+
+_PASS2_CROP_CATEGORIES: frozenset[str] = frozenset(_PASS2_CATEGORY_PRIORITY.keys()) | _TEXT_CLUE_CATEGORIES
+
+
+def _pass2_box_sort_key(clue: VisualClue) -> tuple[int, int, float, float]:
+    """Prioritize high-value forensic categories and readable mid-sized boxes over blurry low-confidence junk."""
+    cat_rank = _PASS2_CATEGORY_PRIORITY.get(clue.category, 20)
+    if clue.bbox is None:
+        return (cat_rank, 2, 0.0, -clue.confidence)
+    bw = max(1, clue.bbox.xmax - clue.bbox.xmin)
+    bh = max(1, clue.bbox.ymax - clue.bbox.ymin)
+    area = float(bw * bh)
+    # Prefer readable boxes (600..250000 in [0..1000]^2) rather than tiny unreadable specks or full-frame boxes
+    is_readable_band = 0 if 600.0 <= area <= 250_000.0 else 1
+    return (cat_rank, is_readable_band, -min(area, 180_000.0), -float(clue.confidence))
+
+
+def _is_high_conf_clean_ascii_ocr(text: str) -> bool:
+    """Guard against RapidOCR CJK/symbol hallucinations when Pass 2 VLM validation did not run."""
+    clean = text.strip()
+    if len(clean) < 2:
+        return False
+    if not all(32 <= ord(ch) <= 126 for ch in clean):
+        return False
+    alnum_cnt = sum(1 for ch in clean if ch.isalnum())
+    return alnum_cnt >= 2 and (alnum_cnt / float(len(clean))) >= 0.5
 
 
 class _RawClueFootprintZone(BaseModel):
@@ -68,6 +112,14 @@ class _RawMicroSweepOutput(BaseModel):
     clue_ocr_updates: list[_RawClueOcrUpdate] = Field(default_factory=list)
     refined_ocr_strings: list[str] = Field(default_factory=list)
     micro_details: list[str] = Field(default_factory=list)
+    contradiction_alerts: list[str] = Field(
+        default_factory=list,
+        description="Explicit infrastructure-vs-mobile-object contradictions (e.g., foreign/US plate on a car in Europe).",
+    )
+    corrected_region_hints: list[str] = Field(
+        default_factory=list,
+        description="Corrected country/region hints if Pass 2 fixed-infrastructure evidence contradicts Pass 1.",
+    )
 
 
 _RawZoomOcrOutput = _RawMicroSweepOutput
@@ -99,6 +151,7 @@ class _RawForensicOutput(BaseModel):
     driving_side: Literal["left", "right", "unknown"] = "unknown"
     detected_languages: list[str] = Field(default_factory=list)
     ocr_strings: list[str] = Field(default_factory=list)
+    causal_scene: CausalSceneReconstruction | None = None
     initial_region_hints: list[str] = Field(default_factory=list)
     clues: list[_RawVisualClue] = Field(default_factory=list)
 
@@ -194,7 +247,7 @@ class ForensicExtractorAgent(BaseAgent):
             config=ctx.state.config,
             role="fast",
             system_instruction=build_forensic_system_instruction(),
-            thinking_level="low",
+            thinking_level="medium",
             max_output_tokens=16384,
             api_keys=ctx.api_keys,
             paid_api_key=ctx.paid_api_key,
@@ -241,13 +294,19 @@ class ForensicExtractorAgent(BaseAgent):
             and max(exif.width, exif.height) >= 640
             and not ctx.is_time_budget_low(reserve_s=42.0)
         )
+        pass2_contradictions: list[str] = []
+        pass2_corrected_hints: list[str] = []
         if can_run_micro_sweep and ctx.full_res_image_bytes:
+            sorted_pass2_clues = sorted(
+                [cl for cl in clues if cl.bbox is not None and cl.category in _PASS2_CROP_CATEGORIES],
+                key=_pass2_box_sort_key,
+            )
             priority_boxes = [
                 (c.label, c.bbox.ymin, c.bbox.xmin, c.bbox.ymax, c.bbox.xmax)
-                for c in sorted(clues, key=lambda item: item.confidence)
-                if c.bbox is not None and c.category in _TEXT_CLUE_CATEGORIES
+                for c in sorted_pass2_clues
+                if c.bbox is not None
             ]
-            # Dedicated HD multi-crop strip for the top 9 text/sign/plate boxes (with automatic mirror flip on reflections!)
+            # Dedicated HD multi-crop strip for the top 9 priority boxes (with automatic mirror flip on reflections!)
             hd_crop_boxes = [
                 (
                     c.label,
@@ -257,10 +316,7 @@ class ForensicExtractorAgent(BaseAgent):
                     c.bbox.xmax,
                     c.category == "reflection_interior",
                 )
-                for c in sorted(
-                    [cl for cl in clues if cl.bbox is not None and cl.category in _TEXT_CLUE_CATEGORIES],
-                    key=lambda item: (0 if item.category == "reflection_interior" else 1, item.confidence),
-                )[:9]
+                for c in sorted_pass2_clues[:9]
                 if c.bbox is not None
             ]
             sheet_bytes = build_exhaustiveness_inspection_sheet(
@@ -273,31 +329,54 @@ class ForensicExtractorAgent(BaseAgent):
                 else None
             )
 
-            # Local optical OCR via RapidOCR (PP-OCRv6 ONNX, $0 CPU) on HD crops / storefront reflections
-            local_ocr_hits: list[dict[str, object]] = []
+            # Local optical OCR via RapidOCR (PP-OCRv6 ONNX, $0 CPU) on HD crops + up to 2 extra photos.
+            # CRITICAL ANTI-HALLUCINATION: NEVER append raw RapidOCR outputs to ocr_seen before Pass 2 VLM verification!
+            unverified_rapidocr_hints: list[dict[str, object]] = []
             if is_local_ocr_available():
                 try:
                     if hd_crop_boxes:
-                        local_ocr_hits = await extract_ocr_on_crops_async(
+                        unverified_rapidocr_hints = await extract_ocr_on_crops_async(
                             ctx.full_res_image_bytes,
                             hd_crop_boxes,
                             min_score=0.55,
-                            max_crops=6,
+                            max_crops=9,
                         )
                     else:
-                        local_ocr_hits = await extract_ocr_from_image_async(
+                        unverified_rapidocr_hints = await extract_ocr_from_image_async(
                             ctx.full_res_image_bytes,
                             try_mirror=False,
                             min_score=0.62,
                         )
-                    for hit in local_ocr_hits:
-                        txt_val = str(hit.get("text") or "").strip()
-                        sc_val = float(hit.get("score") or 0.0)
-                        if txt_val and sc_val >= 0.72 and txt_val not in ocr_seen:
-                            ocr_seen.append(txt_val)
-                except Exception:
-                    local_ocr_hits = []
+                except asyncio.CancelledError:
+                    raise
+                except Exception as ocr_exc:
+                    logger.debug("Local RapidOCR on primary image failed: %s", ocr_exc)
+                    unverified_rapidocr_hints = []
 
+                # Also run RapidOCR on up to 2 additional photos if attached
+                for ex_idx, extra_img in enumerate(ctx.additional_images[:2], start=2):
+                    try:
+                        ex_hits = await extract_ocr_from_image_async(
+                            extra_img.gemini_bytes,
+                            try_mirror=False,
+                            min_score=0.62,
+                            max_side=1280,
+                        )
+                        for eh in ex_hits[:6]:
+                            enriched = dict(eh)
+                            enriched["source_label"] = f"Photo #{ex_idx} ({extra_img.item.filename})"
+                            unverified_rapidocr_hints.append(enriched)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as ex_ocr_exc:
+                        logger.debug(
+                            "Local RapidOCR on extra photo #%d (%s) failed: %s",
+                            ex_idx,
+                            extra_img.item.filename,
+                            ex_ocr_exc,
+                        )
+
+            pass2_vlm_succeeded = False
             if sheet_bytes or crops_strip_bytes:
                 existing_compact = [
                     {
@@ -315,20 +394,26 @@ class ForensicExtractorAgent(BaseAgent):
                 if crops_strip_bytes:
                     micro_contents.append(types.Part.from_bytes(data=crops_strip_bytes, mime_type="image/jpeg"))
                 local_ocr_hint = ""
-                if local_ocr_hits:
-                    formatted_hits = ", ".join(
-                        f"'{h['text']}' ({int(round(float(h['score']) * 100))}%"
-                        f"{' · mirrored' if h.get('mirrored') else ''})"
-                        for h in local_ocr_hits[:10]
-                    )
+                if unverified_rapidocr_hints:
+                    hint_parts: list[str] = []
+                    for h in unverified_rapidocr_hints[:12]:
+                        mir_tag = " · mirrored" if h.get("mirrored") else ""
+                        src_lbl = h.get("source_label")
+                        src_tag = f" · {src_lbl}" if src_lbl else ""
+                        hint_parts.append(
+                            f"'{h['text']}' ({int(round(float(h['score']) * 100))}%{mir_tag}{src_tag})"
+                        )
+                    formatted_hits = ", ".join(hint_parts)
                     local_ocr_hint = (
-                        f"\nLOCAL OPTICAL OCR READING (RapidOCR PP-OCRv6 on HD crops): {formatted_hits}. "
-                        "Visually verify and confirm these exact texts in `clue_ocr_updates` / `refined_ocr_strings`."
+                        f"\nUNVERIFIED RAPIDOCR HINTS (local PP-OCRv6 on HD crops / extra photos): {formatted_hits}.\n"
+                        "CRITICAL ANTI-HALLUCINATION CHECK: Visually verify every hint against the actual crop pixels — "
+                        "discard any CJK/garbled misread or texture hallucination, and ONLY confirm genuinely legible "
+                        "strings in `clue_ocr_updates` / `refined_ocr_strings`."
                     )
                 micro_contents.append(
                     build_micro_sweep_prompt(existing_compact)
                     + (
-                        "\nNOTE: An additional zoomed HD crops strip (with horizontal mirror 'MIR:' "
+                        "\nNOTE: An additional zoomed HD crops strip (up to 9 priority crops, with horizontal mirror 'MIR:' "
                         "already applied to storefront reflections) is attached — use it to read exact texts."
                         if crops_strip_bytes
                         else ""
@@ -346,19 +431,21 @@ class ForensicExtractorAgent(BaseAgent):
                             "You are an OSINT/GEOINT micro-detail forensic inspector. "
                             "Extract all missed visual features and decipher distant, vertical, "
                             "right-to-left, or storefront-reflected texts without inventing anything. "
+                            "Discard any unverified RapidOCR misreads that do not match the image pixels. "
                             "Write all labels, descriptions, geographic implications, and micro-details in clear, concise English "
                             "(preserving original native OCR/sign text verbatim)."
                         ),
-                        thinking_level="low",
+                        thinking_level="medium",
                         max_output_tokens=16384,
                         api_keys=ctx.api_keys,
                         paid_api_key=ctx.paid_api_key,
                         openrouter_api_keys=ctx.openrouter_api_keys,
-                        timeout_override_s=18.0,
+                        timeout_override_s=24.0,
                         deadline_monotonic=micro_deadline,
                         on_model_switch=None,
                     )
                     ctx.check_cancelled()
+                    pass2_vlm_succeeded = True
 
                     # 1. Apply HD OCR updates to existing clues
                     clues_by_id = {c.id: c for c in clues}
@@ -409,8 +496,80 @@ class ForensicExtractorAgent(BaseAgent):
                             ocr_seen.append(clean)
                     if micro_out.micro_details:
                         summary_text += " | HD micro-details: " + "; ".join(micro_out.micro_details[:4])
-                except Exception:
-                    pass
+                    for alert in micro_out.contradiction_alerts:
+                        clean_a = alert.strip()
+                        if clean_a and clean_a not in pass2_contradictions:
+                            pass2_contradictions.append(clean_a)
+                    for chint in micro_out.corrected_region_hints:
+                        clean_h = chint.strip()
+                        if clean_h and clean_h not in pass2_corrected_hints:
+                            pass2_corrected_hints.append(clean_h)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as micro_exc:
+                    logger.warning("Pass 2 HD micro-sweep skipped after non-blocking error: %s", micro_exc)
+
+            # Only if Pass 2 VLM did NOT run/succeed, merge strictly high-confidence (>= 0.85) clean ASCII/digit hints
+            if not pass2_vlm_succeeded and unverified_rapidocr_hints:
+                for hit in unverified_rapidocr_hints:
+                    txt_val = str(hit.get("text") or "").strip()
+                    sc_val = float(hit.get("score") or 0.0)
+                    if sc_val >= 0.85 and _is_high_conf_clean_ascii_ocr(txt_val) and txt_val not in ocr_seen:
+                        ocr_seen.append(txt_val)
+
+        # Deterministic MUTCD-vs-Vienna anti-decoy check:
+        # A red-bordered white triangular warning sign or blue square European pedestrian crossing sign (C20a)
+        # is IMPOSSIBLE in the USA/Canada — if a single US/North-American license plate is also present, flag it
+        # as a mobile foreign/tourist decoy and strip contaminated North-American zones from fixed infrastructure!
+        _vienna_sign_detected = False
+        _us_plate_detected = False
+        for cl in clues:
+            blob = f"{cl.label} {cl.description} {cl.geo_implication}".lower()
+            if cl.category == "road_sign":
+                has_tri = ("triangular" in blob or "triangle" in blob) and (
+                    "red" in blob or "warning" in blob or "speed bump" in blob or "hump" in blob or "a2b" in blob or "vienna" in blob
+                )
+                has_c20a = ("c20a" in blob) or (
+                    "blue" in blob and ("pedestrian" in blob or "crosswalk" in blob) and ("square" in blob or "triangle" in blob)
+                )
+                if has_tri or has_c20a:
+                    _vienna_sign_detected = True
+            if cl.category == "license_plate":
+                if any(
+                    tok in blob
+                    for tok in ("california", "united states", "u.s.", "usa", "texas", "florida", "new york", "north america")
+                ):
+                    _us_plate_detected = True
+
+        causal_scene = raw_output.causal_scene
+        if pass2_contradictions or (_vienna_sign_detected and _us_plate_detected):
+            if causal_scene is None:
+                causal_scene = CausalSceneReconstruction()
+            for alert in pass2_contradictions:
+                if alert not in causal_scene.clue_contradictions_to_resolve:
+                    causal_scene.clue_contradictions_to_resolve.append(alert)
+            if _vienna_sign_detected and _us_plate_detected:
+                auto_alert = (
+                    "CRITICAL INFRASTRUCTURE CONTRADICTION: Immutable Vienna Convention road sign "
+                    "(red-bordered white warning triangle / European blue square pedestrian sign) is IMPOSSIBLE in the USA/California "
+                    "(which uses MUTCD yellow diamonds). The single US/California license plate MUST be treated as a mobile "
+                    "foreign/tourist/shipped vehicle (e.g. Côte d'Azur / European luxury destination), NOT local evidence!"
+                )
+                if auto_alert not in causal_scene.clue_contradictions_to_resolve:
+                    causal_scene.clue_contradictions_to_resolve.insert(0, auto_alert)
+                auto_constraint = (
+                    "EXCLUDE USA / Canada / Australia (MUTCD yellow-diamond jurisdictions) — road signage follows "
+                    "European Vienna Convention standards."
+                )
+                if auto_constraint not in causal_scene.causal_geo_constraints:
+                    causal_scene.causal_geo_constraints.insert(0, auto_constraint)
+                # Strip contaminated US/California zones from non-vehicle clues so spatial intersection isn't poisoned
+                _NA_TOKENS = ("california", "united states", "usa", "u.s.", "los angeles", "san francisco", "north america")
+                for cl in clues:
+                    if cl.category not in ("license_plate", "vehicle"):
+                        cl.regional_zones = [
+                            z for z in cl.regional_zones if not any(t in z.label.lower() for t in _NA_TOKENS)
+                        ]
 
         # Deterministic multi-clue spatial intersection across ALL extracted clues (Pass 1 + Pass 2)
         convergence_zones = compute_clue_zone_intersections(clues, top_k=3)
@@ -443,7 +602,11 @@ class ForensicExtractorAgent(BaseAgent):
                 if 2 <= len(clean_b) <= 32 and clean_b not in chain_brands and len(chain_brands) < 8:
                     chain_brands.append(clean_b)
 
-        merged_hints = [hint.strip() for hint in raw_output.initial_region_hints if hint.strip()]
+        merged_hints = [hint.strip() for hint in pass2_corrected_hints if hint.strip()]
+        for hint in raw_output.initial_region_hints:
+            ch = hint.strip()
+            if ch and ch not in merged_hints:
+                merged_hints.append(ch)
         for rq in raw_output.reverse_search_queries[:2]:
             if rq.strip():
                 merged_hints.append(f"[reverse_query] {rq.strip()}")
@@ -465,6 +628,7 @@ class ForensicExtractorAgent(BaseAgent):
             driving_side=raw_output.driving_side,
             detected_languages=[lang.strip() for lang in raw_output.detected_languages if lang.strip()],
             ocr_strings=ocr_seen,
+            causal_scene=causal_scene,
             clues=clues,
             convergence_zones=convergence_zones,
             initial_region_hints=merged_hints,
@@ -472,7 +636,7 @@ class ForensicExtractorAgent(BaseAgent):
         )
         ctx.state.forensic_report = report
 
-        # Synchronize all clues (with and without bbox, including Pass 2 updated OCR)
+        # Synchronize all clues (with and without bbox, including Pass 2 updated OCR) + causal scene
         ctx.emit(
             "bbox_ready",
             {
@@ -480,6 +644,7 @@ class ForensicExtractorAgent(BaseAgent):
                 "count": sum(1 for c in clues if c.bbox is not None),
                 "total_clues": len(clues),
                 "clues": [c.model_dump(mode="json") for c in clues],
+                "causal_scene": report.causal_scene.model_dump(mode="json") if report.causal_scene else None,
             },
             agent=self.name,
         )

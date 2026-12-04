@@ -154,11 +154,11 @@ async def _run_cli(args: argparse.Namespace) -> int:
         return 1
 
     settings = get_settings()
-    if not settings.has_gemini_key:
+    if not (settings.has_gemini_key or settings.has_paid_gemini_key or settings.has_openrouter_key):
         console.print(
             Panel(
-                "GEMINI_API_KEY is missing or not configured.\n"
-                "Copy [bold].env.example[/bold] to [bold].env[/bold] and add your free Google AI Studio key.",
+                "No AI API key is configured (GEMINI_API_KEY, GEMINI_PAID_API_KEY, or OPENROUTER_API_KEY).\n"
+                "Copy [bold].env.example[/bold] to [bold].env[/bold] and add your free Google AI Studio or OpenRouter key.",
                 title="Configuration Required",
                 border_style="red",
             )
@@ -209,6 +209,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         event_bus=session.event_bus,
         gateway=gateway,
         gemini_image_bytes=prepared.gemini_jpeg_bytes,
+        full_res_image_bytes=prepared.original_bytes,
         imagery_aggregator=imagery_aggregator,
         session_store=store,
         tool_bundle=tool_bundle,

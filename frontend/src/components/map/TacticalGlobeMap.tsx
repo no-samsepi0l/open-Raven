@@ -2,6 +2,8 @@ import maplibregl from "maplibre-gl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { resolveGeoAreaAt } from "../../services/api";
 import type {
+  AdversarialAuditReport,
+  CausalSceneReconstruction,
   DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
@@ -9,6 +11,7 @@ import type {
   IntersectionOverlay,
   InvestigationStatus,
   ModelConfigOverride,
+  NeuralGeoCluster,
   PredefinedSearchArea,
   ReverseImageSample,
   SearchAreaType,
@@ -48,6 +51,9 @@ interface TacticalGlobeMapProps {
   intersectionOverlay: IntersectionOverlay | null;
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarialAudits: AdversarialAuditReport[];
+  causalScene: CausalSceneReconstruction | null;
+  neuralGeoClusters: NeuralGeoCluster[];
   reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedCandidateId: string | null;
@@ -120,6 +126,9 @@ export function TacticalGlobeMap({
   intersectionOverlay,
   candidates,
   verifications,
+  adversarialAudits,
+  causalScene,
+  neuralGeoClusters,
   reverseSamples,
   verdict,
   selectedCandidateId,
@@ -894,6 +903,9 @@ export function TacticalGlobeMap({
         errorMessage={errorMessage}
         candidates={candidates}
         verifications={verifications}
+        adversarialAudits={adversarialAudits}
+        causalScene={causalScene}
+        neuralGeoClusters={neuralGeoClusters}
         reverseSamples={reverseSamples}
         verdict={verdict}
         selectedCandidateId={selectedCandidateId}

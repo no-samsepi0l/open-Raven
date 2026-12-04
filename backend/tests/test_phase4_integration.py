@@ -430,12 +430,12 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
     assert fc_parts[0].thought_signature == b"signed-bytes-xyz"
     assert resp.candidates[0].grounding_metadata.grounding_chunks[0].web.uri == "https://example.org/clue"
 
-    # 2. Per-stage tool filtering (Cycle 1 = 6 macro + active zoom tools, Cycles 2 & 3 = all 12 tools)
+    # 2. Per-stage tool filtering (Cycle 1 = 7 core macro/zoom/meta tools, Cycles 2 & 3 = all 19 tools)
     bundle = build_default_tool_bundle(settings)
     c1_tools = _select_declarations_for_stage(bundle.declarations, "region_city")
     c2_tools = _select_declarations_for_stage(bundle.declarations, "district")
     c3_tools = _select_declarations_for_stage(bundle.declarations, "street")
-    assert len(c1_tools) == 6
+    assert len(c1_tools) == 7
     assert {t.name for t in c1_tools} == {
         "web_search",
         "wiki_lookup",
@@ -443,9 +443,10 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
         "osm_regional_brand_search",
         "reverse_image_search",
         "zoom_inspect_image",
+        "geometa_lookup",
     }
-    assert len(c2_tools) == len(bundle.declarations) == 12
-    assert len(c3_tools) == len(bundle.declarations) == 12
+    assert len(c2_tools) == len(bundle.declarations) == 19
+    assert len(c3_tools) == len(bundle.declarations) == 19
 
     # 3. Downsizing <= 1536 px for the multi-turn tool loop
     big_jpg = _make_jpeg(2048, 1536)
@@ -2698,7 +2699,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         r_prov = await client.get("/api/providers/status")
         assert r_prov.status_code == 200
         provs = r_prov.json()["providers"]
-        assert len(provs) == 8
+        assert len(provs) == 11
         gem_prov = next(p for p in provs if p["id"] == "gemini")
         assert gem_prov["status"] == "ready"
         assert "Tier 1" in gem_prov["detail"]
@@ -2878,6 +2879,136 @@ async def test_phase1_geospy_upgrades_overpass_stitch_rectilinear_solar_zoom_and
     assert "BOULANGERIE DU PORT" in z_res["exact_ocr_texts"]
     assert "BOULANGERIE DU PORT" in state.forensic_report.ocr_strings
     assert any(ws.source == "zoom_inspect" for ws in state.web_searches)
+
+
+@pytest.mark.asyncio
+async def test_16_key_pool_round_robin_reaches_all_keys_and_recovers_past_key6_503() -> None:
+    """
+    Regression test for 16-key Gemini pool saturation bug:
+      1. `parse_api_key_list` / `Settings.all_gemini_api_keys` parses all 16 keys across commas, spaces, semicolons, and newlines.
+      2. 16 sequential calls rotate evenly across Keys #1..#16 (no starvation of Keys #7..#16).
+      3. Mixed 429 (Keys #1..#4) + 503 (Keys #5..#6) on a 16-key pool does NOT stop at Key #6:
+         rotates horizontally to Key #7 and succeeds on `gemini-4-hydrogen (Key #7)`.
+      4. When 4 distinct keys (#5..#8) confirm a 503 wave on Hydrogen after #1..#4 hit 429,
+         failover to `gemini-3.8-flash` skips 429-hit Keys #1..#4 and lands on a fresh key,
+         and Hydrogen's next call after overload clears resumes at Key #9 (not Key #1).
+    """
+    from backend.core.config import parse_api_key_list
+
+    # 1. Robust parsing of 16 keys across mixed separators + duplicates
+    raw_16 = (
+        "k1, k2;k3\nk4  k5,'k6',\"k7\",k8\r\nk9,k10,k11,k12;k13 k14\nk15,k16,k2"
+    )
+    parsed_16 = parse_api_key_list(raw_16)
+    assert parsed_16 == [f"k{i}" for i in range(1, 17)]
+    settings_16 = Settings(
+        GEMINI_API_KEY="k1",
+        GEMINI_API_KEYS=",".join(f"k{i}" for i in range(2, 17)),
+        _env_file=None,
+    )
+    assert len(settings_16.all_gemini_api_keys) == 16
+
+    # 2. Even round-robin across all 16 healthy keys (Keys #1..#16 each used once, #17 wraps to #1)
+    rr_used_keys: list[int] = []
+
+    def _make_healthy_cli(k_num: int):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                rr_used_keys.append(k_num)
+                return SimpleNamespace(text=f'{{"key": {k_num}}}', parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+
+    gw_rr = GeminiGateway(
+        settings=settings_16,
+        clients_pool=[_make_healthy_cli(i) for i in range(1, 17)],
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    cfg_16 = settings_16.resolve_model_config()
+    for step in range(17):
+        _resp, used_lbl, _ = await gw_rr._invoke_raw(contents=f"req-{step}", config=cfg_16)  # noqa: SLF001
+        expected_key = (step % 16) + 1
+        assert used_lbl == f"gemini-4-hydrogen (Key #{expected_key})"
+    assert rr_used_keys[:16] == list(range(1, 17))
+    assert rr_used_keys[16] == 1
+
+    # 3. Exact screenshot scenario: Keys #1..#4 return 429, Keys #5..#6 return 503, Key #7 is healthy!
+    class _Err429(Exception):
+        code = 429
+
+    class _Err503(Exception):
+        code = 503
+
+    attempts_s3: list[tuple[int, str]] = []
+
+    def _make_s3_cli(k_num: int):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                attempts_s3.append((k_num, model))
+                if model == "gemini-4-hydrogen":
+                    if k_num <= 4:
+                        raise _Err429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute")
+                    if k_num in (5, 6):
+                        raise _Err503("503 UNAVAILABLE: transient spike")
+                return SimpleNamespace(text=f'{{"ok_key": {k_num}}}', parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+
+    gw_s3 = GeminiGateway(
+        settings=settings_16,
+        clients_pool=[_make_s3_cli(i) for i in range(1, 17)],
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp_s3, used_s3, _ = await gw_s3._invoke_raw(contents="recover-key7", config=cfg_16)  # noqa: SLF001
+    assert resp_s3.text == '{"ok_key": 7}'
+    assert used_s3 == "gemini-4-hydrogen (Key #7)"
+    # Next call continues round-robin straight to Key #8!
+    resp_s3_next, used_s3_next, _ = await gw_s3._invoke_raw(contents="next-key8", config=cfg_16)  # noqa: SLF001
+    assert resp_s3_next.text == '{"ok_key": 8}'
+    assert used_s3_next == "gemini-4-hydrogen (Key #8)"
+
+    # 4. Full 503 wave on Hydrogen (#5..#8 after #1..#4 hit 429):
+    #    - Jumps to gemini-3.8-flash SKIPPING 429-hit Keys #1..#4 (lands on fresh Key #5+)
+    #    - Once Hydrogen overload clears, Hydrogen resumes at Key #9 (NOT Key #1)!
+    attempts_s4: list[tuple[int, str]] = []
+    hydrogen_outage = True
+
+    def _make_s4_cli(k_num: int):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                attempts_s4.append((k_num, model))
+                if model == "gemini-4-hydrogen":
+                    if k_num <= 4:
+                        raise _Err429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
+                    if hydrogen_outage:
+                        raise _Err503("503 UNAVAILABLE: overloaded")
+                if model == "gemini-3.8-flash" and k_num <= 4:
+                    raise _Err429("429 RESOURCE_EXHAUSTED: shared project quota")
+                return SimpleNamespace(text=f'{{"model": "{model}", "key": {k_num}}}', parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+
+    gw_s4 = GeminiGateway(
+        settings=settings_16,
+        clients_pool=[_make_s4_cli(i) for i in range(1, 17)],
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp_s4, used_s4, _ = await gw_s4._invoke_raw(contents="wave-503", config=cfg_16)  # noqa: SLF001
+    assert used_s4 == "gemini-3.8-flash (Key #5)"
+    assert json.loads(resp_s4.text) == {"model": "gemini-3.8-flash", "key": 5}
+    # Keys #1..#4 (already 429 on Hydrogen) were NOT hammered again on 3.8-flash!
+    assert not any(m == "gemini-3.8-flash" and k <= 4 for k, m in attempts_s4)
+
+    # Clear Hydrogen overload cooldown and verify Hydrogen resumes cleanly at Key #9!
+    hydrogen_outage = False
+    gw_s4.circuit_breaker.reset(gw_s4._model_overload_cb_key("gemini-4-hydrogen"))  # noqa: SLF001
+    resp_s4_resumed, used_s4_resumed, _ = await gw_s4._invoke_raw(contents="after-pause", config=cfg_16)  # noqa: SLF001
+    assert used_s4_resumed == "gemini-4-hydrogen (Key #9)"
+    assert json.loads(resp_s4_resumed.text) == {"model": "gemini-4-hydrogen", "key": 9}
+
 
 
 

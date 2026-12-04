@@ -1,4 +1,4 @@
-"""Track 4: 3D horizon triangulation (Skyline Ray-Casting) over free AWS Terrarium DEM tiles."""
+"""Track 4 (Phase 3 Upgraded): High-Resolution 61-Ray 3D Horizon Triangulation over AWS Terrarium 30m DEM (with Copernicus GLO-30 COG reference)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,14 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-# Global Open Data Mapzen / AWS Elevation Tiles (free, no API key, Terrarium PNG format)
+# Global Open Data Mapzen / AWS Elevation Tiles (free, no API key, Terrarium PNG format, z=11..12 ~30-60 m/px)
 TERRARIUM_TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+# Copernicus DEM GLO-30 Public COG dataset on AWS Open Data (free, no API key, < 4 m vertical accuracy worldwide)
+COPERNICUS_GLO30_URL = (
+    "https://copernicus-dem-30m.s3.amazonaws.com/"
+    "Copernicus_DSM_COG_10_{ns}{lat_deg:02d}_00_{ew}{lng_deg:03d}_00_DEM/"
+    "Copernicus_DSM_COG_10_{ns}{lat_deg:02d}_00_{ew}{lng_deg:03d}_00_DEM.tif"
+)
 EARTH_RADIUS_M = 6_371_000.0
 
 HorizonProfileShape = Literal[
@@ -26,6 +32,20 @@ HorizonProfileShape = Literal[
     "valley_u",
     "ridge_wall",
 ]
+
+
+def build_copernicus_glo30_url(lat: float, lng: float) -> str:
+    """Build the exact AWS Open Data Copernicus DEM GLO-30 1x1° COG tile URL for `(lat, lng)`."""
+    lat_floor = math.floor(max(-90.0, min(89.999, float(lat))))
+    lng_floor = math.floor(max(-180.0, min(179.999, float(lng))))
+    ns = "N" if lat_floor >= 0 else "S"
+    ew = "E" if lng_floor >= 0 else "W"
+    return COPERNICUS_GLO30_URL.format(
+        ns=ns,
+        lat_deg=abs(lat_floor),
+        ew=ew,
+        lng_deg=abs(lng_floor),
+    )
 
 
 def decode_terrarium_rgb(r: int, g: int, b: int) -> float:
@@ -58,16 +78,29 @@ def _destination_latlng(lat: float, lng: float, bearing_deg: float, distance_m: 
 
 
 def classify_horizon_angles(angles_deg: list[float]) -> HorizonProfileShape:
-    """Classify the geometric shape of a ridgeline across 5 rays [-30°, -15°, 0°, +15°, +30°]."""
-    if len(angles_deg) < 5:
+    """
+    Classify the geometric shape of a ridgeline from either 5 cardinal rays
+    `[-30°, -15°, 0°, +15°, +30°]` or a dense 61-ray skyline profile (`-30°..+30°`).
+    """
+    n = len(angles_deg)
+    if n < 5:
         return "flat"
     max_a = max(angles_deg)
     if max_a < 1.2:
         return "flat"
 
-    left_avg = (angles_deg[0] + angles_deg[1]) * 0.5
-    center = angles_deg[2]
-    right_avg = (angles_deg[3] + angles_deg[4]) * 0.5
+    if n == 5:
+        left_avg = (angles_deg[0] + angles_deg[1]) * 0.5
+        center = angles_deg[2]
+        right_avg = (angles_deg[3] + angles_deg[4]) * 0.5
+    else:
+        third = max(1, n // 3)
+        left_slice = angles_deg[:third]
+        center_slice = angles_deg[third : n - third]
+        right_slice = angles_deg[n - third :]
+        left_avg = sum(left_slice) / len(left_slice)
+        center = sum(center_slice) / len(center_slice)
+        right_avg = sum(right_slice) / len(right_slice)
 
     if right_avg - left_avg >= 1.8:
         return "rising_left_to_right"
@@ -80,16 +113,74 @@ def classify_horizon_angles(angles_deg: list[float]) -> HorizonProfileShape:
     return "ridge_wall"
 
 
-class ElevationRasterPatch:
-    """In-memory local DEM grid enabling ultra-fast 3D ray-casting (< 1 ms / point)."""
+def _resample_profile(vec: list[float], target_len: int) -> list[float]:
+    """Linearly resample a 1D elevation angle profile across its full angular span to `target_len` samples."""
+    src_len = len(vec)
+    if src_len == target_len:
+        return [float(x) for x in vec]
+    if src_len < 2 or target_len < 2:
+        return [float(x) for x in vec[:target_len]]
+    scale = float(src_len - 1) / float(target_len - 1)
+    out: list[float] = []
+    for i in range(target_len):
+        pos = i * scale
+        lo = int(math.floor(pos))
+        hi = min(src_len - 1, lo + 1)
+        t = pos - lo
+        out.append(float(vec[lo]) * (1.0 - t) + float(vec[hi]) * t)
+    return out
 
-    def __init__(self, *, zoom: int, tx_min: int, ty_min: int, width: int, height: int, grid_m: list[float]) -> None:
+
+def compute_skyline_profile_correlation(
+    angles_a: list[float],
+    angles_b: list[float],
+) -> float:
+    """Normalized correlation + RMSE agreement on `[0, 1]` between two skyline elevation vectors."""
+    if len(angles_a) < 3 or len(angles_b) < 3:
+        return 0.0
+    if len(angles_a) == len(angles_b):
+        a = [float(x) for x in angles_a]
+        b = [float(y) for y in angles_b]
+    else:
+        target_len = max(len(angles_a), len(angles_b))
+        a = _resample_profile(angles_a, target_len)
+        b = _resample_profile(angles_b, target_len)
+    n = len(a)
+    rmse = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b, strict=True)) / n)
+    rmse_score = math.exp(-0.22 * rmse)
+
+    ma = sum(a) / n
+    mb = sum(b) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True))
+    da = math.sqrt(sum((x - ma) ** 2 for x in a))
+    db = math.sqrt(sum((y - mb) ** 2 for y in b))
+    if da < 1e-4 or db < 1e-4:
+        return round(rmse_score, 4)
+    corr = max(0.0, min(1.0, (num / (da * db) + 1.0) * 0.5))
+    return round(0.55 * rmse_score + 0.45 * corr, 4)
+
+
+class ElevationRasterPatch:
+    """In-memory local DEM grid supporting fast 3D ray-casting (< 2 ms / 61-ray skyline)."""
+
+    def __init__(
+        self,
+        *,
+        zoom: int,
+        tx_min: int,
+        ty_min: int,
+        width: int,
+        height: int,
+        grid_m: list[float],
+        source_name: str = "aws_terrarium_30m",
+    ) -> None:
         self.zoom = zoom
         self.tx_min = tx_min
         self.ty_min = ty_min
         self.width = width
         self.height = height
         self._grid = grid_m
+        self.source_name = source_name
 
     def sample_elevation_m(self, lat: float, lng: float) -> float | None:
         xf, yf = _latlng_to_tile_float(lat, lng, self.zoom)
@@ -106,26 +197,32 @@ def compute_skyline_signature(
     obs_lat: float,
     obs_lng: float,
     heading_deg: float,
-    max_range_m: float = 13500.0,
+    max_range_m: float = 14500.0,
+    num_rays: int = 61,
 ) -> dict[str, Any] | None:
     """
-    Cast 5 horizon rays [-30°, -15°, 0°, +15°, +30°] around `heading_deg` and compute
-    the maximum ridgeline elevation angle (accounting for Earth curvature + 2 m camera height).
+    Cast a high-resolution 61-ray horizon fan (`-30°..+30°` in `1°` steps by default) around `heading_deg`
+    and compute maximum ridgeline angles (accounting for Earth curvature + atmospheric refraction + 2 m camera height).
     """
     z_obs = patch.sample_elevation_m(obs_lat, obs_lng)
     if z_obs is None:
         return None
 
     eye_z = z_obs + 2.0
-    offsets = (-30.0, -15.0, 0.0, 15.0, 30.0)
-    ray_angles: list[float] = []
-    ridge_distances_km: list[float] = []
+    n_rays = max(5, int(num_rays))
+    if n_rays == 5:
+        offsets = [-30.0, -15.0, 0.0, 15.0, 30.0]
+    else:
+        step = 60.0 / float(n_rays - 1)
+        offsets = [-30.0 + i * step for i in range(n_rays)]
 
-    # Progressive steps: fine near the observer (200 m), wider at long range (550 m)
+    # Progressive radial sampling: fine near observer (180 m), wider at long range (500 m)
     sample_dists: list[float] = [
-        float(d) for d in (*range(200, 2600, 250), *range(2600, int(max_range_m) + 1, 550))
+        float(d) for d in (*range(180, 2600, 220), *range(2600, int(max_range_m) + 1, 500))
     ]
 
+    dense_angles: list[float] = []
+    ridge_distances_km: list[float] = []
     for off in offsets:
         ray_brng = (heading_deg + off) % 360.0
         max_angle = 0.0
@@ -135,23 +232,40 @@ def compute_skyline_signature(
             z_t = patch.sample_elevation_m(rlat, rlng)
             if z_t is None:
                 continue
-            # Apparent drop from Earth curvature attenuated by standard atmospheric refraction (0.86)
             curvature_drop = (dist_m * dist_m) / (2.0 * EARTH_RADIUS_M) * 0.86
             dz = (z_t - curvature_drop) - eye_z
             angle = math.degrees(math.atan2(dz, dist_m))
             if angle > max_angle:
                 max_angle = angle
                 best_dist_m = dist_m
-        ray_angles.append(round(max_angle, 2))
+        dense_angles.append(round(max_angle, 2))
         ridge_distances_km.append(round(best_dist_m / 1000.0, 2))
 
-    shape = classify_horizon_angles(ray_angles)
+    # Extract canonical 5-ray summary [-30°, -15°, 0°, +15°, +30°] for backward compatibility
+    if len(dense_angles) == 5:
+        summary_5 = list(dense_angles)
+    else:
+        idxs = [0, len(dense_angles) // 4, len(dense_angles) // 2, (3 * len(dense_angles)) // 4, len(dense_angles) - 1]
+        summary_5 = [dense_angles[idx] for idx in idxs]
+
+    max_ang = max(dense_angles)
+    min_ang = min(dense_angles)
+    peak_idx = dense_angles.index(max_ang)
+    peak_offset = round(offsets[peak_idx], 1)
+    prominence = round(max_ang - min_ang, 2)
+    shape = classify_horizon_angles(dense_angles)
+
     return {
         "observer_elevation_m": round(z_obs, 1),
-        "ray_angles_deg": ray_angles,
-        "max_elevation_angle_deg": round(max(ray_angles), 2),
+        "ray_angles_deg": summary_5,
+        "highres_skyline_61_deg": dense_angles,
+        "num_rays": len(dense_angles),
+        "max_elevation_angle_deg": round(max_ang, 2),
+        "prominence_deg": prominence,
+        "peak_azimuth_offset_deg": peak_offset,
         "profile_shape": shape,
-        "ridge_distance_km": max(ridge_distances_km) if max(ray_angles) >= 1.0 else 0.0,
+        "ridge_distance_km": round(ridge_distances_km[peak_idx], 2) if max_ang >= 1.0 else 0.0,
+        "dem_source": patch.source_name,
     }
 
 
@@ -159,36 +273,44 @@ async def _download_elevation_patch(
     center_lat: float,
     center_lng: float,
     *,
-    zoom: int = 11,
+    zoom: int = 12,
     user_agent: str = "OpenRaven-GEOINT/1.0",
 ) -> ElevationRasterPatch | None:
-    """Download a 3x3 block of Terrarium tiles (~45 km x 45 km at zoom 11) to cover rays up to 14 km."""
+    """
+    Download a 3x3 block of high-resolution Terrarium DEM tiles (z=12 ~30 m/px or z=11 ~60 m/px)
+    covering rays up to 14+ km without requiring GDAL/rasterio.
+    """
     xf, yf = _latlng_to_tile_float(center_lat, center_lng, zoom)
     cx, cy = int(xf), int(yf)
     n_tiles = 2**zoom
-    tx_min, tx_max = cx - 1, cx + 1
-    ty_min, ty_max = max(0, cy - 1), min(n_tiles - 1, cy + 1)
+    # Use a 5x5 tile block at z=12 (~38 km x 38 km at mid-latitudes) or 3x3 at z=11 (~45 km x 45 km)
+    half_span = 2 if zoom >= 12 else 1
+    tx_min, tx_max = cx - half_span, cx + half_span
+    ty_min, ty_max = max(0, cy - half_span), min(n_tiles - 1, cy + half_span)
 
     coords = [(tx, ty) for tx in range(tx_min, tx_max + 1) for ty in range(ty_min, ty_max + 1)]
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(9.0, connect=4.5),
         headers={"User-Agent": user_agent},
     ) as client:
+        sem = asyncio.Semaphore(10)
+
         async def _get_tile(tx: int, ty: int) -> tuple[int, int, bytes | None]:
             url = TERRARIUM_TILE_URL.format(z=zoom, x=tx % n_tiles, y=ty)
-            try:
-                r = await client.get(url)
-                if r.status_code == 200 and len(r.content) > 200:
-                    return tx, ty, r.content
-            except Exception:
-                pass
+            async with sem:
+                try:
+                    r = await client.get(url)
+                    if r.status_code == 200 and len(r.content) > 200:
+                        return tx, ty, r.content
+                except Exception:
+                    pass
             return tx, ty, None
 
         fetched = await asyncio.gather(*(_get_tile(tx, ty) for tx, ty in coords))
 
     grid_w = (tx_max - tx_min + 1) * 256
     grid_h = (ty_max - ty_min + 1) * 256
-    canvas = Image.new("RGB", (grid_w, grid_h), color=(128, 0, 0))  # (128*256 - 32768) = 0.0 m
+    canvas = Image.new("RGB", (grid_w, grid_h), color=(128, 0, 0))  # 0.0 m sea level
     loaded_any = False
     for tx, ty, raw in fetched:
         if raw is None:
@@ -215,7 +337,63 @@ async def _download_elevation_patch(
         width=grid_w,
         height=grid_h,
         grid_m=elevations,
+        source_name="aws_terrarium_30m",
     )
+
+
+def _score_horizon_candidate(
+    patch: ElevationRasterPatch,
+    *,
+    lat: float,
+    lng: float,
+    heading_deg: float,
+    observed_max_angle_deg: float,
+    observed_shape: HorizonProfileShape,
+    observed_skyline_profile: list[float] | None,
+) -> dict[str, Any] | None:
+    """Compute a 61-ray skyline at `(lat, lng, heading_deg)` and score it against observed elevation/shape/profile."""
+    norm_heading = heading_deg % 360.0
+    sig = compute_skyline_signature(
+        patch,
+        obs_lat=lat,
+        obs_lng=lng,
+        heading_deg=norm_heading,
+        num_rays=61,
+    )
+    if sig is None:
+        return None
+    angle_err = abs(float(sig["max_elevation_angle_deg"]) - float(observed_max_angle_deg))
+    angle_score = max(0.0, 1.0 - angle_err / max(4.0, float(observed_max_angle_deg) * 0.75 + 2.5))
+    shape_bonus = 1.0 if sig["profile_shape"] == observed_shape else (0.45 if observed_shape == "ridge_wall" else 0.25)
+
+    profile_corr: float | None = None
+    if observed_skyline_profile is not None:
+        profile_corr = compute_skyline_profile_correlation(
+            observed_skyline_profile,
+            sig["highres_skyline_61_deg"],
+        )
+        horizon_score = round((0.50 * profile_corr + 0.32 * angle_score + 0.18 * shape_bonus) * 100.0, 1)
+    else:
+        horizon_score = round((0.62 * angle_score + 0.38 * shape_bonus) * 100.0, 1)
+
+    entry: dict[str, Any] = {
+        "lat": round(lat, 5),
+        "lng": round(lng, 5),
+        "horizon_score": horizon_score,
+        "evaluated_azimuth_deg": round(norm_heading, 1),
+        "observer_elevation_m": sig["observer_elevation_m"],
+        "simulated_max_angle_deg": sig["max_elevation_angle_deg"],
+        "simulated_shape": sig["profile_shape"],
+        "ray_angles_deg": sig["ray_angles_deg"],
+        "highres_skyline_61_deg": sig["highres_skyline_61_deg"],
+        "prominence_deg": sig["prominence_deg"],
+        "peak_azimuth_offset_deg": sig["peak_azimuth_offset_deg"],
+        "ridge_distance_km": sig["ridge_distance_km"],
+        "num_rays": sig["num_rays"],
+    }
+    if profile_corr is not None:
+        entry["skyline_profile_correlation"] = profile_corr
+    return entry
 
 
 async def match_horizon_on_dem(
@@ -226,20 +404,42 @@ async def match_horizon_on_dem(
     viewing_azimuth_deg: float,
     observed_max_angle_deg: float,
     observed_shape: HorizonProfileShape = "ridge_wall",
+    observed_skyline_profile: list[float] | None = None,
     user_agent: str = "OpenRaven-GEOINT/1.0",
 ) -> dict[str, Any]:
     """
-    Evaluate a grid of observer positions within `search_radius_km` around `(center_lat, center_lng)`
-    and return the sub-sectors where the real 3D DEM horizon silhouette matches the image.
+    Evaluate a two-stage observer grid within `search_radius_km` around `(center_lat, center_lng)`
+    using 61-ray 3D horizon ray-casting over AWS Terrarium 30m DEM tiles:
+      1. Coarse 5x5 grid across the full radius, plus heading-band scan (`-15°`, `0°`, `+15°`) on top peaks.
+      2. Fine 3x3 refinement grid around the top 2 coarse peaks (with heading-band check) for sub-grid precision.
+    When `observed_skyline_profile` is provided, combines `compute_skyline_profile_correlation` with elevation and shape agreement.
     """
     t0 = time.monotonic()
     radius_km = max(1.0, min(20.0, float(search_radius_km)))
-    patch = await _download_elevation_patch(center_lat, center_lng, zoom=11, user_agent=user_agent)
+    clean_obs_profile: list[float] | None = (
+        [float(v) for v in observed_skyline_profile]
+        if observed_skyline_profile and len(observed_skyline_profile) >= 3
+        else None
+    )
+    copernicus_ref_url = build_copernicus_glo30_url(center_lat, center_lng)
+
+    # Use high-resolution z=12 (~30 m/px) for tight mountain valleys <= 9 km, z=11 for broader sweeps
+    target_zoom = 12 if radius_km <= 9.0 else 11
+    patch = await _download_elevation_patch(center_lat, center_lng, zoom=target_zoom, user_agent=user_agent)
+    if patch is None and target_zoom == 12:
+        patch = await _download_elevation_patch(center_lat, center_lng, zoom=11, user_agent=user_agent)
     if patch is None:
         return {
             "available": False,
-            "error": "Terrarium DEM tiles unavailable.",
+            "dem_source": "aws_terrarium_30m",
+            "dem_source_note": (
+                "Elevation raster is decoded from AWS Terrarium 30m PNG tiles; "
+                "copernicus_glo30_reference_url is an external reference only."
+            ),
+            "error": "DEM elevation tiles unavailable.",
+            "highres_skyline_61_deg": [],
             "best_locations": [],
+            "copernicus_glo30_reference_url": copernicus_ref_url,
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -247,40 +447,115 @@ async def match_horizon_on_dem(
     dlat = step_km / 111.32
     dlng = step_km / max(20.0, 111.32 * math.cos(math.radians(center_lat)))
 
-    scored: list[dict[str, Any]] = []
+    # Stage 1: Coarse 5x5 grid at nominal viewing azimuth
+    coarse_scored: list[dict[str, Any]] = []
     for gi in (-2, -1, 0, 1, 2):
         for gj in (-2, -1, 0, 1, 2):
             lat = center_lat + gi * dlat
             lng = center_lng + gj * dlng
-            sig = compute_skyline_signature(
+            cand = _score_horizon_candidate(
                 patch,
-                obs_lat=lat,
-                obs_lng=lng,
+                lat=lat,
+                lng=lng,
                 heading_deg=viewing_azimuth_deg,
+                observed_max_angle_deg=observed_max_angle_deg,
+                observed_shape=observed_shape,
+                observed_skyline_profile=clean_obs_profile,
             )
-            if sig is None:
+            if cand is not None:
+                coarse_scored.append(cand)
+
+    coarse_scored.sort(key=lambda item: float(item["horizon_score"]), reverse=True)
+
+    # Stage 1b: Scan a ±15° heading band (-15, 0, +15) on the top coarse candidates
+    heading_deltas = (-15.0, 0.0, 15.0)
+    for idx in range(min(6, len(coarse_scored))):
+        best_cand = coarse_scored[idx]
+        c_lat = float(best_cand["lat"])
+        c_lng = float(best_cand["lng"])
+        for delta in heading_deltas:
+            if delta == 0.0:
                 continue
-
-            angle_diff = abs(float(sig["max_elevation_angle_deg"]) - float(observed_max_angle_deg))
-            angle_fit = max(0.0, 1.0 - angle_diff / max(4.0, observed_max_angle_deg + 3.0))
-            shape_match = sig["profile_shape"] == observed_shape
-            score = min(99, int(round((angle_fit * 0.72 + (0.28 if shape_match else 0.05)) * 100)))
-
-            scored.append(
-                {
-                    "lat": round(lat, 5),
-                    "lng": round(lng, 5),
-                    "dem_horizon_score": score,
-                    **sig,
-                }
+            alt = _score_horizon_candidate(
+                patch,
+                lat=c_lat,
+                lng=c_lng,
+                heading_deg=viewing_azimuth_deg + delta,
+                observed_max_angle_deg=observed_max_angle_deg,
+                observed_shape=observed_shape,
+                observed_skyline_profile=clean_obs_profile,
             )
+            if alt is not None and float(alt["horizon_score"]) > float(best_cand["horizon_score"]):
+                best_cand = alt
+        coarse_scored[idx] = best_cand
 
-    scored.sort(key=lambda x: int(x["dem_horizon_score"]), reverse=True)
+    coarse_scored.sort(key=lambda item: float(item["horizon_score"]), reverse=True)
+
+    # Stage 2: Fine 3x3 refinement grid around the top 2 coarse peaks
+    fine_step_km = max(0.35, step_km / 3.0)
+    fine_dlat = fine_step_km / 111.32
+    fine_dlng = fine_step_km / max(20.0, 111.32 * math.cos(math.radians(center_lat)))
+
+    by_coord: dict[tuple[float, float], dict[str, Any]] = {}
+    for item in coarse_scored:
+        key = (round(float(item["lat"]), 4), round(float(item["lng"]), 4))
+        existing = by_coord.get(key)
+        if existing is None or float(item["horizon_score"]) > float(existing["horizon_score"]):
+            by_coord[key] = item
+
+    top_coarse_peaks = coarse_scored[:2]
+    fine_points_evaluated = 0
+    for peak in top_coarse_peaks:
+        p_lat = float(peak["lat"])
+        p_lng = float(peak["lng"])
+        for fi in (-1, 0, 1):
+            for fj in (-1, 0, 1):
+                if fi == 0 and fj == 0:
+                    continue
+                f_lat = p_lat + fi * fine_dlat
+                f_lng = p_lng + fj * fine_dlng
+                key = (round(f_lat, 4), round(f_lng, 4))
+                if key in by_coord:
+                    continue
+                best_fine: dict[str, Any] | None = None
+                for delta in heading_deltas:
+                    alt = _score_horizon_candidate(
+                        patch,
+                        lat=f_lat,
+                        lng=f_lng,
+                        heading_deg=viewing_azimuth_deg + delta,
+                        observed_max_angle_deg=observed_max_angle_deg,
+                        observed_shape=observed_shape,
+                        observed_skyline_profile=clean_obs_profile,
+                    )
+                    if alt is not None and (
+                        best_fine is None or float(alt["horizon_score"]) > float(best_fine["horizon_score"])
+                    ):
+                        best_fine = alt
+                if best_fine is not None:
+                    by_coord[key] = best_fine
+                    fine_points_evaluated += 1
+
+    scored = sorted(by_coord.values(), key=lambda item: float(item["horizon_score"]), reverse=True)
+    top_skyline = list(scored[0]["highres_skyline_61_deg"]) if scored else []
     return {
         "available": True,
+        "dem_source": "aws_terrarium_30m",
+        "dem_source_note": (
+            "Elevation raster decoded from AWS Terrarium 30m PNG tiles; "
+            "copernicus_glo30_reference_url is an external reference only."
+        ),
+        "dem_tile_zoom": patch.zoom,
+        "copernicus_glo30_reference_url": copernicus_ref_url,
+        "num_rays_per_point": 61,
         "viewing_azimuth_deg": round(viewing_azimuth_deg, 1),
-        "observed_target": {"max_angle_deg": observed_max_angle_deg, "shape": observed_shape},
-        "best_locations": scored[:5],
-        "worst_mismatch_example": scored[-1] if scored else None,
+        "heading_band_deg": [-15.0, 0.0, 15.0],
+        "observed_max_angle_deg": round(observed_max_angle_deg, 1),
+        "observed_shape": observed_shape,
+        "used_skyline_profile_correlation": clean_obs_profile is not None,
+        "highres_skyline_61_deg": top_skyline,
+        "grid_points_evaluated": len(scored),
+        "fine_refinement_points": fine_points_evaluated,
+        "best_locations": scored[:6],
         "duration_ms": int((time.monotonic() - t0) * 1000),
     }

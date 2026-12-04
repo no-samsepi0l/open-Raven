@@ -46,6 +46,7 @@ GeoZoneLevel = Literal["world", "continent", "country", "region", "city", "distr
 InvestigationStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 PhotoProximityRelation = Literal["exact_spot", "within_500m"]
 SearchAreaType = Literal["region", "city"]
+ArbiterVerdictKind = Literal["SUPPORT", "REFUTE", "REFINE"]
 
 
 class BoundingBox(BaseModel):
@@ -202,7 +203,7 @@ class ElementSpatialFootprint(BaseModel):
 
 
 class IntersectionOverlay(BaseModel):
-    """Full result of the 2D dense-grid intersection (Cycle 2): purple zones, green overlaps, and red core."""
+    """Full result of the 2D dense-grid intersection (Cycle 2): dashed element ellipses, overlap zones, and convergence core."""
 
     cycle: int = 2
     parent_label: str
@@ -243,6 +244,51 @@ class VisualClue(BaseModel):
     regional_zones: list[ClueFootprintZone] = Field(default_factory=list)
 
 
+class CausalSceneReconstruction(BaseModel):
+    """Deep causal and contextual 3D scene reconstruction ('Inhabit / Play the Scene')."""
+
+    camera_platform: Literal[
+        "handheld_pedestrian",
+        "car_dashboard",
+        "streetview_car",
+        "bicycle_scooter",
+        "elevated_balcony",
+        "drone_aerial",
+        "indoors_through_window",
+        "unknown",
+    ] = "unknown"
+    photographer_position: str = Field(
+        default="",
+        description="Where the camera physically stands, eye height, vantage, and what lies just outside/behind the frame.",
+    )
+    scene_activity_narrative: str = Field(
+        default="",
+        description="Play the scene in real life: what is happening 30s before/during/after shutter and why this photo was taken here.",
+    )
+    how_and_why_construction: list[str] = Field(
+        default_factory=list,
+        description="For major objects/buildings/roads/infrastructure: HOW each is built/manufactured and WHY it exists there (climate, engineering code, regulatory law, local material, economic purpose).",
+    )
+    time_of_day_cue: str = ""
+    season_weather_cue: str = ""
+    socioeconomic_era_cue: str = Field(
+        default="",
+        description="Urban fabric era, zoning context, and maintenance/economic clues.",
+    )
+    absent_expected_features: list[str] = Field(
+        default_factory=list,
+        description="Negative evidence: features conspicuously ABSENT that eliminate regions (e.g., no front plates, no snow guards, no EU blue strip, no sidewalks).",
+    )
+    clue_contradictions_to_resolve: list[str] = Field(
+        default_factory=list,
+        description="Apparent contradictions across clues (e.g., foreign license plate, ornamental palm in temperate climate, English shop name in non-English country) and how to resolve them.",
+    )
+    causal_geo_constraints: list[str] = Field(
+        default_factory=list,
+        description="Hard geographic constraints derived from the lived causal context.",
+    )
+
+
 class ForensicReport(BaseModel):
     """Structured output of ForensicExtractorAgent."""
 
@@ -262,6 +308,7 @@ class ForensicReport(BaseModel):
     driving_side: Literal["left", "right", "unknown"] = "unknown"
     detected_languages: list[str] = Field(default_factory=list)
     ocr_strings: list[str] = Field(default_factory=list)
+    causal_scene: CausalSceneReconstruction | None = None
     clues: list[VisualClue] = Field(default_factory=list)
     convergence_zones: list[ClueConvergenceZone] = Field(default_factory=list)
     neural_geo_clusters: list[NeuralGeoCluster] = Field(default_factory=list)
@@ -283,6 +330,13 @@ class WebSearchRecord(BaseModel):
         "reverse_image",
         "dem_horizon",
         "zoom_inspect",
+        "qlever_osm",
+        "overture_places",
+        "flora_biogeography",
+        "weather_archive",
+        "geometa_rag",
+        "mapillary_vtp",
+        "crossview_osm",
     ]
     query: str
     result_count: int
@@ -333,6 +387,8 @@ class GeoCandidate(BaseModel):
     prior_confidence: float = Field(ge=0.0, le=1.0)
     rationale: str
     supporting_clues: list[str] = Field(default_factory=list)
+    contradicting_clues: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
     source: Literal[
         "exif_gps",
         "overpass",
@@ -352,7 +408,19 @@ class StreetPhoto(BaseModel):
     """Street-level photo or centered aerial orthophoto (served by internal ID)."""
 
     id: str
-    provider: Literal["panoramax", "kartaview", "mapillary", "wikimedia", "esri_aerial", "google_street_view"]
+    provider: Literal[
+        "panoramax",
+        "kartaview",
+        "mapillary",
+        "wikimedia",
+        "esri_aerial",
+        "google_street_view",
+        "geograph",
+        "apple_look_around",
+        "mapy_cz",
+        "naver_street",
+        "kakao_roadview",
+    ]
     image_url: str
     proxy_url: str | None = Field(
         default=None,
@@ -384,7 +452,46 @@ class VisualVerificationResult(BaseModel):
     mismatches: list[str] = Field(default_factory=list)
     geometric_notes: str = ""
     satellite_fallback_note: str | None = None
+    crossview_osm_score: int | None = Field(default=None, ge=0, le=100)
+    crossview_osm_notes: str | None = None
+    camera_calibration: dict[str, Any] | None = None
     model_used: str
+
+
+class ProvenanceCheck(BaseModel):
+    """Deterministic or LLM-assisted provenance audit entry for a factual claim."""
+
+    claim: str
+    status: Literal["verified", "unverified", "contradicted"]
+    source_tool: str | None = None
+    detail: str
+
+
+class HypothesisAudit(BaseModel):
+    """Analysis of Competing Hypotheses (ACH) falsification audit for a single candidate."""
+
+    candidate_id: str
+    candidate_name: str
+    verdict: ArbiterVerdictKind
+    falsification_score: int = Field(ge=0, le=100)
+    supporting_evidence: list[str] = Field(default_factory=list)
+    contradicting_evidence: list[str] = Field(default_factory=list)
+    missing_checks: list[str] = Field(default_factory=list)
+    recommended_action: str = ""
+
+
+class AdversarialAuditReport(BaseModel):
+    """Phase 4C ACH / GeoPAVE adversarial audit report for an investigation cycle."""
+
+    cycle: int = Field(ge=1)
+    overall_verdict: ArbiterVerdictKind
+    lead_candidate_id: str | None = None
+    provenance_verified_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    hallucination_flags: list[str] = Field(default_factory=list)
+    provenance_checks: list[ProvenanceCheck] = Field(default_factory=list)
+    hypothesis_audits: list[HypothesisAudit] = Field(default_factory=list)
+    refinement_directives: list[str] = Field(default_factory=list)
+    model_used: str = "deterministic"
 
 
 class CycleCritique(BaseModel):
@@ -392,6 +499,7 @@ class CycleCritique(BaseModel):
 
     cycle: int
     best_score: int = Field(ge=0, le=100)
+    arbiter_verdict: ArbiterVerdictKind | None = None
     rejected_candidates: list[str] = Field(default_factory=list)
     failure_reasons: list[str] = Field(default_factory=list)
     refinement_directives: list[str] = Field(default_factory=list)
@@ -455,6 +563,9 @@ class FinalVerdict(BaseModel):
     summary: str
     key_evidence: list[str] = Field(default_factory=list)
     caveats: list[str] = Field(default_factory=list)
+    ach_verdict: ArbiterVerdictKind | None = None
+    provenance_score: int | None = Field(default=None, ge=0, le=100)
+    causal_scene_summary: str | None = None
     verification_links: VerificationLinks
 
 
@@ -480,6 +591,7 @@ class InvestigationState(BaseModel):
     overpass_queries: list[OverpassQueryRecord] = Field(default_factory=list)
     candidates: list[GeoCandidate] = Field(default_factory=list)
     verifications: list[VisualVerificationResult] = Field(default_factory=list)
+    adversarial_audits: list[AdversarialAuditReport] = Field(default_factory=list)
     reverse_image_samples: list[ReverseImageSample] = Field(default_factory=list)
     critiques: list[CycleCritique] = Field(default_factory=list)
     excluded_locations: list[ExcludedLocation] = Field(default_factory=list)

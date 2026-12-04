@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from typing import Any
@@ -11,8 +12,12 @@ from pydantic import BaseModel, Field
 
 from backend.agents.base import AgentContext, ToolBundle
 from backend.core.config import Settings, get_settings
+from backend.providers.mapillary import MapillaryProvider
 from backend.schemas.investigation import OverpassQueryRecord, WebSearchRecord
+from backend.tools.crossview_osm import match_ground_to_osm_bev
 from backend.tools.dem_horizon import match_horizon_on_dem
+from backend.tools.flora_biogeography import lookup_flora_biogeography
+from backend.tools.geometa_rag import search_geometa_kb
 from backend.tools.image_utils import crop_bbox_for_zoom
 from backend.tools.local_ocr import extract_ocr_from_image_async, is_local_ocr_available
 from backend.tools.osm_geometry_matcher import search_osm_road_geometry
@@ -23,8 +28,11 @@ from backend.tools.osm_geospatial import (
     geocode_osm,
     search_brand_across_region_osm,
 )
+from backend.tools.overture_places import search_overture_places
+from backend.tools.qlever_osm import search_qlever_osm_spatial
 from backend.tools.reverse_image import reverse_image_search_and_verify
 from backend.tools.solar_calc import compute_solar_position, parse_exif_datetime
+from backend.tools.weather_archive import evaluate_shadow_ratio_band, verify_historical_weather_batch
 from backend.tools.web_search import (
     lookup_wikipedia_and_wikidata,
     search_web_ddgs,
@@ -32,7 +40,38 @@ from backend.tools.web_search import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 MAX_WEB_SEARCHES_PER_CYCLE = 6
+
+
+def _append_spatial_anchor(
+    ctx: AgentContext,
+    *,
+    lat: Any,
+    lng: Any,
+    label: str,
+    source: str,
+) -> None:
+    """Safely append a verified spatial anchor `{lat, lng, label, source}` to `ctx.spatial_anchor_points` if present."""
+    anchors = getattr(ctx, "spatial_anchor_points", None)
+    if not isinstance(anchors, list):
+        return
+    try:
+        lat_f = float(lat)
+        lng_f = float(lng)
+    except (TypeError, ValueError):
+        return
+    if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+        return
+    anchors.append(
+        {
+            "lat": round(lat_f, 6),
+            "lng": round(lng_f, 6),
+            "label": str(label or source)[:180],
+            "source": source,
+        }
+    )
 
 
 class _RawZoomInspectionOutput(BaseModel):
@@ -299,6 +338,11 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                         type=types.Type.STRING,
                         description="Silhouette shape: 'flat', 'rising_left_to_right', 'rising_right_to_left', 'central_peak', 'valley_u', 'ridge_wall'.",
                     ),
+                    "observed_skyline_profile": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(type=types.Type.NUMBER),
+                        description="Optional array of observed ridgeline elevation angles (deg) from left (-30°) to right (+30°).",
+                    ),
                 },
                 required=["center_lat", "center_lng", "viewing_azimuth_deg", "observed_max_angle_deg"],
             ),
@@ -354,6 +398,207 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                 required=["bbox", "focus_question"],
             ),
         ),
+        types.FunctionDeclaration(
+            name="qlever_osm_spatial_search",
+            description=(
+                "Ultra-fast QLever OSM Planet SPARQL spatial join ($0, 40B+ OSM triples): finds OSM features "
+                "matching a primary tag (`key=value`, e.g. 'shop=bakery') and/or name substring, optionally "
+                "within `proximity_m` meters of a secondary tag (e.g. 'railway=tram_stop' or 'waterway=river') "
+                "across a wide regional radius up to 400 km without Overpass 504 timeouts."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Center longitude."),
+                    "search_radius_km": types.Schema(type=types.Type.NUMBER, description="Search radius in km (1 to 400)."),
+                    "primary_tag": types.Schema(
+                        type=types.Type.STRING,
+                        description="Primary OSM tag filter `key=value` (e.g. 'shop=bakery', 'amenity=pharmacy').",
+                    ),
+                    "primary_name_contains": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional case-insensitive substring matching OSM name or brand.",
+                    ),
+                    "secondary_tag": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional nearby OSM tag filter `key=value` (e.g. 'railway=tram_stop').",
+                    ),
+                    "proximity_m": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Maximum distance in meters between primary and secondary features (default 200).",
+                    ),
+                },
+                required=["center_lat", "center_lng"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="overture_places_search",
+            description=(
+                "Queries Overture Maps Foundation (90M+ global commercial POIs via PMTiles HTTP Range, $0) "
+                "around a candidate district or street to locate storefronts, restaurants, brands, and businesses "
+                "that may be missing from OpenStreetMap."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Center longitude."),
+                    "radius_m": types.Schema(type=types.Type.NUMBER, description="Radius in meters (150 to 12000)."),
+                    "name_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional business/brand name substring to match (e.g. 'Carrefour', 'Boulangerie').",
+                    ),
+                    "category_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional POI category substring (e.g. 'bakery', 'pharmacy', 'hotel', 'cafe').",
+                    ),
+                },
+                required=["center_lat", "center_lng"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="flora_biogeography_search",
+            description=(
+                "Queries real ecological range polygons from iNaturalist Open Data S3 GeoModel + GBIF country "
+                "histograms + Kew POWO ($0) for an observed tree, plant, or fauna species. Flags urban ornamentals "
+                "and optionally verifies whether candidate coordinates lie inside the real species distribution polygon."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "species_query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Scientific or common species name (e.g. 'Pinus pinea', 'Betula pendula', 'Eucalyptus globulus').",
+                    ),
+                    "candidate_points": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(
+                            type=types.Type.OBJECT,
+                            properties={
+                                "label": types.Schema(type=types.Type.STRING, description="Candidate name."),
+                                "lat": types.Schema(type=types.Type.NUMBER, description="Latitude."),
+                                "lng": types.Schema(type=types.Type.NUMBER, description="Longitude."),
+                            },
+                            required=["lat", "lng"],
+                        ),
+                        description="Optional list of candidate coordinates to test directly against the real species polygon.",
+                    ),
+                },
+                required=["species_query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="historical_weather_verify",
+            description=(
+                "Batch-verifies historical weather (Open-Meteo Archive, $0) across up to 30 candidate cities in ONE "
+                "call for the photo's capture date (`YYYY-MM-DD`) and optional local hour: checks archived cloud cover, "
+                "precipitation, snow depth, and temperature against observed sky/ground clues (plus optional ShadowFinder "
+                "shadow-length ratio solar elevation check)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "date_iso": types.Schema(type=types.Type.STRING, description="Capture date in YYYY-MM-DD format."),
+                    "hour_local": types.Schema(type=types.Type.INTEGER, description="Optional local hour (0..23)."),
+                    "observed_condition": types.Schema(
+                        type=types.Type.STRING,
+                        description="Observed sky/weather: 'clear_sunny', 'partly_cloudy', 'overcast', 'rain_wet', 'snow_ground', or 'unknown'.",
+                    ),
+                    "observed_shadow_ratio": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Optional shadow_length / object_height ratio for Bellingcat ShadowFinder solar elevation check.",
+                    ),
+                    "candidates": types.Schema(
+                        type=types.Type.ARRAY,
+                        items=types.Schema(
+                            type=types.Type.OBJECT,
+                            properties={
+                                "label": types.Schema(type=types.Type.STRING, description="City/candidate label."),
+                                "lat": types.Schema(type=types.Type.NUMBER, description="Latitude."),
+                                "lng": types.Schema(type=types.Type.NUMBER, description="Longitude."),
+                            },
+                            required=["lat", "lng"],
+                        ),
+                        description="Candidate locations to check simultaneously.",
+                    ),
+                },
+                required=["date_iso", "candidates"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="geometa_lookup",
+            description=(
+                "Instant offline GeoMeta RAG knowledge base ($0, < 2 ms): looks up physical geolocation signatures "
+                "(bollards, utility poles, license plates, chevrons, pedestrian signs, road markings, street plaques, "
+                "postboxes, scripts/diacritics, phone prefixes) and returns ranked countries + disambiguation checklists."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "query": types.Schema(
+                        type=types.Type.STRING,
+                        description="Visual feature description (e.g. 'white bollard double orange reflector', 'diagonal yellow black pole to ground').",
+                    ),
+                    "category": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional category: 'bollard', 'utility_pole', 'license_plate', 'road_marking', 'road_sign', 'street_furniture', 'language_script', 'architecture', 'business_sign'.",
+                    ),
+                    "region_hint": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional macro-region context (e.g. 'Central Europe', 'East Asia').",
+                    ),
+                },
+                required=["query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="crossview_osm_match",
+            description=(
+                "Zero-Street-View Ground-to-OSM Bird's-Eye View (BEV) structural matcher ($0): calibrates camera "
+                "intrinsics/horizon, projects the ground photo into a metric BEV corridor, and scores candidate "
+                "road poses and intersections against local OSM road polylines and building footprints."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "center_lat": types.Schema(type=types.Type.NUMBER, description="Search center latitude."),
+                    "center_lng": types.Schema(type=types.Type.NUMBER, description="Search center longitude."),
+                    "search_radius_m": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Search radius in meters (150 to 1500, default 800).",
+                    ),
+                    "road_azimuth_deg": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Optional compass azimuth of the road ahead of the camera (0..360).",
+                    ),
+                    "road_curve_ahead": types.Schema(
+                        type=types.Type.STRING,
+                        description="Optional road curve visible ahead: 'straight', 'left', 'right', or 'unknown'.",
+                    ),
+                },
+                required=["center_lat", "center_lng"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="mapillary_vtp_features_search",
+            description=(
+                "Queries Mapillary v4 Vector Tiles (street-level coverage, traffic signs, and street furniture: "
+                "bollards, utility poles, streetlights, crosswalks) within `radius_m` meters around (lat, lng)."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "lat": types.Schema(type=types.Type.NUMBER, description="Center latitude."),
+                    "lng": types.Schema(type=types.Type.NUMBER, description="Center longitude."),
+                    "radius_m": types.Schema(
+                        type=types.Type.NUMBER,
+                        description="Search radius in meters (default 350).",
+                    ),
+                },
+                required=["lat", "lng"],
+            ),
+        ),
     ]
 
     async def _handle_web_search(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
@@ -364,8 +609,39 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             return {"query": query, "result_count": 0, "results": [], "error": "Empty query."}
 
         if norm_key in ctx.executed_web_queries:
+            prev_record = next(
+                (
+                    rec
+                    for rec in reversed(ctx.state.web_searches)
+                    if rec.source == "duckduckgo" and " ".join(rec.query.lower().split()) == norm_key
+                ),
+                None,
+            ) or next(
+                (
+                    rec
+                    for rec in reversed(ctx.state.web_searches)
+                    if " ".join(rec.query.lower().split()) == norm_key
+                ),
+                None,
+            )
+            if prev_record is not None:
+                cached_results = [
+                    dict(item) if isinstance(item, dict) else {"snippet": str(item)}
+                    for item in prev_record.snippets
+                ]
+                return {
+                    "query": query,
+                    "cached_replay": True,
+                    "result_count": len(cached_results),
+                    "results": cached_results,
+                    "message": (
+                        "Replaying cached results from an earlier search — "
+                        "do not repeat this query; try another lead or tool (geocode_place / run_overpass_ql)."
+                    ),
+                }
             return {
                 "query": query,
+                "cached_replay": True,
                 "skipped": True,
                 "result_count": 0,
                 "results": [],
@@ -442,6 +718,14 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             limit=5,
             user_agent=cfg.http_user_agent,
         )
+        for pl in places:
+            _append_spatial_anchor(
+                ctx,
+                lat=pl.get("lat"),
+                lng=pl.get("lng"),
+                label=str(pl.get("display_name") or query),
+                source=f"geocode_{provider_used}",
+            )
         return {
             "query": query,
             "provider": provider_used,
@@ -509,6 +793,15 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
         items, duration_ms = await search_wikidata_spatial_around(
             lat, lng, radius_km=radius_km, user_agent=cfg.http_user_agent
         )
+        for item in items:
+            if item.get("lat") is not None and item.get("lng") is not None:
+                _append_spatial_anchor(
+                    ctx,
+                    lat=item.get("lat"),
+                    lng=item.get("lng"),
+                    label=str(item.get("title") or "Wikidata place"),
+                    source="wikidata_spatial",
+                )
         record = WebSearchRecord(
             id=f"wd_{uuid.uuid4().hex[:8]}",
             cycle=ctx.state.current_cycle,
@@ -660,23 +953,40 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "ridge_wall",
         }
         shape = raw_shape if raw_shape in valid_shapes else "ridge_wall"
+        raw_profile = args.get("observed_skyline_profile")
+        obs_profile: list[float] | None = None
+        if isinstance(raw_profile, list) and len(raw_profile) >= 3:
+            try:
+                obs_profile = [float(v) for v in raw_profile]
+            except (TypeError, ValueError):
+                obs_profile = None
+
         outcome = await match_horizon_on_dem(
             center_lat=float(args["center_lat"]),
             center_lng=float(args["center_lng"]),
             search_radius_km=float(args.get("search_radius_km", 10.0)),
             viewing_azimuth_deg=float(args["viewing_azimuth_deg"]),
-            observed_max_angle_deg=float(args["observed_max_angle_deg"]),
+            observed_max_angle_deg=float(args.get("observed_max_angle_deg", 12.0)),
             observed_shape=shape,  # type: ignore[arg-type]
+            observed_skyline_profile=obs_profile,
             user_agent=cfg.http_user_agent,
         )
         best_locs = outcome.get("best_locations") or []
+        for loc in best_locs[:5]:
+            _append_spatial_anchor(
+                ctx,
+                lat=loc.get("lat"),
+                lng=loc.get("lng"),
+                label=f"DEM Horizon {loc.get('horizon_score', 0)}% ({loc.get('simulated_shape', shape)})",
+                source="dem_horizon",
+            )
         snippets = [
             {
-                "title": f"Horizon Score {loc['dem_horizon_score']}% · ({loc['lat']}, {loc['lng']})",
+                "title": f"Horizon Score {loc.get('horizon_score', 0)}% · ({loc.get('lat')}, {loc.get('lng')})",
                 "url": "",
                 "snippet": (
-                    f"Obs. elev. {loc['observer_elevation_m']}m | max ridge {loc['max_elevation_angle_deg']}° "
-                    f"({loc['profile_shape']}) at {loc['ridge_distance_km']} km"
+                    f"Obs. elev. {loc.get('observer_elevation_m', '?')}m | max ridge {loc.get('simulated_max_angle_deg', '?')}° "
+                    f"({loc.get('simulated_shape', shape)}) at {loc.get('ridge_distance_km', '?')} km"
                 ),
             }
             for loc in best_locs[:4]
@@ -756,7 +1066,8 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     min_score=0.55,
                     max_side=960,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.debug("RapidOCR zoom pass skipped: %s", exc)
                 local_ocr_hits = []
         local_ocr_texts = [str(h["text"]).strip() for h in local_ocr_hits if str(h.get("text") or "").strip()]
         ocr_context_line = (
@@ -858,6 +1169,481 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "confidence": round(float(parsed.confidence), 2),
         }
 
+    async def _handle_qlever_osm(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        center_lat = float(args.get("center_lat", 0.0))
+        center_lng = float(args.get("center_lng", 0.0))
+        radius_km = float(args.get("search_radius_km") or 25.0)
+        primary_tag = str(args.get("primary_tag") or "").strip() or None
+        primary_name = str(args.get("primary_name_contains") or "").strip() or None
+        secondary_tag = str(args.get("secondary_tag") or "").strip() or None
+        proximity_m = int(args.get("proximity_m") or 200)
+
+        outcome = await search_qlever_osm_spatial(
+            center_lat=center_lat,
+            center_lng=center_lng,
+            search_radius_km=radius_km,
+            primary_tag=primary_tag,
+            primary_name_contains=primary_name,
+            secondary_tag=secondary_tag,
+            proximity_m=proximity_m,
+            limit=25,
+            user_agent=ctx.http_user_agent,
+        )
+        pts = list(outcome.get("extracted_points") or [])
+        q_desc = " + ".join(p for p in (primary_tag, primary_name, f"near {secondary_tag} ({proximity_m}m)" if secondary_tag else "") if p)
+        ovp_pts: list[dict[str, float | str]] = []
+        for pt in pts:
+            _append_spatial_anchor(
+                ctx,
+                lat=pt.get("lat"),
+                lng=pt.get("lng"),
+                label=str(pt.get("label") or "OSM match"),
+                source="qlever_osm",
+            )
+            if pt.get("lat") is not None and pt.get("lng") is not None:
+                try:
+                    ovp_pts.append(
+                        {
+                            "lat": round(float(pt["lat"]), 6),
+                            "lng": round(float(pt["lng"]), 6),
+                            "label": str(pt.get("label") or "OSM match")[:180],
+                            "osm_id": str(pt.get("osm_id") or ""),
+                            "source": "qlever_osm",
+                        }
+                    )
+                except (TypeError, ValueError):
+                    continue
+        if ovp_pts:
+            ctx.state.overpass_queries.append(
+                OverpassQueryRecord(
+                    id=f"qlv_ovp_{uuid.uuid4().hex[:8]}",
+                    cycle=ctx.state.current_cycle,
+                    purpose=f"[QLever OSM ±{radius_km:.0f}km] {q_desc}",
+                    query_ql=f"/* QLever SPARQL */ {q_desc}",
+                    endpoint_used=str(outcome.get("endpoint_used") or "https://qlever.dev/api/osm-planet"),
+                    validated=bool(outcome.get("validated", True)),
+                    elements_found=len(ovp_pts),
+                    extracted_points=ovp_pts,
+                    error=outcome.get("error"),
+                    duration_ms=int(outcome.get("duration_ms", 0)),
+                )
+            )
+        record = WebSearchRecord(
+            id=f"qlv_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="qlever_osm",
+            query=f"[QLever ±{radius_km:.0f}km] {q_desc}",
+            result_count=len(pts),
+            snippets=[
+                {
+                    "title": str(pt.get("label") or "OSM match"),
+                    "url": "",
+                    "snippet": f"({pt['lat']}, {pt['lng']}) · {pt.get('distance_m', 0)} m",
+                }
+                for pt in pts[:5]
+            ],
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_overture_places(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        center_lat = float(args.get("center_lat", 0.0))
+        center_lng = float(args.get("center_lng", 0.0))
+        radius_m = float(args.get("radius_m") or 1500.0)
+        name_q = str(args.get("name_query") or "").strip()
+        cat_q = str(args.get("category_query") or "").strip()
+
+        outcome = await search_overture_places(
+            center_lat=center_lat,
+            center_lng=center_lng,
+            radius_m=radius_m,
+            name_query=name_q,
+            category_query=cat_q,
+            limit=20,
+            user_agent=ctx.http_user_agent,
+        )
+        places = list(outcome.get("places") or [])
+        q_desc = " · ".join(p for p in (name_q, cat_q) if p) or "all POIs"
+        ovp_pts: list[dict[str, float | str]] = []
+        for pl in places:
+            lbl = f"{pl.get('name') or 'POI'} ({pl.get('category') or 'POI'})"
+            _append_spatial_anchor(
+                ctx,
+                lat=pl.get("lat"),
+                lng=pl.get("lng"),
+                label=lbl,
+                source="overture_places",
+            )
+            if pl.get("lat") is not None and pl.get("lng") is not None:
+                try:
+                    ovp_pts.append(
+                        {
+                            "lat": round(float(pl["lat"]), 6),
+                            "lng": round(float(pl["lng"]), 6),
+                            "label": lbl[:180],
+                            "source": "overture_places",
+                        }
+                    )
+                except (TypeError, ValueError):
+                    continue
+        if ovp_pts:
+            ctx.state.overpass_queries.append(
+                OverpassQueryRecord(
+                    id=f"ovt_ovp_{uuid.uuid4().hex[:8]}",
+                    cycle=ctx.state.current_cycle,
+                    purpose=f"[Overture Places ±{radius_m:.0f}m] {q_desc}",
+                    query_ql=f"/* Overture PMTiles */ {q_desc}",
+                    endpoint_used=f"overture:{outcome.get('release') or 'latest'}",
+                    validated=True,
+                    elements_found=len(ovp_pts),
+                    extracted_points=ovp_pts,
+                    error=outcome.get("error"),
+                    duration_ms=int(outcome.get("duration_ms", 0)),
+                )
+            )
+        record = WebSearchRecord(
+            id=f"ovt_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="overture_places",
+            query=f"[Overture ±{radius_m:.0f}m] {q_desc}",
+            result_count=len(places),
+            snippets=[
+                {
+                    "title": f"{pl['name']} ({pl.get('category') or 'POI'})",
+                    "url": "",
+                    "snippet": f"({pl['lat']}, {pl['lng']}) · {pl['distance_m']} m · conf {pl.get('confidence', 0.75)}",
+                }
+                for pl in places[:5]
+            ],
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_flora_biogeography(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        species_q = str(args.get("species_query") or "").strip()
+        raw_pts = args.get("candidate_points")
+        cand_pts = raw_pts if isinstance(raw_pts, list) else None
+
+        outcome = await lookup_flora_biogeography(
+            species_q,
+            candidate_points=cand_pts,
+            user_agent=ctx.http_user_agent,
+            include_geojson=True,
+        )
+        raw_inat_gj = outcome.pop("inaturalist_geojson", None)
+        raw_gj = outcome.pop("geojson", None)
+        geojson_poly = (
+            raw_inat_gj
+            if isinstance(raw_inat_gj, dict)
+            else (raw_gj if isinstance(raw_gj, dict) else None)
+        )
+        flora_polygons = getattr(ctx, "flora_polygons", None)
+        if isinstance(flora_polygons, list) and geojson_poly is not None:
+            species_name = str(outcome.get("scientific_name") or outcome.get("species_name") or species_q).strip()
+            taxon_id = (
+                outcome.get("inat_taxon_id")
+                if outcome.get("inat_taxon_id") is not None
+                else outcome.get("taxon_id")
+            )
+            likely_ornamental = bool(
+                outcome.get("likely_ornamental_or_introduced")
+                or outcome.get("is_common_urban_ornamental")
+            )
+            flora_polygons.append(
+                {
+                    "species_name": species_name,
+                    "geojson": geojson_poly,
+                    "likely_ornamental": likely_ornamental,
+                    "taxon_id": taxon_id,
+                    "range_zones": list(outcome.get("range_zones") or []),
+                }
+            )
+        top_countries = outcome.get("top_countries") or []
+        country_str = ", ".join(f"{c['country_code']} ({c['share_pct']}%)" for c in top_countries[:5])
+        record = WebSearchRecord(
+            id=f"flr_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="flora_biogeography",
+            query=f"[Flora iNaturalist/GBIF] {species_q}",
+            result_count=len(outcome.get("range_zones") or []) + len(top_countries),
+            snippets=[
+                {
+                    "title": f"{outcome.get('scientific_name') or species_q}"
+                    + (" (GeoModel polygon)" if outcome.get("has_geomodel_polygon") else ""),
+                    "url": str(outcome.get("geomodel_url") or ""),
+                    "snippet": f"Top GBIF: {country_str or 'N/A'} | {outcome.get('ornamental_note') or ''}"[:240],
+                }
+            ]
+            if outcome.get("found")
+            else [],
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_historical_weather(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        date_iso = str(args.get("date_iso") or "").strip()
+        raw_hour = args.get("hour_local")
+        hour_local = int(raw_hour) if raw_hour is not None else None
+        obs_cond = str(args.get("observed_condition") or "unknown").strip()
+        if obs_cond not in ("clear_sunny", "partly_cloudy", "overcast", "rain_wet", "snow_ground", "unknown"):
+            obs_cond = "unknown"
+        raw_cands = args.get("candidates")
+        cands = raw_cands if isinstance(raw_cands, list) else []
+
+        outcome = await verify_historical_weather_batch(
+            candidates=cands,
+            date_iso=date_iso,
+            hour_local=hour_local,
+            observed_condition=obs_cond,  # type: ignore[arg-type]
+            user_agent=ctx.http_user_agent,
+        )
+
+        # Optional Bellingcat ShadowFinder geometric inversion when shadow ratio is supplied
+        raw_shadow_ratio = args.get("observed_shadow_ratio")
+        if raw_shadow_ratio is not None:
+            try:
+                shadow_r = float(raw_shadow_ratio)
+                exif_dt = ctx.state.exif.datetime_original if ctx.state.exif else None
+                if exif_dt:
+                    raw_tags = (ctx.state.exif.raw_tags or {}) if ctx.state.exif else {}
+                    offset_str = (
+                        raw_tags.get("EXIF OffsetTimeOriginal")
+                        or raw_tags.get("EXIF OffsetTime")
+                        or raw_tags.get("EXIF OffsetTimeDigitized")
+                    )
+                    outcome["shadow_ratio_band"] = evaluate_shadow_ratio_band(
+                        candidates=cands,
+                        datetime_str=exif_dt,
+                        observed_shadow_ratio=shadow_r,
+                        utc_offset_str=offset_str,
+                    )
+                elif date_iso:
+                    approx_hour = max(0, min(23, int(hour_local))) if hour_local is not None else 12
+                    norm_d = str(outcome.get("date") or date_iso).strip()
+                    approx_dt = f"{norm_d.replace('-', ':')} {approx_hour:02d}:00:00"
+                    outcome["shadow_ratio_band"] = evaluate_shadow_ratio_band(
+                        candidates=cands,
+                        datetime_str=approx_dt,
+                        observed_shadow_ratio=shadow_r,
+                        utc_offset_str=None,
+                    )
+                    outcome["shadow_time_approximate"] = True
+            except Exception as exc:
+                logger.warning("ShadowFinder solar elevation check failed: %s", exc)
+
+        res_rows = outcome.get("results") or []
+        weather_checks = getattr(ctx, "weather_checks", None)
+        if isinstance(weather_checks, list):
+            cand_rows = outcome.get("candidates") or res_rows
+            weather_checks.append(
+                {
+                    "date_iso": str(outcome.get("date") or date_iso),
+                    "hour_local": hour_local,
+                    "observed_condition": obs_cond,
+                    "candidates": list(cand_rows),
+                    "shadow_ratio_band": list(outcome.get("shadow_ratio_band") or []),
+                }
+            )
+        record = WebSearchRecord(
+            id=f"wth_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="weather_archive",
+            query=f"[Open-Meteo {date_iso} · {obs_cond}] {len(cands)} candidates",
+            result_count=len(res_rows),
+            snippets=[
+                {
+                    "title": f"{r['label']}: {r['verdict']} ({r['consistency_score']:.2f})",
+                    "url": "",
+                    "snippet": str(r.get("explanation") or "")[:200],
+                }
+                for r in res_rows[:5]
+            ],
+            duration_ms=int(outcome.get("duration_ms", 0)),
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_geometa_lookup(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        t0 = time.monotonic()
+        query = str(args.get("query") or "").strip()
+        category = str(args.get("category") or "").strip() or None
+        region_hint = str(args.get("region_hint") or "").strip() or None
+        outcome = search_geometa_kb(query, category=category, region_hint=region_hint, top_k=5)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        matches = outcome.get("matches") or []
+        top_c = ", ".join(r["country"] for r in (outcome.get("country_rankings") or [])[:4])
+        record = WebSearchRecord(
+            id=f"gmt_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="geometa_rag",
+            query=f"[GeoMeta RAG{f' · {category}' if category else ''}] {query[:80]}",
+            result_count=len(matches),
+            snippets=[
+                {
+                    "title": f"{m['title']} ({', '.join(m['primary_countries'] or m['countries'][:2])})",
+                    "url": "",
+                    "snippet": str(m.get("disambiguation") or m.get("signature") or "")[:220],
+                }
+                for m in matches[:4]
+            ]
+            or ([{"title": f"Countries: {top_c}", "url": "", "snippet": "Offline GeoMeta RAG"}] if top_c else []),
+            duration_ms=duration_ms,
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return outcome
+
+    async def _handle_crossview_osm_match(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        t0 = time.monotonic()
+        center_lat = float(args["center_lat"])
+        center_lng = float(args["center_lng"])
+        search_radius_m = float(args.get("search_radius_m") or 800.0)
+        raw_az = args.get("road_azimuth_deg")
+        road_azimuth_deg = float(raw_az) if raw_az is not None else None
+        raw_curve = str(args.get("road_curve_ahead") or "unknown").strip().lower()
+        road_curve_ahead = raw_curve if raw_curve in ("straight", "left", "right", "unknown") else "unknown"
+
+        calib, matches = await match_ground_to_osm_bev(
+            ctx.gemini_image_bytes,
+            center_lat=center_lat,
+            center_lng=center_lng,
+            search_radius_m=search_radius_m,
+            exif=ctx.state.exif,
+            road_azimuth_deg=road_azimuth_deg,
+            road_curve_ahead=road_curve_ahead,
+            user_agent=ctx.http_user_agent,
+        )
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        serialized_matches = [
+            {
+                "item_id": m.item_id,
+                "label": m.label,
+                "lat": m.lat,
+                "lng": m.lng,
+                "heading_deg": m.heading_deg,
+                "bev_score": m.bev_score,
+                "road_alignment": m.road_alignment,
+                "building_alignment": m.building_alignment,
+                "intersection_match": m.intersection_match,
+                "osm_geometry_score": m.osm_geometry_score,
+                "backend": m.backend,
+                "distance_from_center_m": m.distance_from_center_m,
+            }
+            for m in matches
+        ]
+        for m in matches[:5]:
+            _append_spatial_anchor(
+                ctx,
+                lat=m.lat,
+                lng=m.lng,
+                label=f"[BEV {m.bev_score}%] {m.label}",
+                source="crossview_osm",
+            )
+
+        az_txt = f" · az {road_azimuth_deg:.0f}°" if road_azimuth_deg is not None else ""
+        record = WebSearchRecord(
+            id=f"cvb_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="crossview_osm",
+            query=f"[CrossView OSM BEV ±{search_radius_m:.0f}m{az_txt}] ({center_lat:.5f}, {center_lng:.5f})",
+            result_count=len(serialized_matches),
+            snippets=[
+                {
+                    "title": f"BEV {m.bev_score}% · {m.label}",
+                    "url": "",
+                    "snippet": (
+                        f"({m.lat}, {m.lng}) heading {m.heading_deg}° | "
+                        f"road={m.road_alignment:.2f}, bldg={m.building_alignment:.2f}, "
+                        f"junction_match={m.intersection_match}"
+                    ),
+                }
+                for m in matches[:5]
+            ],
+            duration_ms=duration_ms,
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return {
+            "available": True,
+            "camera_calibration": calib.to_dict(),
+            "result_count": len(serialized_matches),
+            "matches": serialized_matches,
+            "duration_ms": duration_ms,
+        }
+
+    async def _handle_mapillary_vtp_features(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
+        t0 = time.monotonic()
+        lat = float(args["lat"])
+        lng = float(args["lng"])
+        radius_m = float(args.get("radius_m") or 350.0)
+
+        provider = MapillaryProvider(
+            access_token=cfg.mapillary_access_token,
+            user_agent=cfg.http_user_agent,
+        )
+        outcome = await provider.fetch_vtp_coverage_and_objects(lat, lng, radius_m=radius_m)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        nearest = list(outcome.get("nearest_features") or [])
+        for feat in nearest[:5]:
+            _append_spatial_anchor(
+                ctx,
+                lat=feat.get("lat"),
+                lng=feat.get("lng"),
+                label=f"[Mapillary {feat.get('category') or 'feature'}] {feat.get('value') or ''}",
+                source="mapillary_vtp",
+            )
+
+        signs_dict = outcome.get("traffic_signs") or {}
+        furniture_dict = outcome.get("street_furniture") or {}
+        snippets: list[dict[str, str]] = []
+        if not outcome.get("configured"):
+            snippets.append(
+                {
+                    "title": "Mapillary VTP not configured",
+                    "url": "",
+                    "snippet": "MAPILLARY_ACCESS_TOKEN is not set; skipped vector tile feature lookup.",
+                }
+            )
+        else:
+            if signs_dict:
+                top_signs = ", ".join(f"{k}×{v}" for k, v in list(signs_dict.items())[:5])
+                snippets.append({"title": "Traffic signs", "url": "", "snippet": top_signs[:240]})
+            if furniture_dict:
+                top_furn = ", ".join(f"{k}×{v}" for k, v in list(furniture_dict.items())[:5])
+                snippets.append({"title": "Street furniture", "url": "", "snippet": top_furn[:240]})
+            if not snippets:
+                snippets.append(
+                    {
+                        "title": f"Coverage points: {outcome.get('coverage_count', 0)}",
+                        "url": "",
+                        "snippet": f"Mapillary VTP around ({lat:.5f}, {lng:.5f}) ±{radius_m:.0f}m",
+                    }
+                )
+
+        result_count = len(nearest) + int(outcome.get("coverage_count") or 0)
+        record = WebSearchRecord(
+            id=f"vtp_{uuid.uuid4().hex[:8]}",
+            cycle=ctx.state.current_cycle,
+            source="mapillary_vtp",
+            query=f"[Mapillary VTP ±{radius_m:.0f}m] ({lat:.5f}, {lng:.5f})",
+            result_count=result_count,
+            snippets=snippets,
+            duration_ms=duration_ms,
+        )
+        ctx.state.web_searches.append(record)
+        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
+        return {**outcome, "duration_ms": duration_ms}
+
     return ToolBundle(
         declarations=declarations,
         handlers={
@@ -873,5 +1659,12 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "dem_horizon_search": _handle_dem_horizon,
             "osm_regional_brand_search": _handle_regional_brand,
             "zoom_inspect_image": _handle_zoom_inspect,
+            "qlever_osm_spatial_search": _handle_qlever_osm,
+            "overture_places_search": _handle_overture_places,
+            "flora_biogeography_search": _handle_flora_biogeography,
+            "historical_weather_verify": _handle_historical_weather,
+            "geometa_lookup": _handle_geometa_lookup,
+            "crossview_osm_match": _handle_crossview_osm_match,
+            "mapillary_vtp_features_search": _handle_mapillary_vtp_features,
         },
     )

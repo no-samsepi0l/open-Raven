@@ -1,12 +1,14 @@
 import { resolveApiUrl } from "../config";
 import type {
   AdditionalPhotoItem,
+  AdversarialAuditReport,
   CycleCritique,
   DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
   IntersectionOverlay,
   InvestigationStartResponse,
+  InvestigationState,
   ModelConfigOverride,
   ModelsResponse,
   OverpassQueryRecord,
@@ -27,6 +29,7 @@ export interface RollbackCycleResponse {
   is_final_locked: boolean;
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarial_audits?: AdversarialAuditReport[];
   web_searches: WebSearchRecord[];
   overpass_queries: OverpassQueryRecord[];
   critiques: CycleCritique[];
@@ -226,6 +229,13 @@ export async function decideReverseSample(
     }
   );
   return handleJson<ReverseImageSample>(resp);
+}
+
+export async function fetchInvestigationState(
+  investigationId: string
+): Promise<InvestigationState> {
+  const resp = await fetch(resolveApiUrl(`/api/investigations/${investigationId}`));
+  return handleJson<InvestigationState>(resp);
 }
 
 export function getExportUrl(investigationId: string, format: "markdown" | "json"): string {

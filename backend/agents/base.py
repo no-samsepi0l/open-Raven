@@ -66,6 +66,9 @@ class AgentContext:
     cycle3_local_hunt: Any | None = None
     executed_web_queries: set[str] = field(default_factory=set)
     cycle_web_search_counts: dict[int, int] = field(default_factory=dict)
+    flora_polygons: list[dict[str, Any]] = field(default_factory=list)
+    weather_checks: list[dict[str, Any]] = field(default_factory=list)
+    spatial_anchor_points: list[dict[str, Any]] = field(default_factory=list)
 
     def check_cancelled(self) -> None:
         if self.cancel_event.is_set():
@@ -157,6 +160,19 @@ class AgentContext:
             parts.append(f"Established forensic summary: {fr.summary[:280]}")
             if fr.ocr_strings:
                 parts.append(f"Already extracted OCR strings: {', '.join(fr.ocr_strings[:10])}")
+            if fr.causal_scene is not None:
+                cs = fr.causal_scene
+                cs_bits: list[str] = []
+                if cs.camera_platform and cs.camera_platform != "unknown":
+                    cs_bits.append(f"platform={cs.camera_platform}")
+                if cs.scene_activity_narrative:
+                    cs_bits.append(cs.scene_activity_narrative.strip()[:220])
+                if cs.causal_geo_constraints:
+                    cs_bits.append("constraints: " + "; ".join(c.strip() for c in cs.causal_geo_constraints[:3] if c.strip()))
+                if cs.absent_expected_features:
+                    cs_bits.append("absent: " + "; ".join(a.strip() for a in cs.absent_expected_features[:3] if a.strip()))
+                if cs_bits:
+                    parts.append(f"Causal scene summary: {' | '.join(cs_bits)}")
         if self.state.predefined_area is not None:
             pa = self.state.predefined_area
             parts.append(
@@ -172,6 +188,22 @@ class AgentContext:
         if self.state.web_searches:
             recent_q = [ws.query for ws in self.state.web_searches[-8:]]
             parts.append(f"Web searches already executed (do not repeat): {', '.join(recent_q)}")
+        if self.spatial_anchor_points:
+            anchor_lines: list[str] = []
+            for pt in self.spatial_anchor_points[-8:]:
+                try:
+                    alat = float(pt["lat"])
+                    alng_raw = pt.get("lng") if pt.get("lng") is not None else pt.get("lon")
+                    if alng_raw is None:
+                        continue
+                    alng = float(alng_raw)
+                except Exception:
+                    continue
+                asrc = str(pt.get("source") or "tool")
+                albl = str(pt.get("label") or pt.get("name") or "anchor")[:48]
+                anchor_lines.append(f"{albl} [{asrc}] ({alat:.5f}, {alng:.5f})")
+            if anchor_lines:
+                parts.append(f"Recent verified spatial anchor points: {'; '.join(anchor_lines)}")
         if self.state.candidates:
             c_txt = [
                 f"{c.name} ({c.lat:.5f}, {c.lng:.5f}, ±{c.uncertainty_radius_m:.0f}m)"

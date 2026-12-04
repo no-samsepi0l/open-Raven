@@ -5,6 +5,7 @@ import {
   cancelInvestigation,
   decideReverseSample,
   drilldownInvestigation,
+  fetchInvestigationState,
   finalizeInvestigation,
   removeExtraPhoto,
   rollbackInvestigationCycle,
@@ -13,6 +14,9 @@ import {
 } from "../services/api";
 import type {
   AdditionalPhotoItem,
+  AdversarialAuditReport,
+  CausalSceneReconstruction,
+  ClueConvergenceZone,
   CycleCritique,
   DrilldownPayload,
   ExifMetadata,
@@ -20,8 +24,10 @@ import type {
   GeoCandidate,
   GeoZone,
   IntersectionOverlay,
+  InvestigationState,
   InvestigationStatus,
   ModelConfigOverride,
+  NeuralGeoCluster,
   OverpassQueryRecord,
   PhotoProximityRelation,
   PredefinedSearchArea,
@@ -57,10 +63,14 @@ export interface ActiveInvestigation {
   exif: ExifMetadata | null;
   clues: VisualClue[];
   bboxReady: boolean;
+  causalScene: CausalSceneReconstruction | null;
+  neuralGeoClusters: NeuralGeoCluster[];
+  convergenceSummary: ClueConvergenceZone | null;
   intersectionOverlay: IntersectionOverlay | null;
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarialAudits: AdversarialAuditReport[];
   reverseSamples: ReverseImageSample[];
   webSearches: WebSearchRecord[];
   overpassQueries: OverpassQueryRecord[];
@@ -87,10 +97,14 @@ const INITIAL_STATE: ActiveInvestigation = {
   exif: null,
   clues: [],
   bboxReady: false,
+  causalScene: null,
+  neuralGeoClusters: [],
+  convergenceSummary: null,
   intersectionOverlay: null,
   zoneHistory: [],
   candidates: [],
   verifications: [],
+  adversarialAudits: [],
   reverseSamples: [],
   webSearches: [],
   overpassQueries: [],
@@ -112,11 +126,61 @@ const SUBSCRIBED_EVENTS: SSEEventType[] = [
   "intersection_ready",
   "map_zone_updated",
   "candidate_verified",
+  "adversarial_audit",
   "cycle_refined",
   "final_report",
   "cancelled",
   "error",
 ];
+
+function extractAuditReport(payload: Record<string, unknown>): AdversarialAuditReport | null {
+  const candidate =
+    typeof payload.overall_verdict === "string"
+      ? payload
+      : typeof payload.audit === "object" && payload.audit !== null
+        ? (payload.audit as Record<string, unknown>)
+        : typeof payload.report === "object" && payload.report !== null
+          ? (payload.report as Record<string, unknown>)
+          : null;
+  if (!candidate || typeof candidate.overall_verdict !== "string") return null;
+  return candidate as unknown as AdversarialAuditReport;
+}
+
+function upsertAuditByCycle(
+  prev: AdversarialAuditReport[],
+  report: AdversarialAuditReport
+): AdversarialAuditReport[] {
+  return [...prev.filter((a) => a.cycle !== report.cycle), report].sort(
+    (a, b) => a.cycle - b.cycle
+  );
+}
+
+function mergeHydratedFields(
+  prev: ActiveInvestigation,
+  snap: Partial<InvestigationState>
+): Partial<ActiveInvestigation> {
+  const report = snap.forensic_report;
+  const causalScene = report?.causal_scene ?? prev.causalScene;
+  const neuralGeoClusters =
+    Array.isArray(report?.neural_geo_clusters) && report.neural_geo_clusters.length > 0
+      ? report.neural_geo_clusters
+      : prev.neuralGeoClusters;
+  const convergenceSummary =
+    Array.isArray(report?.convergence_zones) && report.convergence_zones.length > 0
+      ? report.convergence_zones[0]
+      : prev.convergenceSummary;
+  const adversarialAudits =
+    Array.isArray(snap.adversarial_audits) && snap.adversarial_audits.length > 0
+      ? snap.adversarial_audits
+      : prev.adversarialAudits;
+
+  return {
+    causalScene,
+    neuralGeoClusters,
+    convergenceSummary,
+    adversarialAudits,
+  };
+}
 
 export function useInvestigation() {
   const [state, setState] = useState<ActiveInvestigation>(INITIAL_STATE);
@@ -131,6 +195,27 @@ export function useInvestigation() {
   const lastFileRef = useRef<File | null>(null);
   const stagedExtrasRef = useRef<StagedExtraPhoto[]>([]);
   const lastEventIdRef = useRef<number>(0);
+  const activeInvIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeInvIdRef.current = state.investigationId;
+  }, [state.investigationId]);
+
+  const hydrateFromServer = useCallback((invId: string) => {
+    void fetchInvestigationState(invId)
+      .then((snap) => {
+        setState((prev) => {
+          if (prev.investigationId !== invId) return prev;
+          return {
+            ...prev,
+            ...mergeHydratedFields(prev, snap),
+          };
+        });
+      })
+      .catch(() => {
+        // ignore transient hydration error
+      });
+  }, []);
 
   const revokeStagedExtras = useCallback(() => {
     for (const ex of stagedExtrasRef.current) {
@@ -306,6 +391,12 @@ export function useInvestigation() {
             next.activeStep = (event.payload.step as string) || null;
             const model = event.payload.model as string | undefined;
             if (model) next.activeModel = model;
+            const clusters = (event.payload.neural_geo_clusters ?? event.payload.clusters) as
+              | NeuralGeoCluster[]
+              | undefined;
+            if (Array.isArray(clusters) && clusters.length > 0) {
+              next.neuralGeoClusters = clusters;
+            }
             break;
           }
           case "model_switched": {
@@ -332,6 +423,19 @@ export function useInvestigation() {
               for (const c of clues) byId.set(c.id, c);
               next.clues = Array.from(byId.values());
             }
+            const causalScene = event.payload.causal_scene as
+              | CausalSceneReconstruction
+              | null
+              | undefined;
+            if (causalScene) {
+              next.causalScene = causalScene;
+            }
+            const neuralClusters = event.payload.neural_geo_clusters as
+              | NeuralGeoCluster[]
+              | undefined;
+            if (Array.isArray(neuralClusters) && neuralClusters.length > 0) {
+              next.neuralGeoClusters = neuralClusters;
+            }
             break;
           }
           case "web_search": {
@@ -357,8 +461,15 @@ export function useInvestigation() {
           }
           case "map_zone_updated": {
             const zone = event.payload.zone as GeoZone | undefined;
+            const convergence = event.payload.convergence as ClueConvergenceZone | undefined;
             const cands = event.payload.candidates as GeoCandidate[] | undefined;
-            if (zone) next.zoneHistory = [...prev.zoneHistory, zone];
+            if (convergence) {
+              next.convergenceSummary = convergence;
+            }
+            if (zone) {
+              const enrichedZone: GeoZone = convergence ? { ...zone, convergence } : zone;
+              next.zoneHistory = [...prev.zoneHistory, enrichedZone];
+            }
             if (Array.isArray(cands) && cands.length > 0) {
               const map = new Map(prev.candidates.map((c) => [c.id, c]));
               for (const c of cands) map.set(c.id, c);
@@ -372,6 +483,13 @@ export function useInvestigation() {
               ...prev.verifications.filter((v) => v.candidate_id !== verif.candidate_id),
               verif,
             ];
+            break;
+          }
+          case "adversarial_audit": {
+            const audit = extractAuditReport(event.payload);
+            if (audit) {
+              next.adversarialAudits = upsertAuditByCycle(prev.adversarialAudits, audit);
+            }
             break;
           }
           case "cycle_refined": {
@@ -417,13 +535,19 @@ export function useInvestigation() {
         }
         return next;
       });
+      if (event.type === "final_report" && activeInvIdRef.current) {
+        hydrateFromServer(activeInvIdRef.current);
+      }
     },
-    [closeStream]
+    [closeStream, hydrateFromServer]
   );
 
   const openStream = useCallback(
     (streamUrl: string, fromEventId = 0, invIdForFallback?: string) => {
       closeStream();
+      if (invIdForFallback) {
+        activeInvIdRef.current = invIdForFallback;
+      }
       const sep = streamUrl.includes("?") ? "&" : "?";
       const fullUrl =
         fromEventId > 0 ? resolveApiUrl(`${streamUrl}${sep}last_event_id=${fromEventId}`) : resolveApiUrl(streamUrl);
@@ -452,26 +576,34 @@ export function useInvestigation() {
         const targetId = invIdForFallback;
         if (targetId) {
           window.setTimeout(() => {
-            void fetch(resolveApiUrl(`/api/investigations/${targetId}`))
-              .then((r) => (r.ok ? r.json() : null))
-              .then((snap: Record<string, unknown> | null) => {
+            void fetchInvestigationState(targetId)
+              .then((snap) => {
                 if (!snap) return;
                 const st = snap.status as InvestigationStatus | undefined;
                 if (st === "completed" || st === "failed" || st === "cancelled") {
                   closeStream();
                   setState((prev) => {
-                    if (prev.investigationId !== targetId || prev.status === st) return prev;
-                    const snapCandidates = (snap.candidates as GeoCandidate[] | undefined) ?? prev.candidates;
-                    const snapVerdict = (snap.verdict as FinalVerdict | null | undefined) ?? prev.verdict;
+                    if (prev.investigationId !== targetId) return prev;
+                    const hydrated = mergeHydratedFields(prev, snap);
+                    if (prev.status === st) {
+                      return { ...prev, ...hydrated };
+                    }
+                    const snapCandidates = snap.candidates ?? prev.candidates;
+                    const snapVerifications = snap.verifications ?? prev.verifications;
+                    const snapCritiques = snap.critiques ?? prev.critiques;
+                    const snapVerdict = snap.verdict ?? prev.verdict;
                     return {
                       ...prev,
+                      ...hydrated,
                       status: st,
                       activeAgent: null,
                       activeStep: null,
                       candidates: snapCandidates,
+                      verifications: snapVerifications,
+                      critiques: snapCritiques,
                       verdict: snapVerdict,
                       errorMessage:
-                        (snap.error_message as string | null | undefined) ??
+                        snap.error_message ??
                         (st === "failed" ? "Pipeline error during cycle." : prev.errorMessage),
                     };
                   });
@@ -743,6 +875,9 @@ export function useInvestigation() {
         errorMessage: null,
         candidates: rolled.candidates,
         verifications: rolled.verifications,
+        adversarialAudits:
+          rolled.adversarial_audits ??
+          prev.adversarialAudits.filter((a) => a.cycle <= restoredCycle),
         webSearches: rolled.web_searches,
         overpassQueries: rolled.overpass_queries,
         critiques: rolled.critiques,

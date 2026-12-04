@@ -86,7 +86,7 @@ class DrilldownRequest(BaseModel):
     focus_label: str | None = Field(default=None, max_length=200)
     focus_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     focus_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
-    focus_radius_m: float = Field(default=2500.0, ge=50.0, le=50000.0)
+    focus_radius_m: float = Field(default=2500.0, ge=50.0, le=250000.0)
     exclude_current_candidates: bool = Field(
         default=False,
         description="If True, adds candidates from the last cycle to the exclusion blacklist.",
@@ -162,8 +162,11 @@ class ProviderStatusItem(BaseModel):
         "duckduckgo",
         "osm_overpass",
         "panoramax",
+        "kartaview",
         "mapillary",
         "wikimedia",
+        "geograph",
+        "streetlevel_plugin",
         "local_pytorch_vpr",
     ]
     name: str

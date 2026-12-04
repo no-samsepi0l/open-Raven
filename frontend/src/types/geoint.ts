@@ -70,8 +70,11 @@ export interface ProviderStatusItem {
     | "duckduckgo"
     | "osm_overpass"
     | "panoramax"
+    | "kartaview"
     | "mapillary"
     | "wikimedia"
+    | "geograph"
+    | "streetlevel_plugin"
     | "local_pytorch_vpr";
   name: string;
   status: "ready" | "degraded" | "disabled" | "error";
@@ -171,6 +174,92 @@ export interface ClueFootprintZone {
   specificity_weight: number;
 }
 
+export interface ClueConvergenceZone {
+  rank: number;
+  label: string;
+  center_lat: number;
+  center_lng: number;
+  effective_radius_km: number;
+  convergence_score: number;
+  matched_clues_count: number;
+  total_zoned_clues: number;
+  matching_clue_ids?: string[];
+  matching_clue_labels?: string[];
+  contradicting_clue_labels?: string[];
+}
+
+export type ArbiterVerdictKind = "SUPPORT" | "REFUTE" | "REFINE";
+
+export interface ProvenanceCheck {
+  claim: string;
+  status: "verified" | "unverified" | "contradicted";
+  source_tool?: string | null;
+  detail: string;
+}
+
+export interface HypothesisAudit {
+  candidate_id: string;
+  candidate_name: string;
+  verdict: ArbiterVerdictKind;
+  falsification_score: number;
+  supporting_evidence: string[];
+  contradicting_evidence: string[];
+  missing_checks: string[];
+  recommended_action: string;
+}
+
+export interface AdversarialAuditReport {
+  cycle: number;
+  overall_verdict: ArbiterVerdictKind;
+  lead_candidate_id?: string | null;
+  provenance_verified_ratio: number;
+  hallucination_flags: string[];
+  provenance_checks: ProvenanceCheck[];
+  hypothesis_audits: HypothesisAudit[];
+  refinement_directives: string[];
+  model_used: string;
+}
+
+export interface CausalSceneReconstruction {
+  camera_platform: string;
+  photographer_position: string;
+  scene_activity_narrative: string;
+  how_and_why_construction: string[];
+  time_of_day_cue: string;
+  season_weather_cue: string;
+  socioeconomic_era_cue: string;
+  absent_expected_features: string[];
+  clue_contradictions_to_resolve: string[];
+  causal_geo_constraints: string[];
+}
+
+export interface CameraCalibrationInfo {
+  fov_h_deg?: number;
+  fov_v_deg?: number;
+  focal_length_px?: number;
+  pitch_deg?: number;
+  roll_deg?: number;
+  horizon_y_norm?: number;
+  method?: string;
+  confidence?: number;
+}
+
+export interface NeuralGeoCluster {
+  rank: number;
+  label?: string | null;
+  lat?: number;
+  lng?: number;
+  center_lat?: number;
+  center_lng?: number;
+  radius_km: number;
+  probability_mass?: number;
+  probability?: number;
+  sample_count?: number;
+  support_count?: number;
+  consensus_models?: string[];
+  sources?: string[];
+}
+
 export interface VisualClue {
   id: string;
   category: ClueCategory;
@@ -183,10 +272,50 @@ export interface VisualClue {
   regional_zones?: ClueFootprintZone[];
 }
 
+export interface ForensicReport {
+  summary: string;
+  environment_type?: string;
+  urban_scale?: string;
+  plausible_secondary_cities?: string[];
+  franchise_or_chain_brands?: string[];
+  anti_urban_bias_note?: string | null;
+  estimated_hemisphere?: "north" | "south" | "unknown";
+  estimated_sun_azimuth_deg?: number | null;
+  estimated_camera_heading_deg?: number | null;
+  road_azimuth_deg?: number | null;
+  road_curve_ahead?: "straight" | "left" | "right" | "unknown";
+  horizon_max_angle_deg?: number | null;
+  horizon_profile_shape?: string | null;
+  driving_side?: "left" | "right" | "unknown";
+  detected_languages?: string[];
+  ocr_strings?: string[];
+  causal_scene?: CausalSceneReconstruction | null;
+  clues: VisualClue[];
+  convergence_zones?: ClueConvergenceZone[];
+  neural_geo_clusters?: NeuralGeoCluster[];
+  neural_geo_backends?: string[];
+  initial_region_hints?: string[];
+  model_used: string;
+}
+
 export interface WebSearchRecord {
   id: string;
   cycle: number;
-  source: "duckduckgo" | "wikipedia" | "wikidata" | "google_grounding" | "reverse_image" | "dem_horizon" | "zoom_inspect";
+  source:
+    | "duckduckgo"
+    | "wikipedia"
+    | "wikidata"
+    | "google_grounding"
+    | "reverse_image"
+    | "dem_horizon"
+    | "zoom_inspect"
+    | "qlever_osm"
+    | "overture_places"
+    | "flora_biogeography"
+    | "weather_archive"
+    | "geometa_rag"
+    | "mapillary_vtp"
+    | "crossview_osm";
   query: string;
   result_count: number;
   snippets: Array<{ title?: string; url?: string; snippet?: string }>;
@@ -215,6 +344,7 @@ export interface GeoZone {
   center_lng: number;
   radius_km: number;
   bbox?: [number, number, number, number] | null;
+  convergence?: ClueConvergenceZone | null;
 }
 
 export interface GeoCandidate {
@@ -232,6 +362,8 @@ export interface GeoCandidate {
   prior_confidence: number;
   rationale: string;
   supporting_clues: string[];
+  contradicting_clues?: string[];
+  evidence_refs?: string[];
   source:
     | "exif_gps"
     | "overpass"
@@ -248,7 +380,18 @@ export interface GeoCandidate {
 
 export interface StreetPhoto {
   id: string;
-  provider: "panoramax" | "kartaview" | "mapillary" | "wikimedia" | "esri_aerial" | "google_street_view";
+  provider:
+    | "panoramax"
+    | "kartaview"
+    | "mapillary"
+    | "wikimedia"
+    | "esri_aerial"
+    | "google_street_view"
+    | "geograph"
+    | "apple_look_around"
+    | "mapy_cz"
+    | "naver_street"
+    | "kakao_roadview";
   image_url: string;
   proxy_url: string | null;
   viewer_url: string | null;
@@ -293,12 +436,16 @@ export interface VisualVerificationResult {
   mismatches: string[];
   geometric_notes: string;
   satellite_fallback_note: string | null;
+  crossview_osm_score?: number | null;
+  crossview_osm_notes?: string | null;
+  camera_calibration?: CameraCalibrationInfo | null;
   model_used: string;
 }
 
 export interface CycleCritique {
   cycle: number;
   best_score: number;
+  arbiter_verdict?: ArbiterVerdictKind | null;
   rejected_candidates: string[];
   failure_reasons: string[];
   refinement_directives: string[];
@@ -329,7 +476,38 @@ export interface FinalVerdict {
   summary: string;
   key_evidence: string[];
   caveats: string[];
+  ach_verdict?: ArbiterVerdictKind | null;
+  provenance_score?: number | null;
+  causal_scene_summary?: string | null;
   verification_links: VerificationLinks;
+}
+
+export interface InvestigationState {
+  investigation_id: string;
+  status: InvestigationStatus;
+  created_at: string;
+  completed_at?: string | null;
+  filename: string;
+  image_url: string;
+  additional_photos: AdditionalPhotoItem[];
+  predefined_area?: PredefinedSearchArea | null;
+  config: ResolvedModelConfig;
+  active_reasoning_model: string;
+  current_cycle: number;
+  exif?: ExifMetadata | null;
+  forensic_report?: ForensicReport | null;
+  intersection_overlay?: IntersectionOverlay | null;
+  zone_history: GeoZone[];
+  web_searches: WebSearchRecord[];
+  overpass_queries: OverpassQueryRecord[];
+  candidates: GeoCandidate[];
+  verifications: VisualVerificationResult[];
+  adversarial_audits?: AdversarialAuditReport[];
+  reverse_image_samples: ReverseImageSample[];
+  critiques: CycleCritique[];
+  is_final_locked: boolean;
+  verdict?: FinalVerdict | null;
+  error_message?: string | null;
 }
 
 export type InvestigationStatus = "idle" | "queued" | "running" | "completed" | "failed" | "cancelled";
@@ -385,6 +563,7 @@ export type SSEEventType =
   | "intersection_ready"
   | "map_zone_updated"
   | "candidate_verified"
+  | "adversarial_audit"
   | "cycle_refined"
   | "final_report"
   | "cancelled"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 _TZ_OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 
@@ -119,3 +120,53 @@ def compute_solar_position(
         azimuth_deg = (az_base + 180.0) % 360.0 if ha_deg > 0 else (540.0 - az_base) % 360.0
 
     return round(azimuth_deg, 1), round(elevation_deg, 1)
+
+
+def compute_solar_elevation_range(
+    lat: float,
+    lng: float,
+    dt: datetime,
+    tz_uncertain_hours: float = 1.5,
+    *,
+    assume_local_solar_tz: bool = True,
+) -> dict[str, Any]:
+    """
+    Evaluate solar azimuth and elevation across a plausible timezone uncertainty window.
+    - When `dt.tzinfo is not None`, evaluates only the exact timezone-aware timestamp.
+    - When `dt.tzinfo is None` (naive local EXIF time), evaluates `[dt - tz_uncertain_hours, ..., dt, ..., dt + tz_uncertain_hours]`
+      (default ±1.5h) to account for DST and political timezone offsets (e.g., China, Spain, France).
+    """
+    uncertain = dt.tzinfo is None and float(tz_uncertain_hours) > 0.0
+    if uncertain:
+        span = abs(float(tz_uncertain_hours))
+        offsets_h = (-span, -span * 0.5, 0.0, span * 0.5, span)
+    else:
+        offsets_h = (0.0,)
+
+    samples: list[dict[str, float]] = []
+    nominal_az = 0.0
+    nominal_el = 0.0
+    for off_h in offsets_h:
+        shifted_dt = dt + timedelta(hours=off_h) if off_h != 0.0 else dt
+        az, el = compute_solar_position(lat, lng, shifted_dt, assume_local_solar_tz=assume_local_solar_tz)
+        if off_h == 0.0:
+            nominal_az = az
+            nominal_el = el
+        samples.append(
+            {
+                "offset_hours": round(off_h, 2),
+                "azimuth_deg": az,
+                "elevation_deg": el,
+            }
+        )
+
+    elevs = [s["elevation_deg"] for s in samples]
+    return {
+        "min_elevation_deg": round(min(elevs), 1),
+        "max_elevation_deg": round(max(elevs), 1),
+        "nominal_elevation_deg": nominal_el,
+        "nominal_azimuth_deg": nominal_az,
+        "tz_uncertain": uncertain,
+        "tz_uncertain_hours": round(abs(float(tz_uncertain_hours)), 2) if uncertain else 0.0,
+        "samples": samples,
+    }

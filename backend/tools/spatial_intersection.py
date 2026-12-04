@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from backend.providers.base import haversine_m
 from backend.schemas.investigation import (
@@ -17,6 +18,33 @@ from backend.schemas.investigation import (
 
 def _dist_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return haversine_m(lat1, lng1, lat2, lng2) / 1000.0
+
+
+def _delta_lng_deg(lng: float, ref_lng: float) -> float:
+    """Shortest signed longitude difference (lng - ref_lng) in [-180, 180] across the antimeridian."""
+    return ((lng - ref_lng + 540.0) % 360.0) - 180.0
+
+
+def _wrap_lng_deg(lng: float) -> float:
+    """Normalize a longitude strictly into [-180, 180]."""
+    return ((lng + 540.0) % 360.0) - 180.0
+
+
+def _weighted_radius_percentile(radii_weights: list[tuple[float, float]], q: float = 0.35) -> float:
+    """Weighted lower percentile (default 35th) of matched zone radii so one rogue small circle cannot collapse broad clues."""
+    if not radii_weights:
+        return 100.0
+    if len(radii_weights) == 1:
+        return float(radii_weights[0][0])
+    ordered = sorted(radii_weights, key=lambda rw: rw[0])
+    total_w = sum(max(1e-6, w) for _, w in ordered)
+    target = max(0.0, min(1.0, q)) * total_w
+    acc = 0.0
+    for r_val, w in ordered:
+        acc += max(1e-6, w)
+        if acc >= target:
+            return float(r_val)
+    return float(ordered[-1][0])
 
 
 def _interpolate_geodesic_approx(
@@ -74,11 +102,13 @@ def compute_clue_zone_intersections(
             label = zb.label if zb.radius_km <= za.radius_km else za.label
             seed_points.append((ilat, ilng, label))
 
-    def _evaluate_point(lat: float, lng: float) -> tuple[float, list[VisualClue], list[str], list[float], str]:
+    def _evaluate_point(
+        lat: float, lng: float
+    ) -> tuple[float, list[VisualClue], list[str], list[tuple[float, float]], str]:
         raw_score = 0.0
         matched: list[VisualClue] = []
         contradicted_labels: list[str] = []
-        matched_radii: list[float] = []
+        matched_radii_weights: list[tuple[float, float]] = []
         tightest_label = ""
         tightest_r = float("inf")
 
@@ -93,7 +123,8 @@ def compute_clue_zone_intersections(
 
             if ratio <= 1.15:
                 matched.append(clue)
-                matched_radii.append(best_z.radius_km)
+                clue_w = max(0.05, clue.confidence * best_z.specificity_weight)
+                matched_radii_weights.append((best_z.radius_km, clue_w))
                 if best_z.radius_km < tightest_r:
                     tightest_r = best_z.radius_km
                     tightest_label = best_z.label
@@ -106,7 +137,7 @@ def compute_clue_zone_intersections(
                 contradicted_labels.append(clue.label)
                 raw_score -= 0.16 * clue.confidence * best_z.specificity_weight
 
-        return raw_score, matched, contradicted_labels, matched_radii, tightest_label
+        return raw_score, matched, contradicted_labels, matched_radii_weights, tightest_label
 
     # 2. Local micro-grid refinement around the best initial seeds
     scored_seeds = [
@@ -116,8 +147,9 @@ def compute_clue_zone_intersections(
 
     refined_candidates = list(scored_seeds)
     for seed in scored_seeds[:4]:
-        slat, slng, slbl, _, _, _, sradii, _ = seed
-        step_km = max(8.0, min(60.0, (min(sradii) if sradii else 80.0) * 0.25))
+        slat, slng, slbl, _, _, _, sradii_w, _ = seed
+        seed_base_r = _weighted_radius_percentile(sradii_w, q=0.35) if sradii_w else 80.0
+        step_km = max(8.0, min(60.0, seed_base_r * 0.25))
         dlat = step_km / 111.32
         dlng = step_km / max(20.0, 111.32 * math.cos(math.radians(slat)))
         for gi in (-1, 0, 1):
@@ -125,7 +157,7 @@ def compute_clue_zone_intersections(
                 if gi == 0 and gj == 0:
                     continue
                 glat = max(-89.5, min(89.5, slat + gi * dlat))
-                glng = ((slng + gj * dlng + 540.0) % 360.0) - 180.0
+                glng = _wrap_lng_deg(slng + gj * dlng)
                 refined_candidates.append((glat, glng, slbl, *_evaluate_point(glat, glng)))
 
     refined_candidates.sort(key=lambda item: (item[3], len(item[4])), reverse=True)
@@ -142,15 +174,15 @@ def compute_clue_zone_intersections(
     # 3. Extract K geographically distinct convergence peaks
     results: list[ClueConvergenceZone] = []
     for item in refined_candidates:
-        lat, lng, fallback_lbl, raw_sc, matched, contradicted, radii, tight_lbl = item
+        lat, lng, fallback_lbl, raw_sc, matched, contradicted, radii_weights, tight_lbl = item
         if not matched or raw_sc <= 0.0:
             continue
 
-        min_r = min(radii) if radii else 100.0
-        # Conservative shrinking: multiple clues from the same forensic pass are correlated
-        # (capped at /1.85 to avoid artificial overconfidence from an initial guess)
-        shrink_factor = min(1.85, math.sqrt(max(1.0, len(matched) * 0.35)))
-        effective_r = max(12.0, round(min_r / shrink_factor, 1))
+        # Robust weighted 35th-percentile radius prevents one hallucinated small circle (e.g., 15 km)
+        # from collapsing twenty broad 500 km regional clues into an artificially tiny radius.
+        robust_r = _weighted_radius_percentile(radii_weights, q=0.35)
+        shrink_factor = 1.0 if len(matched) <= 1 else min(1.55, math.sqrt(max(1.0, len(matched) * 0.28)))
+        effective_r = max(15.0, round(robust_r / shrink_factor, 1))
 
         too_close = any(
             _dist_km(lat, lng, existing.center_lat, existing.center_lng)
@@ -327,9 +359,10 @@ def _poly_2d_to_geojson_ring(
 ) -> list[list[float]]:
     if len(poly) < 3:
         return []
+    base_lng = _wrap_lng_deg(origin_lng)
     ring = [
         [
-            round(origin_lng + x / km_per_deg_lng, 6),
+            round(base_lng + x / km_per_deg_lng, 6),
             round(max(-84.0, min(84.0, origin_lat + y / km_per_deg_lat)), 6),
         ]
         for x, y in poly
@@ -389,7 +422,7 @@ def _ellipse_norm_dist(
     km_per_deg_lng: float,
 ) -> float:
     """Normalized distance from a point (lat, lng) to an oriented ellipse (<= 1.0 = strictly inside)."""
-    dx_km = (lng - lobe.center_lng) * km_per_deg_lng
+    dx_km = _delta_lng_deg(lng, lobe.center_lng) * km_per_deg_lng
     dy_km = (lat - lobe.center_lat) * km_per_deg_lat
     az_rad = math.radians(lobe.azimuth_deg)
     sin_az = math.sin(az_rad)
@@ -436,7 +469,7 @@ def compute_cycle2_grid_intersection(
     lobe_polys_2d: dict[tuple[int, int], list[Point2D]] = {}
     for e_idx, el in enumerate(valid_elements):
         for l_idx, lobe in enumerate(el.lobes[:3]):
-            cx_km = (lobe.center_lng - parent_lng) * km_per_deg_lng
+            cx_km = _delta_lng_deg(lobe.center_lng, parent_lng) * km_per_deg_lng
             cy_km = (lobe.center_lat - parent_lat) * km_per_deg_lat
             lobe_polys_2d[(e_idx, l_idx)] = _ellipse_poly_2d(
                 cx_km,
@@ -455,17 +488,17 @@ def compute_cycle2_grid_intersection(
     combo_stats: dict[tuple[tuple[int, int], ...], list[float]] = {}
     max_count = 0
     best_grid_lat = parent_lat
-    best_grid_lng = parent_lng
+    best_grid_lng = _wrap_lng_deg(parent_lng)
     best_grid_score = -1.0
 
     for gy in range(grid_size):
         ny = -1.0 + (2.0 * gy) / max(1, grid_size - 1)
-        lat = parent_lat + ny * half_span_lat
+        lat = max(-84.0, min(84.0, parent_lat + ny * half_span_lat))
         for gx in range(grid_size):
             nx = -1.0 + (2.0 * gx) / max(1, grid_size - 1)
             if nx * nx + ny * ny > 1.005:
                 continue
-            lng = parent_lng + nx * half_span_lng
+            lng = _wrap_lng_deg(parent_lng + nx * half_span_lng)
             if n_el == 0:
                 continue
 
@@ -484,8 +517,11 @@ def compute_cycle2_grid_intersection(
                     membership = 0.72 + 0.28 * math.exp(-0.8 * best_d * best_d)
                 elif best_d <= 1.25:
                     membership = 0.4 * math.exp(-3.2 * ((best_d - 1.0) ** 2))
+                elif best_d > 1.45 and el.specificity_weight >= 0.7:
+                    # Hard contradiction on a high-specificity clue: penalize instead of rewarding +0.02
+                    membership = -0.35
                 else:
-                    membership = 0.02
+                    membership = 0.0
                 weighted_sum += el.specificity_weight * membership
 
             matched = len(active_pairs)
@@ -595,7 +631,7 @@ def compute_cycle2_grid_intersection(
 
     for (combo, clipped_2d, area_km2, cx_km, cy_km), is_core in peak_sources:
         clat = max(-84.0, min(84.0, parent_lat + cy_km / km_per_deg_lat))
-        clng = parent_lng + cx_km / km_per_deg_lng
+        clng = _wrap_lng_deg(parent_lng + cx_km / km_per_deg_lng)
 
         # True geometric radius measured directly on the clipped curved polygon
         max_r_km = max(math.hypot(px - cx_km, py - cy_km) for px, py in clipped_2d)
@@ -613,6 +649,7 @@ def compute_cycle2_grid_intersection(
         matched_ids: list[str] = []
         matched_labels: list[str] = []
         contradicted_labels: list[str] = []
+        contradiction_weight = 0.0
         for e_idx, el in enumerate(valid_elements):
             if e_idx in matched_el_indices:
                 if el.clue_id:
@@ -629,11 +666,13 @@ def compute_cycle2_grid_intersection(
                     matched_labels.append(el.label)
                 elif best_d > 1.45 and el.specificity_weight >= 0.7:
                     contradicted_labels.append(el.label)
+                    contradiction_weight += el.specificity_weight
 
-        conv_score = min(
-            0.98,
-            max(0.15, round((len(matched_labels) / max(1, n_el)) * (0.96 if is_core else 0.72), 3)),
-        )
+        base_conv = (len(matched_labels) / max(1, n_el)) * (0.96 if is_core else 0.72)
+        if contradicted_labels:
+            contradiction_pen = min(0.55, 0.16 * len(contradicted_labels) + 0.10 * contradiction_weight)
+            base_conv -= contradiction_pen
+        conv_score = min(0.98, max(0.05, round(base_conv, 3)))
         peaks.append(
             ClueConvergenceZone(
                 rank=len(peaks) + 1,
@@ -644,7 +683,7 @@ def compute_cycle2_grid_intersection(
                 ),
                 center_lat=round(clat, 6),
                 center_lng=round(clng, 6),
-                effective_radius_km=max(0.8, round(eff_r_km, 2)),
+                effective_radius_km=max(1.0, round(eff_r_km, 2)),
                 convergence_score=conv_score,
                 matched_clues_count=len(matched_labels),
                 total_zoned_clues=n_el,
@@ -655,6 +694,11 @@ def compute_cycle2_grid_intersection(
         )
         if len(peaks) >= top_k:
             break
+
+    if len(peaks) > 1:
+        peaks.sort(key=lambda p: (p.convergence_score, p.matched_clues_count), reverse=True)
+        for idx_p, p in enumerate(peaks, start=1):
+            p.rank = idx_p
 
     # Final safety net if no pair of ellipses overlapped: return the highest-proximity grid point
     if not peaks and n_el > 0 and best_grid_score > 0.0:
@@ -733,7 +777,7 @@ def compute_cycle2_grid_intersection(
                         best_pt = (vx, vy)
 
                 placed_label_pts.append(best_pt)
-                lbl_lng = round(parent_lng + best_pt[0] / km_per_deg_lng, 6)
+                lbl_lng = round(_wrap_lng_deg(parent_lng + best_pt[0] / km_per_deg_lng), 6)
                 lbl_lat = round(max(-84.0, min(84.0, parent_lat + best_pt[1] / km_per_deg_lat)), 6)
                 features.append(
                     {
@@ -797,3 +841,89 @@ def compute_cycle2_grid_intersection(
         peaks=peaks,
         geojson={"type": "FeatureCollection", "features": features},
     )
+
+
+def build_flora_footprint_element(
+    *,
+    species_name: str,
+    range_zones: list[dict[str, float]],
+    parent_lat: float,
+    parent_lng: float,
+    parent_radius_m: float,
+    element_index: int = 1,
+    is_ornamental: bool = False,
+) -> ElementSpatialFootprint | None:
+    """
+    Convert real iNaturalist/GBIF ecological range zones into a data-driven `ElementSpatialFootprint`
+    that intersects cleanly inside the Cycle 2 Venn diagram.
+    """
+    if not range_zones:
+        return None
+    max_dist_km = max(15.0, (parent_radius_m / 1000.0) * 3.0)
+    lobes: list[ElementEllipseLobe] = []
+    for rz in range_zones[:3]:
+        clat = float(rz.get("center_lat", 0.0))
+        clng = float(rz.get("center_lng", 0.0))
+        r_km = max(0.5, min(1150.0, float(rz.get("radius_km", 50.0))))
+        if _dist_km(parent_lat, parent_lng, clat, clng) <= max_dist_km + r_km:
+            lobes.append(
+                ElementEllipseLobe(
+                    center_lat=round(clat, 5),
+                    center_lng=round(clng, 5),
+                    semi_major_km=round(r_km, 2),
+                    semi_minor_km=round(max(0.5, r_km * 0.82), 2),
+                    azimuth_deg=0.0,
+                )
+            )
+    if not lobes:
+        return None
+    return ElementSpatialFootprint(
+        index=element_index,
+        clue_id=None,
+        label=f"Flora: {species_name[:28]}",
+        category="vegetation",
+        specificity_weight=0.45 if is_ornamental else 0.88,
+        rationale=(
+            f"Real iNaturalist/GBIF range polygon for {species_name}"
+            + (" (urban ornamental caution)" if is_ornamental else "")
+        ),
+        lobes=lobes,
+    )
+
+
+def score_points_against_physical_constraints(
+    points: list[dict[str, Any]],
+    *,
+    flora_geojsons: list[tuple[str, dict[str, Any], bool]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Evaluate candidate coordinates directly against real physical GeoJSON polygons
+    (e.g., iNaturalist species range models) and return enriched support/contradiction scores.
+    """
+    from backend.tools.flora_biogeography import point_in_geojson_geometry
+
+    constraints = flora_geojsons or []
+    scored: list[dict[str, Any]] = []
+    for pt in points:
+        try:
+            plat = float(pt["lat"])
+            plng = float(pt["lng"])
+        except Exception:
+            continue
+        supported: list[str] = []
+        contradicted: list[str] = []
+        bonus = 0.0
+        for label, gj, is_ornamental in constraints:
+            if point_in_geojson_geometry(plat, plng, gj):
+                supported.append(label)
+                bonus += 0.12 if not is_ornamental else 0.04
+            else:
+                if not is_ornamental:
+                    contradicted.append(label)
+                    bonus -= 0.18
+        enriched = dict(pt)
+        enriched["physical_supported"] = supported
+        enriched["physical_contradicted"] = contradicted
+        enriched["physical_score_delta"] = round(bonus, 3)
+        scored.append(enriched)
+    return scored

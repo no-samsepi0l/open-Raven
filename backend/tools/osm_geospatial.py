@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -17,6 +18,13 @@ logger = logging.getLogger(__name__)
 _SAFE_TAG_KEY = re.compile(r"^[A-Za-z0-9_:]{1,40}$")
 _SAFE_TAG_VAL = re.compile(r"^[^\"'\\;\n\r]{1,60}$")
 _SAFE_BRAND_RE = re.compile(r"^[\w\s\-\.&'’]{2,60}$", re.UNICODE)
+_POSIX_ERE_META_RE = re.compile(r"([\\.^$*+?()\[\]{}|])")
+
+
+def _escape_overpass_regex(text: str) -> str:
+    """Escape only POSIX ERE metacharacters for Overpass `~` queries without spuriously escaping `-`, `'`, or spaces."""
+    escaped = _POSIX_ERE_META_RE.sub(r"\\\1", text)
+    return escaped.replace('"', '\\"')
 
 OVERPASS_MIRRORS: tuple[str, ...] = (
     "https://overpass-api.de/api/interpreter",
@@ -268,11 +276,13 @@ async def execute_overpass_ql(
         raw_elements = payload.get("elements") or []
         extracted: list[dict[str, Any]] = []
         for elem in raw_elements[:25]:
+            center = elem.get("center") if isinstance(elem.get("center"), dict) else {}
             lat = elem.get("lat")
+            if lat is None:
+                lat = center.get("lat")
             lng = elem.get("lon")
-            if (lat is None or lng is None) and isinstance(elem.get("center"), dict):
-                lat = elem["center"].get("lat")
-                lng = elem["center"].get("lon")
+            if lng is None:
+                lng = center.get("lon")
             if lat is None or lng is None:
                 continue
             tags = elem.get("tags") or {}
@@ -427,11 +437,13 @@ async def search_brand_across_region_osm(
         }
 
     half_span = max(0.5, min(3.2, float(span_deg) / 2.0))
+    cos_lat = max(0.25, math.cos(math.radians(center_lat)))
+    lng_half_span = min(12.0, half_span / cos_lat)
     south = max(-89.0, center_lat - half_span)
     north = min(89.0, center_lat + half_span)
-    west = max(-179.9, center_lng - half_span * 1.35)
-    east = min(179.9, center_lng + half_span * 1.35)
-    escaped_brand = re.escape(cleaned_brand)
+    west = max(-179.9, center_lng - lng_half_span)
+    east = min(179.9, center_lng + lng_half_span)
+    escaped_brand = _escape_overpass_regex(cleaned_brand)
 
     query_ql = (
         f'[out:json][timeout:15][bbox:{south:.4f},{west:.4f},{north:.4f},{east:.4f}];'
@@ -448,8 +460,13 @@ async def search_brand_across_region_osm(
         raw_elements = payload.get("elements") or []
         branches: list[dict[str, Any]] = []
         for elem in raw_elements[:50]:
-            lat = elem.get("lat") or (elem.get("center") or {}).get("lat")
-            lng = elem.get("lon") or (elem.get("center") or {}).get("lon")
+            center = elem.get("center") if isinstance(elem.get("center"), dict) else {}
+            lat = elem.get("lat")
+            if lat is None:
+                lat = center.get("lat")
+            lng = elem.get("lon")
+            if lng is None:
+                lng = center.get("lon")
             if lat is None or lng is None:
                 continue
             tags = elem.get("tags") or {}
@@ -480,6 +497,33 @@ async def search_brand_across_region_osm(
             "error": None,
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
+
+    # Fallback to QLever OSM Planet when Overpass mirrors time out (504) on wide regional brand queries
+    try:
+        from backend.tools.qlever_osm import search_qlever_osm_spatial
+
+        qlever_res = await search_qlever_osm_spatial(
+            center_lat=center_lat,
+            center_lng=center_lng,
+            search_radius_km=max(30.0, min(480.0, half_span * 111.32)),
+            primary_name_contains=cleaned_brand,
+            limit=35,
+            user_agent=user_agent,
+        )
+        if qlever_res.get("elements_found", 0) > 0:
+            q_pts = list(qlever_res.get("extracted_points") or [])
+            return {
+                "validated": True,
+                "query_ql": query_ql,
+                "endpoint_used": str(qlever_res.get("endpoint_used") or "qlever_osm_planet"),
+                "elements_found": len(q_pts),
+                "extracted_points": q_pts,
+                "branches": q_pts,
+                "error": None,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+    except Exception:
+        pass
 
     return {
         "validated": True,

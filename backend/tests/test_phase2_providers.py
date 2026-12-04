@@ -226,11 +226,18 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
         "dem_horizon_search",
         "osm_regional_brand_search",
         "zoom_inspect_image",
+        "qlever_osm_spatial_search",
+        "overture_places_search",
+        "flora_biogeography_search",
+        "historical_weather_verify",
+        "geometa_lookup",
+        "crossview_osm_match",
+        "mapillary_vtp_features_search",
     }
 
     # Verify strict validity in google-genai SDK types.Tool
     tool_obj = types.Tool(function_declarations=bundle.declarations)
-    assert len(tool_obj.function_declarations or []) == 12
+    assert len(tool_obj.function_declarations or []) == 19
 
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -240,8 +247,11 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
         assert by_id["duckduckgo"]["status"] == "ready"
         assert by_id["osm_overpass"]["status"] == "ready"
         assert by_id["panoramax"]["status"] == "ready"
+        assert by_id["kartaview"]["status"] == "ready"
+        assert by_id["geograph"]["status"] == "ready"
         assert by_id["wikimedia"]["status"] == "ready"
         assert by_id["mapillary"]["status"] == "disabled"
+        assert by_id["streetlevel_plugin"]["status"] == "disabled"
 
 
 @pytest.mark.asyncio

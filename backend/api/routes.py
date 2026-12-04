@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 
 from backend.agents.base import AgentContext, ExtraQueryImage, ToolBundle
 from backend.agents.orchestrator import OrchestratorAgent
-from backend.core.config import Settings, get_settings
+from backend.core.config import Settings, get_settings, parse_api_key_list
 from backend.core.gemini_client import GeminiGateway
 from backend.core.model_registry import build_models_response, is_paid_only_gemini_model
 from backend.core.openrouter_client import (
@@ -24,6 +24,7 @@ from backend.core.openrouter_client import (
 from backend.core.session_store import SessionStore
 from backend.providers.aggregator import StreetImageryAggregator
 from backend.providers.factory import build_default_imagery_aggregator
+from backend.providers.streetlevel_plugin import StreetlevelPluginProvider
 from backend.schemas.investigation import (
     AdditionalPhotoItem,
     ExcludedLocation,
@@ -48,7 +49,9 @@ from backend.schemas.models import (
     ReverseSampleDecisionRequest,
 )
 from backend.tools.admin_boundaries import resolve_area_at_point, search_admin_areas
+from backend.tools.crossview_osm import get_crossview_osm_status
 from backend.tools.external_links import build_verification_links
+from backend.tools.geometa_rag import get_geometa_kb_size
 from backend.tools.image_utils import prepare_investigation_image
 from backend.tools.local_ocr import get_local_ocr_status
 from backend.tools.local_vision_vpr import get_local_vision_status
@@ -87,6 +90,18 @@ def _format_markdown_report(state: InvestigationState) -> str:
                 f"- **Coordinates:** `{v.lat:.6f}, {v.lng:.6f}` (± {v.estimated_error_m:.0f} m)",
                 f"- **Confidence score:** `{v.confidence_score}/100` | **Visual score:** `{v.visual_match_score}/100`",
                 f"- **Street-level coverage:** {'Yes' if v.street_coverage_available else 'No (satellite fallback)'}",
+                *(
+                    [
+                        f"- **ACH Verdict:** `{v.ach_verdict or 'N/A'}`"
+                        + (
+                            f" | **Provenance Score:** `{v.provenance_score}%`"
+                            if v.provenance_score is not None
+                            else ""
+                        )
+                    ]
+                    if (v.ach_verdict or v.provenance_score is not None)
+                    else []
+                ),
                 "",
                 v.summary,
                 "",
@@ -113,6 +128,41 @@ def _format_markdown_report(state: InvestigationState) -> str:
                 lines.append(
                     f"- **#{nc.rank} {nc.label}**: `{nc.lat:.4f}, {nc.lng:.4f}` (±{nc.radius_km:.0f} km · mass {int(round(nc.probability_mass * 100))}%)"
                 )
+            lines.append("")
+        if fr.causal_scene is not None:
+            cs = fr.causal_scene
+            lines.extend(["## Causal Scene Reconstruction", ""])
+            lines.append(f"- **Camera platform:** `{cs.camera_platform}`")
+            if cs.photographer_position:
+                lines.append(f"- **Vantage / Photographer position:** {cs.photographer_position}")
+            if cs.scene_activity_narrative:
+                lines.append(f"- **Scene narrative:** {cs.scene_activity_narrative}")
+            if cs.time_of_day_cue:
+                lines.append(f"- **Time of day:** {cs.time_of_day_cue}")
+            if cs.season_weather_cue:
+                lines.append(f"- **Season & weather:** {cs.season_weather_cue}")
+            if cs.socioeconomic_era_cue:
+                lines.append(f"- **Socioeconomic / urban era:** {cs.socioeconomic_era_cue}")
+            if cs.how_and_why_construction:
+                lines.append("- **How & why construction:**")
+                for item in cs.how_and_why_construction:
+                    if item.strip():
+                        lines.append(f"  - {item.strip()}")
+            if cs.absent_expected_features:
+                lines.append("- **Absent expected features (negative evidence):**")
+                for item in cs.absent_expected_features:
+                    if item.strip():
+                        lines.append(f"  - {item.strip()}")
+            if cs.clue_contradictions_to_resolve:
+                lines.append("- **Contradictions to resolve:**")
+                for item in cs.clue_contradictions_to_resolve:
+                    if item.strip():
+                        lines.append(f"  - {item.strip()}")
+            if cs.causal_geo_constraints:
+                lines.append("- **Causal geographic constraints:**")
+                for item in cs.causal_geo_constraints:
+                    if item.strip():
+                        lines.append(f"  - {item.strip()}")
             lines.append("")
         lines.extend(
             [
@@ -169,6 +219,39 @@ def _format_markdown_report(state: InvestigationState) -> str:
                     f"- **`{verif.candidate_id}` (Cycle {verif.cycle})**: {verif.satellite_fallback_note}"
                 )
         lines.append("")
+
+    if state.adversarial_audits:
+        lines.extend(["## Adversarial ACH & Provenance Audit", ""])
+        for audit in state.adversarial_audits:
+            prov_pct = int(round(audit.provenance_verified_ratio * 100))
+            lines.append(
+                f"### Cycle {audit.cycle} — Overall Verdict: `{audit.overall_verdict}` "
+                f"(Provenance verified: `{prov_pct}%` · Model: `{audit.model_used}`)"
+            )
+            if audit.hallucination_flags:
+                lines.append("- **Hallucination / Provenance Flags:**")
+                for flag in audit.hallucination_flags:
+                    if flag.strip():
+                        lines.append(f"  - {flag.strip()}")
+            if audit.hypothesis_audits:
+                lines.append("- **Per-Candidate ACH Verdicts:**")
+                for ha in audit.hypothesis_audits:
+                    lines.append(
+                        f"  - **`{ha.candidate_id}` ({ha.candidate_name})**: `{ha.verdict}` "
+                        f"(falsification risk: `{ha.falsification_score}/100`)"
+                    )
+                    if ha.supporting_evidence:
+                        lines.append(f"    - Supporting: {'; '.join(ha.supporting_evidence)}")
+                    if ha.contradicting_evidence:
+                        lines.append(f"    - Contradicting: {'; '.join(ha.contradicting_evidence)}")
+                    if ha.missing_checks:
+                        lines.append(f"    - Missing checks: {'; '.join(ha.missing_checks)}")
+            if audit.refinement_directives:
+                lines.append("- **Refinement Directives:**")
+                for d in audit.refinement_directives:
+                    if d.strip():
+                        lines.append(f"  - {d.strip()}")
+            lines.append("")
 
     if state.web_searches:
         lines.extend(["## OSINT Web Searches", ""])
@@ -236,8 +319,99 @@ def create_api_router(
     @router.get("/providers/status", response_model=ProvidersStatusResponse)
     async def providers_status() -> ProvidersStatusResponse:
         active_img = {p.name for p in aggregator.active_providers}
-        has_web_tool = "web_search" in tools.handlers
-        has_osm_tool = "run_overpass_ql" in tools.handlers
+        handlers = tools.handlers
+        has_web_tool = "web_search" in handlers
+
+        # Honestly inspect ONLY the geospatial tool handlers actually registered in ToolBundle
+        osm_caps: list[str] = []
+        if "run_overpass_ql" in handlers:
+            osm_caps.append("Overpass QL")
+        if "qlever_osm_spatial_search" in handlers or "qlever_osm_search" in handlers:
+            osm_caps.append("QLever OSM Planet")
+        if "overture_places_search" in handlers:
+            osm_caps.append("Overture Places")
+        if "flora_biogeography_search" in handlers or "flora_biogeography_check" in handlers:
+            osm_caps.append("iNaturalist/GBIF Flora")
+        if "historical_weather_verify" in handlers:
+            osm_caps.append("Open-Meteo Weather")
+        if "geometa_lookup" in handlers:
+            try:
+                kb_cards = get_geometa_kb_size()
+            except Exception:
+                kb_cards = 0
+            osm_caps.append(f"GeoMeta RAG ({kb_cards} cards)" if kb_cards > 0 else "GeoMeta RAG")
+        if "crossview_osm_match" in handlers:
+            osm_caps.append("Cross-View OSM BEV")
+        has_osm_tool = bool(osm_caps)
+
+        # Honestly inspect streetlevel opt-in plugin configuration & package availability
+        sl_active = "streetlevel_plugin" in active_img
+        sl_enabled = bool(getattr(cfg, "enable_streetlevel_plugin", False))
+        sl_pkg_installed = StreetlevelPluginProvider.is_package_installed()
+        if sl_active:
+            sl_detail = "Active (opt-in streetlevel plugin: Mapy.cz, Naver, Kakao, Apple Look Around)"
+        elif sl_enabled and not sl_pkg_installed:
+            sl_detail = "ENABLE_STREETLEVEL_PLUGIN=true is set, but package is missing (install: pip install -e '.[streetlevel]')"
+        elif not sl_enabled and sl_pkg_installed:
+            sl_detail = "Package installed, opt-in disabled — set ENABLE_STREETLEVEL_PLUGIN=true in .env to enable"
+        else:
+            sl_detail = "Optional opt-in plugin disabled — set ENABLE_STREETLEVEL_PLUGIN=true and install: pip install -e '.[streetlevel]'"
+
+        # Honestly inspect local PyTorch VPR / LightGlue / Neural Prior / OCR / Cross-View BEV backends
+        lv = get_local_vision_status()
+        np_st = get_neural_geo_prior_status()
+        ocr_st = get_local_ocr_status()
+        cv_st = get_crossview_osm_status()
+
+        vpr_ok = bool(lv.get("available"))
+        prior_ok = bool(np_st.get("available"))
+        ocr_ok = bool(ocr_st.get("available"))
+        local_any_ready = vpr_ok or prior_ok or ocr_ok
+
+        local_parts: list[str] = []
+        if vpr_ok:
+            vpr_backend = str(lv.get("vpr_backend") or "unknown")
+            matcher_backend = str(lv.get("matcher_backend") or "unavailable")
+            local_parts.append(f"VPR: {vpr_backend}")
+            if matcher_backend and matcher_backend != "unavailable":
+                if lv.get("lightglue_capable") and "light" not in matcher_backend.lower():
+                    local_parts.append(f"Matcher: LightGlue ({matcher_backend})")
+                else:
+                    local_parts.append(f"Matcher: {matcher_backend}")
+        if prior_ok:
+            prior_models = [
+                label
+                for label, ok in (
+                    ("PLONK", np_st.get("plonk_installed")),
+                    ("GeoCLIP", np_st.get("geoclip_installed")),
+                    ("Chipoint-2", np_st.get("chipoint2_configured")),
+                )
+                if ok
+            ]
+            if prior_models:
+                local_parts.append(f"Prior: {'/'.join(prior_models)}")
+        if ocr_ok:
+            local_parts.append("RapidOCR")
+        if cv_st.get("cpu_bev_available"):
+            bev_extras = [
+                lbl
+                for lbl, ok in (
+                    ("GeoCalib", cv_st.get("geocalib_installed")),
+                    ("OSMLoc", cv_st.get("osmloc_installed")),
+                )
+                if ok
+            ]
+            local_parts.append(
+                f"Cross-View OSM BEV ({'/'.join(bev_extras)})" if bev_extras else "Cross-View OSM BEV (CPU)"
+            )
+
+        cpu_threads = int(lv.get("cpu_threads") or 0)
+        if local_any_ready:
+            prefix = f"Active local CPU ({cpu_threads} threads · " if (vpr_ok and cpu_threads > 0) else "Active local CPU ("
+            local_detail = prefix + " + ".join(local_parts) + ")"
+        else:
+            bev_note = " — CPU BEV available" if cv_st.get("cpu_bev_available") else ""
+            local_detail = f"Optional, not installed (pip install -e '.[vision]'){bev_note}"
 
         key_count = len(cfg.all_gemini_api_keys)
         or_key_count = len(cfg.all_openrouter_api_keys)
@@ -288,17 +462,17 @@ def create_api_router(
                 status="ready" if has_web_tool else "disabled",
                 requires_key=False,
                 configured=has_web_tool,
-                detail="Active ($0, no key)" if has_web_tool else "Pending activation (Phase 2)",
+                detail="Active ($0, no key)" if has_web_tool else "Disabled (web search tool not registered)",
             ),
             ProviderStatusItem(
                 id="osm_overpass",
-                name="OSM Overpass + Nominatim",
+                name="OSM Overpass + QLever + Overture",
                 status="ready" if has_osm_tool else "disabled",
                 requires_key=False,
                 configured=has_osm_tool,
-                detail="Active (strict validator [timeout:15] + out center 25;)"
+                detail=f"Active ({' + '.join(osm_caps)})"
                 if has_osm_tool
-                else "Validator active — Phase 2 network connector",
+                else "Disabled (no geospatial OSM/OSINT tools registered)",
             ),
             ProviderStatusItem(
                 id="panoramax",
@@ -306,7 +480,15 @@ def create_api_router(
                 status="ready" if "panoramax" in active_img else "disabled",
                 requires_key=False,
                 configured="panoramax" in active_img,
-                detail="Active (api.panoramax.xyz, no key)" if "panoramax" in active_img else "Planned Phase 2 connector",
+                detail="Active (api.panoramax.xyz, no key)" if "panoramax" in active_img else "Disabled (provider not registered)",
+            ),
+            ProviderStatusItem(
+                id="kartaview",
+                name="KartaView Street Imagery",
+                status="ready" if "kartaview" in active_img else "disabled",
+                requires_key=False,
+                configured="kartaview" in active_img,
+                detail="Active (keyless street imagery)" if "kartaview" in active_img else "Disabled (provider not registered)",
             ),
             ProviderStatusItem(
                 id="mapillary",
@@ -324,7 +506,7 @@ def create_api_router(
                     else (
                         "Optional MAPILLARY_ACCESS_TOKEN not set"
                         if not cfg.has_mapillary_token
-                        else "Token configured — planned Phase 2 connector"
+                        else "Token configured — provider not registered"
                     )
                 ),
             ),
@@ -334,39 +516,32 @@ def create_api_router(
                 status="ready" if "wikimedia" in active_img else "disabled",
                 requires_key=False,
                 configured="wikimedia" in active_img,
-                detail="Active (no key)" if "wikimedia" in active_img else "Planned Phase 2 connector",
+                detail="Active (no key)" if "wikimedia" in active_img else "Disabled (provider not registered)",
             ),
-            (
-                lambda lv, np_st, ocr_st: ProviderStatusItem(
-                    id="local_pytorch_vpr",
-                    name="PyTorch VPR + LightGlue",
-                    status="ready" if lv["available"] else "disabled",
-                    requires_key=False,
-                    configured=bool(lv["available"]),
-                    detail=(
-                        (
-                            f"Active local CPU ({lv['cpu_threads']} threads · MegaLoc VPR + XFeat/ALIKED LightGlue"
-                            + (
-                                " + Prior "
-                                + "/".join(
-                                    m
-                                    for m, ok in (
-                                        ("PLONK", np_st.get("plonk_installed")),
-                                        ("GeoCLIP", np_st.get("geoclip_installed")),
-                                    )
-                                    if ok
-                                )
-                                if np_st.get("available")
-                                else ""
-                            )
-                            + (" + RapidOCR" if ocr_st.get("available") else "")
-                            + ")"
-                        )
-                        if lv["available"]
-                        else "Optional, not installed (pip install -e '.[vision]')"
-                    ),
-                )
-            )(get_local_vision_status(), get_neural_geo_prior_status(), get_local_ocr_status()),
+            ProviderStatusItem(
+                id="geograph",
+                name="Geograph UK & Ireland",
+                status="ready" if "geograph" in active_img else "disabled",
+                requires_key=False,
+                configured="geograph" in active_img,
+                detail="Active (keyless UK & Ireland archive)" if "geograph" in active_img else "Disabled (provider not registered)",
+            ),
+            ProviderStatusItem(
+                id="streetlevel_plugin",
+                name="Streetlevel Multi-Region Plugin",
+                status="ready" if sl_active else "disabled",
+                requires_key=False,
+                configured=sl_active,
+                detail=sl_detail,
+            ),
+            ProviderStatusItem(
+                id="local_pytorch_vpr",
+                name="PyTorch VPR + LightGlue",
+                status="ready" if local_any_ready else "disabled",
+                requires_key=False,
+                configured=local_any_ready,
+                detail=local_detail,
+            ),
         ]
         return ProvidersStatusResponse(providers=items)
 
@@ -440,10 +615,14 @@ def create_api_router(
                     detail=f"Invalid predefined_area JSON: {exc}",
                 ) from exc
 
-        extra_keys = [k.strip() for k in (override.api_keys or []) if k and k.strip()] if override else []
+        extra_keys = (
+            parse_api_key_list(override.api_keys, placeholder="your_gemini_api_key_here")
+            if override
+            else []
+        )
         extra_paid_key = (override.paid_api_key or "").strip() if override else ""
         extra_or_keys = (
-            [k.strip() for k in (override.openrouter_api_keys or []) if k and k.strip()]
+            parse_api_key_list(override.openrouter_api_keys, placeholder="your_openrouter_api_key_here")
             if override
             else []
         )
@@ -672,10 +851,13 @@ def create_api_router(
             raise HTTPException(status_code=409, detail="An analysis pass is already running on this investigation.")
 
         ov = payload.model_config_override or ModelConfigOverride()
-        extra_keys = [k.strip() for k in (ov.api_keys or []) if k and k.strip()] or session.api_keys
+        extra_keys = (
+            parse_api_key_list(ov.api_keys, placeholder="your_gemini_api_key_here")
+            or session.api_keys
+        )
         extra_paid_key = (ov.paid_api_key or "").strip() or session.paid_api_key
         extra_or_keys = (
-            [k.strip() for k in (ov.openrouter_api_keys or []) if k and k.strip()]
+            parse_api_key_list(ov.openrouter_api_keys, placeholder="your_openrouter_api_key_here")
             or session.openrouter_api_keys
         )
         session.api_keys = extra_keys
@@ -825,20 +1007,63 @@ def create_api_router(
         if payload.candidate_id and session.state.verdict is not None:
             chosen = next((c for c in session.state.candidates if c.id == payload.candidate_id), None)
             if chosen is not None:
-                verif = next((v for v in session.state.verifications if v.candidate_id == chosen.id), None)
-                session.state.verdict.lat = chosen.lat
-                session.state.verdict.lng = chosen.lng
-                session.state.verdict.estimated_error_m = chosen.uncertainty_radius_m
-                session.state.verdict.location_label = chosen.name
-                session.state.verdict.country = chosen.country
-                session.state.verdict.city = chosen.city
-                session.state.verdict.address_or_street = chosen.street_hint
-                session.state.verdict.best_candidate_id = chosen.id
-                if verif:
-                    session.state.verdict.visual_match_score = verif.visual_match_score
-                    session.state.verdict.best_evidence_photo = verif.best_photo
-                    session.state.verdict.street_coverage_available = verif.street_coverage_found
-                session.state.verdict.verification_links = build_verification_links(chosen.lat, chosen.lng)
+                verdict = session.state.verdict
+                prev_cand_id = verdict.best_candidate_id
+                matched_verif = next(
+                    (v for v in reversed(session.state.verifications) if v.candidate_id == chosen.id),
+                    None,
+                )
+                verdict.lat = chosen.lat
+                verdict.lng = chosen.lng
+                verdict.estimated_error_m = max(5.0, float(chosen.uncertainty_radius_m))
+                verdict.location_label = chosen.name
+                verdict.country = chosen.country
+                verdict.region = chosen.region
+                verdict.city = chosen.city
+                verdict.address_or_street = chosen.street_hint
+                verdict.best_candidate_id = chosen.id
+                if chosen.rationale and (chosen.id != prev_cand_id or not verdict.summary.strip()):
+                    verdict.summary = chosen.rationale
+                if matched_verif is not None:
+                    verdict.visual_match_score = matched_verif.visual_match_score
+                    verdict.best_evidence_photo = matched_verif.best_photo
+                    verdict.street_coverage_available = matched_verif.street_coverage_found
+                else:
+                    verdict.visual_match_score = 0
+                    verdict.best_evidence_photo = None
+                    verdict.street_coverage_available = False
+
+                if matched_verif is not None and matched_verif.visual_match_score >= 65:
+                    calibrated_conf = max(10, min(99, int(matched_verif.visual_match_score)))
+                elif (
+                    matched_verif is not None
+                    and matched_verif.street_coverage_found
+                    and matched_verif.visual_match_score < 40
+                ):
+                    calibrated_conf = max(10, min(40, int(matched_verif.visual_match_score)))
+                else:
+                    prior_cap = 78 if chosen.source != "visual_reasoning" else 62
+                    calibrated_conf = max(10, min(prior_cap, int(round(float(chosen.prior_confidence) * 100))))
+
+                if chosen.id != prev_cand_id:
+                    verdict.confidence_score = calibrated_conf
+                elif matched_verif is None or matched_verif.visual_match_score < 65:
+                    verdict.confidence_score = min(verdict.confidence_score, calibrated_conf)
+
+                heading_deg: float | None = None
+                if matched_verif is not None and matched_verif.best_photo is not None:
+                    heading_deg = getattr(matched_verif.best_photo, "heading_deg", None)
+                    if heading_deg is None:
+                        heading_deg = matched_verif.best_photo.compass_angle_deg
+                if heading_deg is None and session.state.forensic_report is not None:
+                    heading_deg = session.state.forensic_report.estimated_camera_heading_deg
+                if heading_deg is None and session.state.exif is not None:
+                    heading_deg = session.state.exif.gps_img_direction_deg
+                verdict.verification_links = build_verification_links(
+                    chosen.lat,
+                    chosen.lng,
+                    heading_deg=heading_deg,
+                )
 
         return session.state
 
@@ -930,6 +1155,7 @@ def create_api_router(
         state.overpass_queries = [q for q in state.overpass_queries if q.cycle <= target_cycle]
         state.critiques = [cr for cr in state.critiques if cr.cycle <= target_cycle]
         state.reverse_image_samples = [s for s in state.reverse_image_samples if s.cycle <= target_cycle]
+        state.adversarial_audits = [a for a in state.adversarial_audits if a.cycle <= target_cycle]
         if state.intersection_overlay is not None and state.intersection_overlay.cycle > target_cycle:
             state.intersection_overlay = None
         state.current_cycle = target_cycle
@@ -952,25 +1178,37 @@ def create_api_router(
 
         if target_cands:
             top = target_cands[0]
-            verif = next((v for v in state.verifications if v.candidate_id == top.id), None)
+            verif = next((v for v in reversed(state.verifications) if v.candidate_id == top.id), None)
+            latest_audit = state.adversarial_audits[-1] if state.adversarial_audits else None
             heading = (
                 state.forensic_report.estimated_camera_heading_deg
                 if state.forensic_report is not None
+                else None
+            )
+            if heading is None and verif is not None and verif.best_photo is not None:
+                heading = verif.best_photo.compass_angle_deg
+            if verif is not None and verif.visual_match_score >= 65:
+                restored_conf = max(10, min(99, verif.visual_match_score))
+            elif verif is not None and verif.street_coverage_found and verif.visual_match_score < 40:
+                restored_conf = max(10, min(40, verif.visual_match_score))
+            else:
+                prior_cap = 78 if top.source != "visual_reasoning" else 62
+                restored_conf = max(10, min(prior_cap, int(round(top.prior_confidence * 100))))
+            causal_summary = (
+                state.forensic_report.causal_scene.scene_activity_narrative.strip()
+                if (
+                    state.forensic_report is not None
+                    and state.forensic_report.causal_scene is not None
+                    and state.forensic_report.causal_scene.scene_activity_narrative
+                    and state.forensic_report.causal_scene.scene_activity_narrative.strip()
+                )
                 else None
             )
             state.verdict = FinalVerdict(
                 lat=top.lat,
                 lng=top.lng,
                 estimated_error_m=max(5.0, top.uncertainty_radius_m),
-                confidence_score=max(
-                    10,
-                    min(
-                        99,
-                        verif.visual_match_score
-                        if (verif and verif.visual_match_score > 0)
-                        else int(round(top.prior_confidence * 100)),
-                    ),
-                ),
+                confidence_score=restored_conf,
                 visual_match_score=verif.visual_match_score if verif else 0,
                 location_label=top.name,
                 country=top.country,
@@ -983,6 +1221,11 @@ def create_api_router(
                 summary=top.rationale,
                 key_evidence=list(top.supporting_clues[:5]),
                 caveats=[f"Rollback to Cycle #{state.current_cycle} requested by analyst."],
+                ach_verdict=latest_audit.overall_verdict if latest_audit else None,
+                provenance_score=(
+                    int(round(latest_audit.provenance_verified_ratio * 100)) if latest_audit else None
+                ),
+                causal_scene_summary=causal_summary,
                 verification_links=build_verification_links(top.lat, top.lng, heading_deg=heading),
             )
         else:

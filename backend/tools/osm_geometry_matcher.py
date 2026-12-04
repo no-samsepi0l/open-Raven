@@ -8,8 +8,6 @@ import re
 import time
 from typing import Any, Literal
 
-import httpx
-
 from backend.providers.base import azimuth_delta, haversine_m
 from backend.tools.osm_geospatial import OVERPASS_MIRRORS, post_overpass_hedged
 
@@ -17,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 CurveDirection = Literal["straight", "left", "right", "any"]
 _SAFE_HIGHWAY_RE = re.compile(r"^[a-z_]+(?:\|[a-z_]+)*$")
+DEFAULT_HIGHWAY_FILTER = (
+    "motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|pedestrian|track"
+)
+MAX_GEOM_WAYS_CAP = 1200
 
 
 def forward_bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -346,8 +348,9 @@ async def search_osm_road_geometry(
     search_radius_m: float,
     road_azimuth_deg: float | None = None,
     curve_direction: CurveDirection = "any",
-    highway_filter: str = "primary|secondary|tertiary|unclassified|residential",
+    highway_filter: str = DEFAULT_HIGHWAY_FILTER,
     require_junction_ahead: bool = False,
+    max_ways: int = MAX_GEOM_WAYS_CAP,
     user_agent: str = "OpenRaven-GEOINT/1.0",
     mirrors: tuple[str, ...] = OVERPASS_MIRRORS,
 ) -> dict[str, Any]:
@@ -360,14 +363,15 @@ async def search_osm_road_geometry(
         return {"validated": False, "error": "Invalid coordinates.", "matches": [], "query_ql": ""}
 
     radius = int(max(200, min(5000, round(search_radius_m))))
+    clamped_ways = int(max(50, min(MAX_GEOM_WAYS_CAP, int(max_ways))))
     clean_hw = highway_filter.strip().lower()
     if not _SAFE_HIGHWAY_RE.match(clean_hw):
-        clean_hw = "primary|secondary|tertiary|unclassified|residential"
+        clean_hw = DEFAULT_HIGHWAY_FILTER
 
     query_ql = (
         f'[out:json][timeout:15];'
         f'way["highway"~"^({clean_hw})$"](around:{radius},{center_lat:.6f},{center_lng:.6f});'
-        f'out body geom 400;'
+        f'out body geom {clamped_ways};'
     )
 
     payload, endpoint, err = await post_overpass_hedged(

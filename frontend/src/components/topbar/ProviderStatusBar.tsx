@@ -11,8 +11,11 @@ const SHORT_LABELS: Record<ProviderStatusItem["id"], string> = {
   duckduckgo: "DDG",
   osm_overpass: "OSM",
   panoramax: "Panoramax",
+  kartaview: "KartaView",
   mapillary: "Mapillary",
   wikimedia: "Wiki",
+  geograph: "Geograph",
+  streetlevel_plugin: "StreetLvl",
   local_pytorch_vpr: "PyTorch",
 };
 
@@ -49,7 +52,7 @@ export function ProviderStatusBar({ providers, backendOnline }: ProviderStatusBa
         >
           <span className={`h-1.5 w-1.5 rounded-full ${dotColor(p.status)}`} />
           <span className={p.status === "disabled" ? "text-zinc-600" : "text-zinc-300"}>
-            {SHORT_LABELS[p.id]}
+            {SHORT_LABELS[p.id] ?? p.name}
           </span>
         </div>
       ))}

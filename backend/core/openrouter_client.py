@@ -298,11 +298,50 @@ def convert_gemini_tools_to_openai(tools: list[Any] | None) -> list[dict[str, An
     return converted or None
 
 
+def _strip_schema_metadata(
+    obj: Any,
+    *,
+    drop_keys: frozenset[str],
+    is_key_map: bool = False,
+) -> Any:
+    """Recursively strip verbose JSON Schema metadata without dropping schema property or definition names."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not is_key_map and k in drop_keys:
+                continue
+            child_is_key_map = (not is_key_map) and k in ("properties", "$defs", "definitions")
+            cleaned[k] = _strip_schema_metadata(v, drop_keys=drop_keys, is_key_map=child_is_key_map)
+        return cleaned
+    if isinstance(obj, list):
+        return [_strip_schema_metadata(item, drop_keys=drop_keys, is_key_map=False) for item in obj]
+    return obj
+
+
+def _compact_json_schema(schema: dict[str, Any], max_chars: int = 12000) -> str:
+    """
+    Serialize a Pydantic JSON Schema compactly, recursively stripping verbose `"description"` / `"title"`
+    metadata only when the serialized JSON exceeds `max_chars` so valid JSON structure is always preserved.
+    """
+    serialized = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return serialized
+
+    stripped = _strip_schema_metadata(schema, drop_keys=frozenset({"description", "title"}))
+    serialized = json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized) <= max_chars:
+        return serialized
+
+    minimal = _strip_schema_metadata(
+        stripped,
+        drop_keys=frozenset({"examples", "default", "minimum", "maximum", "minLength", "maxLength"}),
+    )
+    return json.dumps(minimal, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_schema_instruction_block(response_schema: type[BaseModel]) -> str:
     """Produce a compact JSON schema instruction derived from the Pydantic model to maximize cross-model reliability."""
-    schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
-    if len(schema_json) > 6500:
-        schema_json = schema_json[:6500] + "..."
+    schema_json = _compact_json_schema(response_schema.model_json_schema())
     return (
         "\n\n=== STRICTLY REQUIRED JSON OUTPUT FORMAT ===\n"
         "Respond ONLY with a valid JSON object (no surrounding text, no markdown fences) "

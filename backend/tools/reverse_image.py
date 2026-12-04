@@ -1,4 +1,4 @@
-"""Multi-source reverse image search: AI similarity ranking for user review + >= 95% automatic acceptance gate."""
+"""Multi-source reverse image search: reasoning-model visual identity ranking for human review + strict >= 95% gate."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from ddgs import DDGS
@@ -16,8 +16,10 @@ from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from backend.agents.base import AgentContext
 from backend.schemas.investigation import ReverseImageSample
+
+if TYPE_CHECKING:
+    from backend.agents.base import AgentContext
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +44,7 @@ class _RawSingleMatchAudit(BaseModel):
     is_exact_same_physical_place: bool = False
     identity_score: int = Field(default=0, ge=0, le=100)
     extracted_location_name: str | None = None
+    major_structural_contradictions: list[str] = Field(default_factory=list)
     critical_justification: str = ""
 
 
@@ -235,7 +238,7 @@ async def _search_serpapi_google_lens_optional(
 
     # Multi-engine text-to-image fallback (Google Images + Yandex Images)
     for engine, src_label, q_param in (
-        ("google_images", "google_lens_serpapi", "q"),
+        ("google_images", "google_images_serpapi", "q"),
         ("yandex_images", "yandex_serpapi", "text"),
     ):
         try:
@@ -270,7 +273,8 @@ def filter_verified_reverse_matches(
     min_score: int = REVERSE_IMAGE_MIN_IDENTITY_SCORE,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Strict deterministic filter for the AI: automatically rejects any result below `min_score` (95%).
+    Strict deterministic filter for the AI: automatically rejects any result below `min_score` (95%)
+    or carrying any major structural contradiction.
     """
     verified: list[dict[str, Any]] = []
     best_raw_score = 0
@@ -279,7 +283,8 @@ def filter_verified_reverse_matches(
         idx = audit.candidate_number - 1
         if idx < 0 or idx >= len(candidates):
             continue
-        if not audit.is_exact_same_physical_place or int(audit.identity_score) < min_score:
+        has_contradictions = any(str(c).strip() for c in (audit.major_structural_contradictions or []))
+        if not audit.is_exact_same_physical_place or int(audit.identity_score) < min_score or has_contradictions:
             continue
         cand = candidates[idx]
         entry: dict[str, Any] = {
@@ -399,13 +404,19 @@ async def reverse_image_search_and_verify(
         "\n".join(desc_lines)
         + "\n\nVISUAL AUDIT AND RANKING MISSION (REVERSE IMAGE SAMPLES):\n"
         "Evaluate EACH candidate #1..#N (you must provide 1 `audits` entry per candidate) by comparing its pixels "
-        "and exact architecture against IMAGE #0:\n"
+        "and exact architectural geometry against IMAGE #0 (window counts/shapes, floor count, roofline, facade "
+        "ornamentation, street/neighbor layout, and signage):\n"
+        "- List ANY structural discrepancy in `major_structural_contradictions` (empty list ONLY if zero major "
+        "structural contradictions exist).\n"
         "- 0 to 45: Clearly a different place.\n"
-        "- 46 to 74: Similar architectural style or regional lookalike, but a different building -> is_exact_same_physical_place=false.\n"
-        "- 75 to 94: Strong resemblance (different angle, different season, or possibly the same street) but not proven at 95% -> "
-        "is_exact_same_physical_place=false (will be shown to the human user for manual confirmation).\n"
-        "- 95 to 100 ONLY: >= 95% certainty that it is THE EXACT SAME PHYSICAL BUILDING / LANDMARK -> "
-        "is_exact_same_physical_place=true.\n"
+        "- 46 to 74: Similar architectural style or regional lookalike, but a different building -> "
+        "is_exact_same_physical_place=false.\n"
+        "- 75 to 94: Strong resemblance (different angle, different season, or possibly the same street) but not proven "
+        "at 95% -> is_exact_same_physical_place=false (will be shown to the human user for manual confirmation).\n"
+        "- 95 to 100 ONLY: >= 95% certainty that it is THE EXACT SAME PHYSICAL BUILDING / LANDMARK with ZERO major "
+        "structural contradictions (`major_structural_contradictions=[]`) -> is_exact_same_physical_place=true. "
+        "If ANY major structural mismatch exists (different floor count, window rhythm, roofline, or facade bays), "
+        "you MUST cap `identity_score` <= 74 and set `is_exact_same_physical_place=false`.\n"
         "Fill in `extracted_location_name` (city + street/landmark mentioned in the title/URL) and `critical_justification` in English."
     )
     contents.append(audit_prompt)
@@ -414,7 +425,7 @@ async def reverse_image_search_and_verify(
         contents=contents,
         response_schema=_RawReverseImageAuditOutput,
         config=ctx.state.config,
-        role="fast",
+        role="reasoning",
         thinking_level="low",
         api_keys=ctx.api_keys,
         paid_api_key=ctx.paid_api_key,
@@ -429,7 +440,15 @@ async def reverse_image_search_and_verify(
     for idx, cand in enumerate(downloaded, start=1):
         aud = audit_by_num.get(idx)
         score = int(aud.identity_score) if aud else 15
-        exact_95 = bool(aud and aud.is_exact_same_physical_place and score >= REVERSE_IMAGE_MIN_IDENTITY_SCORE)
+        has_contradictions = bool(
+            aud and any(str(c).strip() for c in (aud.major_structural_contradictions or []))
+        )
+        exact_95 = bool(
+            aud
+            and aud.is_exact_same_physical_place
+            and score >= REVERSE_IMAGE_MIN_IDENTITY_SCORE
+            and not has_contradictions
+        )
         sample_id = f"rev_{ctx.state.current_cycle}_{uuid.uuid4().hex[:6]}"
         proxy_url = None
         if ctx.session_store is not None and cand.jpeg_bytes:
@@ -459,7 +478,7 @@ async def reverse_image_search_and_verify(
                     if aud and aud.critical_justification
                     else "Candidate visual sample evaluated."
                 ),
-                user_decision="confirmed" if exact_95 else "pending",
+                user_decision="pending",
             )
         )
 

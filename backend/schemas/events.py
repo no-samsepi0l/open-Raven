@@ -19,6 +19,7 @@ SSEEventType = Literal[
     "intersection_ready",
     "map_zone_updated",
     "candidate_verified",
+    "adversarial_audit",
     "cycle_refined",
     "final_report",
     "cancelled",

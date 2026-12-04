@@ -31,6 +31,22 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   openrouter_api_keys: [],
 };
 
+function splitApiKeys(raw: string | string[] | undefined): string[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    for (const token of item.split(/[\s,;]+/)) {
+      const cleaned = token.trim().replace(/^['"]+|['"]+$/g, "");
+      if (cleaned && !out.includes(cleaned)) {
+        out.push(cleaned);
+      }
+    }
+  }
+  return out;
+}
+
 function readStoredConfig(): Partial<StoredAiSettings> {
   try {
     const raw = window.localStorage.getItem(LOCAL_STORAGE_KEYS.aiSettings);
@@ -60,9 +76,11 @@ export function useModelSettings() {
       ...FALLBACK_CONFIG,
       ...stored,
       use_paid_api: Boolean(stored.use_paid_api),
-      api_keys: Array.isArray(stored.api_keys) ? stored.api_keys : [],
+      api_keys: splitApiKeys(Array.isArray(stored.api_keys) ? stored.api_keys : []),
       paid_api_key: typeof stored.paid_api_key === "string" ? stored.paid_api_key : "",
-      openrouter_api_keys: Array.isArray(stored.openrouter_api_keys) ? stored.openrouter_api_keys : [],
+      openrouter_api_keys: splitApiKeys(
+        Array.isArray(stored.openrouter_api_keys) ? stored.openrouter_api_keys : []
+      ),
     };
   });
 
@@ -112,16 +130,22 @@ export function useModelSettings() {
   }, [refreshMetadata]);
 
   const providers = useMemo<ProviderStatusItem[]>(() => {
-    const uiGeminiCount = config.api_keys.map((k) => k.trim()).filter(Boolean).length;
+    const uiGeminiCount = splitApiKeys(config.api_keys).length;
     const hasUiPaidGemini = config.paid_api_key.trim().length > 0;
-    const uiOrCount = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean).length;
+    const uiOrCount = splitApiKeys(config.openrouter_api_keys).length;
     return rawProviders.map((item) => {
-      if (item.id === "openrouter" && uiOrCount > 0 && !item.configured) {
+      if (item.id === "openrouter" && uiOrCount > 0) {
+        if (!item.configured) {
+          return {
+            ...item,
+            status: "ready",
+            configured: true,
+            detail: `Active (${uiOrCount} UI key${uiOrCount > 1 ? "s" : ""} · Vision :free & frontier, anti-503 relay)`,
+          };
+        }
         return {
           ...item,
-          status: "ready",
-          configured: true,
-          detail: `Active (${uiOrCount} UI key${uiOrCount > 1 ? "s" : ""} · Vision :free & frontier, anti-503 relay)`,
+          detail: `${item.detail} + ${uiOrCount} UI key${uiOrCount > 1 ? "s" : ""}`,
         };
       }
       if (item.id === "gemini") {
@@ -136,10 +160,13 @@ export function useModelSettings() {
             detail: `Active (${parts.join(" + ")})`,
           };
         }
-        if (item.configured && hasUiPaidGemini && !item.detail.includes("Tier 1")) {
+        if (item.configured && (uiGeminiCount > 0 || (hasUiPaidGemini && !item.detail.includes("Tier 1")))) {
+          const extras: string[] = [];
+          if (uiGeminiCount > 0) extras.push(`${uiGeminiCount} UI key${uiGeminiCount > 1 ? "s" : ""}`);
+          if (hasUiPaidGemini && !item.detail.includes("Tier 1")) extras.push("Paid Tier 1 Key (UI)");
           return {
             ...item,
-            detail: `${item.detail} + Paid Tier 1 Key (UI)`,
+            detail: `${item.detail} + ${extras.join(" + ")}`,
           };
         }
       }
@@ -155,11 +182,11 @@ export function useModelSettings() {
         max_cycles: Math.min(3, Math.max(1, patch.max_cycles ?? prev.max_cycles)),
         thinking_level: (patch.thinking_level ?? prev.thinking_level) as ThinkingLevel,
         use_paid_api: patch.use_paid_api !== undefined ? Boolean(patch.use_paid_api) : prev.use_paid_api,
-        api_keys: patch.api_keys !== undefined ? patch.api_keys : prev.api_keys,
+        api_keys: patch.api_keys !== undefined ? splitApiKeys(patch.api_keys) : prev.api_keys,
         paid_api_key: patch.paid_api_key !== undefined ? patch.paid_api_key : prev.paid_api_key,
         openrouter_api_keys:
           patch.openrouter_api_keys !== undefined
-            ? patch.openrouter_api_keys
+            ? splitApiKeys(patch.openrouter_api_keys)
             : prev.openrouter_api_keys,
       };
       saveStoredConfig(next);
@@ -168,9 +195,9 @@ export function useModelSettings() {
   }, []);
 
   const toOverridePayload = useCallback((): ModelConfigOverride => {
-    const cleanKeys = config.api_keys.map((k) => k.trim()).filter(Boolean);
+    const cleanKeys = splitApiKeys(config.api_keys);
     const cleanPaidKey = config.paid_api_key.trim();
-    const cleanOrKeys = config.openrouter_api_keys.map((k) => k.trim()).filter(Boolean);
+    const cleanOrKeys = splitApiKeys(config.openrouter_api_keys);
     return {
       reasoning_model: config.reasoning_model.trim() || FALLBACK_CONFIG.reasoning_model,
       fast_model: config.fast_model.trim() || FALLBACK_CONFIG.fast_model,

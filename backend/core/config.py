@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import re
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +13,27 @@ from backend.schemas.models import ModelConfigOverride, ResolvedModelConfig, Thi
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
+_API_KEY_SPLIT_RE = re.compile(r"[\s,;]+")
+
+
+def parse_api_key_list(
+    raw_values: list[str] | tuple[str, ...] | str | None,
+    *,
+    placeholder: str = "",
+) -> list[str]:
+    """Split comma-, semicolon-, space-, or newline-separated API keys, strip quotes, and deduplicate."""
+    if raw_values is None:
+        return []
+    items = [raw_values] if isinstance(raw_values, str) else list(raw_values)
+    keys: list[str] = []
+    for item in items:
+        if not item:
+            continue
+        for token in _API_KEY_SPLIT_RE.split(str(item)):
+            cleaned = token.strip().strip("'\"")
+            if cleaned and cleaned != placeholder and cleaned not in keys:
+                keys.append(cleaned)
+    return keys
 
 
 class Settings(BaseSettings):
@@ -48,6 +70,8 @@ class Settings(BaseSettings):
     # Optional geospatial & OSINT providers
     mapillary_access_token: str = Field(default="", alias="MAPILLARY_ACCESS_TOKEN")
     serpapi_api_key: str = Field(default="", alias="SERPAPI_API_KEY")
+    enable_streetlevel_plugin: bool = Field(default=False, alias="ENABLE_STREETLEVEL_PLUGIN")
+    chipoint2_gallery_path: str = Field(default="", alias="CHIPOINT2_GALLERY_PATH")
 
     # Local server & session hygiene
     backend_host: str = Field(default="127.0.0.1", alias="BACKEND_HOST")
@@ -70,13 +94,10 @@ class Settings(BaseSettings):
     @property
     def all_gemini_api_keys(self) -> list[str]:
         """Return all configured Gemini API keys (GEMINI_API_KEY + GEMINI_API_KEYS), deduplicated."""
-        keys: list[str] = []
-        candidates = [self.gemini_api_key] + [k.strip() for k in self.gemini_api_keys.split(",")]
-        for raw in candidates:
-            k = raw.strip()
-            if k and k != "your_gemini_api_key_here" and k not in keys:
-                keys.append(k)
-        return keys
+        return parse_api_key_list(
+            [self.gemini_api_key, self.gemini_api_keys],
+            placeholder="your_gemini_api_key_here",
+        )
 
     @property
     def has_gemini_key(self) -> bool:
@@ -97,13 +118,10 @@ class Settings(BaseSettings):
     @property
     def all_openrouter_api_keys(self) -> list[str]:
         """Return all configured OpenRouter API keys (OPENROUTER_API_KEY + OPENROUTER_API_KEYS), deduplicated."""
-        keys: list[str] = []
-        candidates = [self.openrouter_api_key] + [k.strip() for k in self.openrouter_api_keys.split(",")]
-        for raw in candidates:
-            k = raw.strip()
-            if k and k != "your_openrouter_api_key_here" and k not in keys:
-                keys.append(k)
-        return keys
+        return parse_api_key_list(
+            [self.openrouter_api_key, self.openrouter_api_keys],
+            placeholder="your_openrouter_api_key_here",
+        )
 
     @property
     def has_openrouter_key(self) -> bool:

@@ -216,8 +216,9 @@ def test_api_models_proxy_security_and_cancel() -> None:
         r_prov = client.get("/api/providers/status")
         assert r_prov.status_code == 200
         providers_payload = r_prov.json()["providers"]
-        assert len(providers_payload) == 8
-        assert any(p["id"] == "openrouter" for p in providers_payload)
+        assert len(providers_payload) == 11
+        prov_ids = {p["id"] for p in providers_payload}
+        assert {"gemini", "openrouter", "kartaview", "geograph", "streetlevel_plugin"} <= prov_ids
 
         # Secure proxy: valid ID succeeds, nonexistent ID or path traversal -> 404
         r_photo = client.get(photo_url)
@@ -291,6 +292,7 @@ def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
     """Verify that every Pydantic schema passed as response_schema succeeds in google-genai SDK t_schema()."""
     from google.genai import _transformers as genai_transformers
 
+    from backend.agents.adversarial_arbiter import _RawAdversarialAuditOutput
     from backend.agents.forensic_extractor import (
         _RawForensicOutput,
         _RawMicroSweepOutput,
@@ -310,6 +312,7 @@ def test_all_agent_response_schemas_compatible_with_google_genai_sdk() -> None:
         _RawHypothesesOutput,
         _RawContactSheetTriage,
         _RawVisualComparison,
+        _RawAdversarialAuditOutput,
         _RawCritiqueOutput,
         _RawFinalVerdictOutput,
         _RawReverseImageAuditOutput,

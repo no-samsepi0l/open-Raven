@@ -1,4 +1,4 @@
-"""Track 1: Pixel-centered Esri Zoom 18/19 satellite orthophoto stitching & Gemini aerial verification."""
+"""Track 1: Pixel-centered Esri Zoom 17/18/19 satellite orthophoto stitching & Gemini aerial verification."""
 
 from __future__ import annotations
 
@@ -6,20 +6,40 @@ import asyncio
 import io
 import logging
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from google.genai import types
 from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 
-from backend.agents.base import AgentContext
 from backend.schemas.investigation import GeoCandidate, StreetPhoto
+
+if TYPE_CHECKING:
+    from backend.agents.base import AgentContext
 
 logger = logging.getLogger(__name__)
 
 ESRI_WORLD_IMAGERY_TILE_URL = (
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+)
+
+AERIAL_VERIFIER_SYSTEM_INSTRUCTION = (
+    "You are a strict GEOINT ground-to-satellite top-down orthophoto verification specialist.\n"
+    "Your ONLY task is to objectively test geometric and physical consistency between IMAGE #0 (ground photo) "
+    "and IMAGE #1 (North-up HD satellite orthophoto centered on the candidate coordinates).\n"
+    "Strict anti-hallucination rules:\n"
+    "1. NEVER invent matching intersections, road curves, roof colors, buildings, or landmarks not clearly visible "
+    "in the orthophoto.\n"
+    "2. Verify road orientation (North is strictly at the top), road curvature direction (straight/left/right), "
+    "lane/width geometry, intersection/roundabout presence, building footprints/setbacks, roof materials/colors, "
+    "and surrounding vegetation/urban density.\n"
+    "3. Any clear structural contradiction (wrong road orientation > 30°, opposite curve direction, missing junction/"
+    "bridge/railway, incompatible building density or roof palette) MUST be listed in `mismatches` and penalized "
+    "to a score <= 35.\n"
+    "4. Top-down orthophotos alone CANNOT prove a street-level pixel lock: keep `aerial_match_score` strictly in [0, 85] "
+    "(0-30 = incompatible, 31-49 = weak/contradictory, 50-68 = plausible but generic, 70-85 = strong multi-feature "
+    "geometric match)."
 )
 
 
@@ -124,7 +144,12 @@ async def fetch_centered_aerial_orthophoto(
     draw_overlay: bool = True,
 ) -> tuple[bytes | None, int]:
     """Download the required Esri World Imagery tiles in parallel and return (jpeg_bytes, zoom)."""
-    zoom = 19 if uncertainty_radius_m <= 90.0 else 18
+    if uncertainty_radius_m <= 90.0:
+        zoom = 19
+    elif uncertainty_radius_m <= 250.0:
+        zoom = 18
+    else:
+        zoom = 17
     wx, wy = latlng_to_world_pixels(lat, lng, zoom)
     half = 280
     tx_min = int(math.floor((wx - half) / 256.0))
@@ -175,15 +200,19 @@ async def verify_candidate_with_aerial_orthophoto(
     compare the ground photo against an HD satellite orthophoto centered exactly on (candidate.lat, candidate.lng).
     Returns (aerial_photo, score_0_85, matches, mismatches, notes, model_used).
     """
-    road_az = ctx.state.forensic_report.road_azimuth_deg if ctx.state.forensic_report else None
-    env_type = ctx.state.forensic_report.environment_type if ctx.state.forensic_report else "unknown"
+    fr = ctx.state.forensic_report
+    road_az = fr.road_azimuth_deg if fr else None
+    road_curve = fr.road_curve_ahead if fr else "unknown"
+    camera_heading = fr.estimated_camera_heading_deg if fr else None
+    env_type = fr.environment_type if fr else "unknown"
+    urban_scale = fr.urban_scale if fr else "unknown"
 
     ortho_bytes, zoom = await fetch_centered_aerial_orthophoto(
         candidate.lat,
         candidate.lng,
         uncertainty_radius_m=candidate.uncertainty_radius_m,
         http_client=http_client,
-        road_azimuth_deg=road_az,
+        road_azimuth_deg=road_az if road_az is not None else camera_heading,
     )
     if not ortho_bytes:
         return None, 0, [], [], "", ctx.state.active_reasoning_model
@@ -203,11 +232,11 @@ async def verify_candidate_with_aerial_orthophoto(
         provider="esri_aerial",
         image_url=ESRI_WORLD_IMAGERY_TILE_URL.format(z=zoom, y=0, x=0),
         proxy_url=proxy_url,
-        viewer_url=f"https://www.google.com/maps/@{candidate.lat:.6f},{candidate.lng:.6f},19z/data=!3m1!1e3",
+        viewer_url=f"https://www.google.com/maps/@{candidate.lat:.6f},{candidate.lng:.6f},{zoom}z/data=!3m1!1e3",
         lat=candidate.lat,
         lng=candidate.lng,
         distance_m=0.0,
-        compass_angle_deg=road_az,
+        compass_angle_deg=road_az if road_az is not None else camera_heading,
         is_panorama_360=False,
         attribution=f"Esri World Imagery Orthophoto (Zoom {zoom})",
     )
@@ -215,18 +244,48 @@ async def verify_candidate_with_aerial_orthophoto(
     az_hint = (
         f"Estimated ground road orientation: ~{road_az:.0f}° (0°=North at the top of the orthophoto, 90°=East to the right)."
         if road_az is not None
-        else "North is strictly at the top of the orthophoto (N ^)."
+        else (
+            f"Estimated camera heading: ~{camera_heading:.0f}° (0°=North at the top of the orthophoto)."
+            if camera_heading is not None
+            else "North is strictly at the top of the orthophoto (N ^)."
+        )
     )
+    curve_hint = (
+        f"Expected road curvature ahead: {road_curve}."
+        if road_curve != "unknown"
+        else "Road curvature ahead: unknown."
+    )
+
+    forensic_lines: list[str] = []
+    if fr is not None:
+        if fr.summary:
+            forensic_lines.append(f"- Forensic summary: {fr.summary[:240]}")
+        arch_clues = [
+            c
+            for c in fr.clues
+            if c.category
+            in ("architecture", "building_fixture", "road_marking", "topography", "vegetation", "landmark", "transit")
+        ][:6]
+        for c in arch_clues:
+            forensic_lines.append(f"- [{c.category}] {c.label}: {c.description[:120]}")
+    forensic_block = (
+        "\nFORENSIC ROAD-CURVE & ARCHITECTURE CONTEXT:\n" + "\n".join(forensic_lines) + "\n"
+        if forensic_lines
+        else ""
+    )
+
     prompt = (
         "GROUND ↔ HD SATELLITE ORTHOPHOTO CROSS-VERIFICATION:\n"
         "IMAGE #0 = Target photo taken at ground level.\n"
-        f"IMAGE #1 = Satellite orthophoto centered exactly on candidate '{candidate.name}' "
-        f"({candidate.lat:.5f}, {candidate.lng:.5f}, expected environment: {env_type}). {az_hint}\n\n"
+        f"IMAGE #1 = Satellite orthophoto (Zoom {zoom}) centered exactly on candidate '{candidate.name}' "
+        f"({candidate.lat:.5f}, {candidate.lng:.5f}, uncertainty ±{candidate.uncertainty_radius_m:.0f} m, "
+        f"expected environment: {env_type}, urban scale: {urban_scale}). {az_hint} {curve_hint}\n"
+        f"{forensic_block}\n"
         "Objectively verify geometric compatibility from above:\n"
         "1. Road/street orientation and curvature at the center of the white circle.\n"
-        "2. Roof colors and shapes (orange terracotta tiles, dark slate, flat roof, metal sheeting).\n"
-        "3. Presence/absence of intersections, roundabouts, bridges, railways, coastline, or adjacent buildings.\n"
-        "4. Vegetation / agricultural density around the roadway.\n"
+        "2. Roof colors, materials, and building footprint shapes/setbacks (terracotta tiles, slate, flat roofs, metal sheeting).\n"
+        "3. Presence/absence of intersections, roundabouts, bridges, railways, coastline, or adjacent structures.\n"
+        "4. Vegetation / agricultural / urban block density around the roadway.\n"
         "Score between 0 and 85 max (0-30 = incompatible / wrong location, 50-68 = compatible but generic, "
         "70-85 = strong geometric match across road + roofs + surroundings)."
     )
@@ -241,6 +300,7 @@ async def verify_candidate_with_aerial_orthophoto(
         response_schema=_RawAerialVerificationOutput,
         config=ctx.state.config,
         role="reasoning",
+        system_instruction=AERIAL_VERIFIER_SYSTEM_INSTRUCTION,
         thinking_level=ctx.effective_thinking(ctx.state.config.thinking_level, minimum="low"),
         api_keys=ctx.api_keys,
         paid_api_key=ctx.paid_api_key,

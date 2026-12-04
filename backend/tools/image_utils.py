@@ -203,6 +203,7 @@ def crop_equirectangular_view(
     center_azimuth_deg: float | None = None,
     pano_heading_deg: float | None = None,
     fov_fraction: float = 0.35,
+    hfov_deg: float | None = None,
     max_width: int = 1280,
 ) -> bytes:
     """
@@ -228,13 +229,17 @@ def crop_equirectangular_view(
 
         out_w = min(max_width, max(512, int(w * max(0.24, min(0.42, fov_fraction)))))
         out_h = max(360, int(round(out_w * 0.72)))
-        hfov_deg = max(68.0, min(105.0, fov_fraction * 270.0))
+        eff_hfov_deg = (
+            max(55.0, min(115.0, float(hfov_deg)))
+            if hfov_deg is not None
+            else max(68.0, min(105.0, fov_fraction * 270.0))
+        )
 
         rectilinear = _project_equirectangular_gnomonic(
             rgb,
             yaw_offset_deg=yaw_offset_deg,
             pitch_deg=4.0,
-            hfov_deg=hfov_deg,
+            hfov_deg=eff_hfov_deg,
             out_width=out_w,
             out_height=out_h,
         )
@@ -243,7 +248,8 @@ def crop_equirectangular_view(
         else:
             # Pillow fallback when OpenCV is unavailable
             center_x = int((((yaw_offset_deg + 180.0) % 360.0) / 360.0) * w)
-            crop_w = max(256, int(w * max(0.2, min(0.6, fov_fraction))))
+            fallback_frac = eff_hfov_deg / 360.0 if hfov_deg is not None else fov_fraction
+            crop_w = max(256, int(w * max(0.2, min(0.6, fallback_frac))))
             top_y = int(h * 0.15)
             bottom_y = int(h * 0.85)
             left_x = center_x - crop_w // 2
@@ -273,11 +279,15 @@ def extract_multi_angle_views(
     *,
     pano_heading_deg: float | None = None,
     preferred_azimuth_deg: float | None = None,
+    include_diagonals: bool = False,
 ) -> list[tuple[str, bytes]]:
     """
-    For a 360° equirectangular panorama, extract 4 rectilinear perspective (gnomonic) views
-    covering the forward/backward road axis (0°, 180°) and left/right side facades (-90°, +90°),
-    placing the target azimuth first when known.
+    For a 360° equirectangular panorama, extract rectilinear perspective (gnomonic) views:
+      - Default (`include_diagonals=False`): 4 cardinal views covering forward/backward road axis (0°, 180°)
+        and left/right side facades (-90°, +90°), placing `preferred_azimuth_deg` first when known without
+        dropping any of the 4 cardinal directions.
+      - Overlapping ring (`include_diagonals=True`): 6 overlapping views (0°, +60°, +120°, 180°, -120°, -60°)
+        with `hfov=82°` (22° overlap) so corner facades at 45°/135°/225°/315° are never split.
     For a standard flat photo, simply return the single view.
     """
     with Image.open(io.BytesIO(panorama_bytes)) as img:
@@ -288,23 +298,37 @@ def extract_multi_angle_views(
         return [("direct", panorama_bytes)]
 
     base_heading = pano_heading_deg if pano_heading_deg is not None else 0.0
-    cardinals: list[tuple[str, float]] = [
-        ("road_ahead", base_heading % 360.0),
-        ("facade_right", (base_heading + 90.0) % 360.0),
-        ("road_behind", (base_heading + 180.0) % 360.0),
-        ("facade_left", (base_heading - 90.0) % 360.0),
-    ]
-
-    if preferred_azimuth_deg is not None:
-        pref_norm = preferred_azimuth_deg % 360.0
-        angles: list[tuple[str, float]] = [("target_azimuth", pref_norm)]
-        for tag, ang in cardinals:
-            diff = abs(((ang - pref_norm + 180.0) % 360.0) - 180.0)
-            if diff >= 25.0:
-                angles.append((tag, ang))
-        angles = angles[:4]
+    if include_diagonals:
+        ring: list[tuple[str, float]] = [
+            ("road_ahead", base_heading % 360.0),
+            ("front_right_60", (base_heading + 60.0) % 360.0),
+            ("rear_right_120", (base_heading + 120.0) % 360.0),
+            ("road_behind", (base_heading + 180.0) % 360.0),
+            ("rear_left_240", (base_heading - 120.0) % 360.0),
+            ("front_left_300", (base_heading - 60.0) % 360.0),
+        ]
+        if preferred_azimuth_deg is not None:
+            pref_norm = preferred_azimuth_deg % 360.0
+            ring.sort(key=lambda item: abs(((item[1] - pref_norm + 180.0) % 360.0) - 180.0))
+        angles = ring
+        target_hfov: float | None = 82.0
     else:
-        angles = cardinals
+        cardinals: list[tuple[str, float]] = [
+            ("road_ahead", base_heading % 360.0),
+            ("facade_right", (base_heading + 90.0) % 360.0),
+            ("road_behind", (base_heading + 180.0) % 360.0),
+            ("facade_left", (base_heading - 90.0) % 360.0),
+        ]
+        if preferred_azimuth_deg is not None:
+            pref_norm = preferred_azimuth_deg % 360.0
+            angles = [("target_azimuth", pref_norm)]
+            for tag, ang in cardinals:
+                diff = abs(((ang - pref_norm + 180.0) % 360.0) - 180.0)
+                if diff >= 25.0:
+                    angles.append((tag, ang))
+        else:
+            angles = cardinals
+        target_hfov = None
 
     views: list[tuple[str, bytes]] = []
     for tag, angle in angles:
@@ -313,6 +337,7 @@ def extract_multi_angle_views(
             center_azimuth_deg=angle,
             pano_heading_deg=base_heading,
             fov_fraction=0.34,
+            hfov_deg=target_hfov,
             max_width=960,
         )
         views.append((tag, crop))
@@ -325,21 +350,25 @@ def build_contact_sheet(
     tile_width: int = 480,
     tile_height: int = 340,
     max_cols: int = 3,
+    max_tiles: int = 6,
 ) -> bytes:
     """
-    Assemble 2 to 6 numbered street-level views (#1..#N) into a single contact sheet (JPEG mosaic)
-    to perform multi-angle visual triage in 1 Gemini call (5x quota savings).
+    Assemble up to `max_tiles` numbered views (#1..#N) into a single contact sheet (JPEG mosaic)
+    using aspect-preserving `ImageOps.contain` padded onto a dark background and a dedicated header
+    band above each tile so no image pixels are cropped or occluded.
     """
     if not tiles:
         raise ValueError("No tiles provided for the contact sheet.")
 
-    count = min(6, len(tiles))
+    count = min(max(1, int(max_tiles)), len(tiles))
     cols = min(max_cols, count) if count > 2 else count
     rows = math.ceil(count / cols)
     pad = 8
+    header_h = 26
+    cell_h = tile_height + header_h
 
     sheet_w = cols * tile_width + (cols + 1) * pad
-    sheet_h = rows * tile_height + (rows + 1) * pad
+    sheet_h = rows * cell_h + (rows + 1) * pad
     sheet = Image.new("RGB", (sheet_w, sheet_h), color=(12, 14, 18))
     draw = ImageDraw.Draw(sheet)
 
@@ -347,22 +376,29 @@ def build_contact_sheet(
         row = idx // cols
         col = idx % cols
         x0 = pad + col * (tile_width + pad)
-        y0 = pad + row * (tile_height + pad)
+        y0 = pad + row * (cell_h + pad)
+        img_y0 = y0 + header_h
 
+        # Dedicated header band above the tile so top pixels of the image are never occluded
+        draw.rectangle([x0, y0, x0 + tile_width - 1, img_y0 - 1], fill=(9, 9, 11))
+        badge_text = f" #{idx + 1} {label[:28]} "
+        draw.text((x0 + 6, y0 + 7), badge_text, fill=(34, 211, 238))
+
+        # Aspect-preserving contain padded onto dark background (never center-crops image edges)
+        draw.rectangle([x0, img_y0, x0 + tile_width - 1, img_y0 + tile_height - 1], fill=(8, 9, 12))
         with Image.open(io.BytesIO(img_bytes)) as raw_tile:
-            tile_img = ImageOps.fit(
+            contained = ImageOps.contain(
                 ImageOps.exif_transpose(raw_tile).convert("RGB"),
                 (tile_width, tile_height),
                 method=Image.Resampling.LANCZOS,
             )
-            sheet.paste(tile_img, (x0, y0))
+            ox = x0 + (tile_width - contained.width) // 2
+            oy = img_y0 + (tile_height - contained.height) // 2
+            sheet.paste(contained, (ox, oy))
 
-        # High-visibility border and badge (#1, #2, ...)
-        draw.rectangle([x0, y0, x0 + tile_width - 1, y0 + tile_height - 1], outline=(6, 182, 212), width=2)
-        badge_text = f" #{idx + 1} {label[:18]} "
-        badge_w = min(tile_width - 12, max(84, len(badge_text) * 8 + 12))
-        draw.rectangle([x0 + 6, y0 + 6, x0 + 6 + badge_w, y0 + 30], fill=(9, 9, 11), outline=(6, 182, 212), width=1)
-        draw.text((x0 + 12, y0 + 12), badge_text, fill=(34, 211, 238))
+        # High-visibility cell border and header separator
+        draw.line([(x0, img_y0), (x0 + tile_width - 1, img_y0)], fill=(6, 182, 212), width=1)
+        draw.rectangle([x0, y0, x0 + tile_width - 1, y0 + cell_h - 1], outline=(6, 182, 212), width=2)
 
     out = io.BytesIO()
     sheet.save(out, format="JPEG", quality=88, optimize=True)
@@ -430,7 +466,7 @@ def build_high_res_bbox_crops_strip(
     if not tiles:
         return None
 
-    return build_contact_sheet(tiles, tile_width=tile_size, tile_height=tile_size, max_cols=3)
+    return build_contact_sheet(tiles, tile_width=tile_size, tile_height=tile_size, max_cols=3, max_tiles=9)
 
 
 def crop_bbox_for_zoom(

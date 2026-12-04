@@ -1,4 +1,5 @@
 import {
+  Camera,
   Check,
   Columns2,
   Compass,
@@ -7,6 +8,8 @@ import {
   Images,
   Loader2,
   Satellite,
+  ShieldAlert,
+  ShieldCheck,
   Sliders,
   X,
 } from "lucide-react";
@@ -14,6 +17,8 @@ import maplibregl from "maplibre-gl";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { resolveApiUrl } from "../../config";
 import type {
+  AdversarialAuditReport,
+  ArbiterVerdictKind,
   FinalVerdict,
   GeoCandidate,
   GeoZone,
@@ -31,11 +36,22 @@ interface VisualComparatorProps {
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarialAudits: AdversarialAuditReport[];
   reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedCandidateId: string | null;
   onSelectCandidate: (candidateId: string) => void;
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
+}
+
+function achPillClasses(verdict: ArbiterVerdictKind): string {
+  if (verdict === "SUPPORT") {
+    return "border-emerald-400/45 bg-emerald-500/15 text-emerald-300";
+  }
+  if (verdict === "REFUTE") {
+    return "border-red-400/45 bg-red-500/15 text-red-300";
+  }
+  return "border-amber-400/45 bg-amber-500/15 text-amber-200";
 }
 
 const SATELLITE_MINI_STYLE: maplibregl.StyleSpecification = {
@@ -220,6 +236,7 @@ export function VisualComparator({
   zoneHistory,
   candidates,
   verifications,
+  adversarialAudits,
   reverseSamples,
   verdict,
   selectedCandidateId,
@@ -266,6 +283,27 @@ export function VisualComparator({
     if (!activeCand) return null;
     return verifications.find((v) => v.candidate_id === activeCand.id) ?? null;
   }, [activeCand, verifications]);
+
+  const activeAudit: AdversarialAuditReport | null = useMemo(() => {
+    if (adversarialAudits.length === 0) return null;
+    return (
+      adversarialAudits.find((a) => a.cycle === effectiveCycle) ??
+      adversarialAudits[adversarialAudits.length - 1] ??
+      null
+    );
+  }, [adversarialAudits, effectiveCycle]);
+
+  const activeHypothesisAudit = useMemo(() => {
+    if (!activeAudit || !activeCand) return null;
+    return activeAudit.hypothesis_audits.find((h) => h.candidate_id === activeCand.id) ?? null;
+  }, [activeAudit, activeCand]);
+
+  const displayAchVerdict: ArbiterVerdictKind | null =
+    activeAudit?.overall_verdict ?? verdict?.ach_verdict ?? null;
+  const displayProvenancePct: number | null =
+    activeAudit !== null
+      ? Math.round(activeAudit.provenance_verified_ratio * 100)
+      : verdict?.provenance_score ?? null;
 
   useEffect(() => {
     setSelectedPhotoId(null);
@@ -419,6 +457,82 @@ export function VisualComparator({
           </div>
         )}
       </div>
+
+      {/* Phase 4 telemetry strip: ACH Verdict, Provenance %, Cross-View OSM BEV, Camera Calibration */}
+      {(displayAchVerdict ||
+        (activeVerif &&
+          (activeVerif.crossview_osm_score !== null &&
+            activeVerif.crossview_osm_score !== undefined ||
+            Boolean(activeVerif.camera_calibration)))) && (
+        <div className="rounded-xl border border-white/10 bg-white/[0.025] px-2.5 py-2 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+            {displayAchVerdict && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${achPillClasses(
+                  displayAchVerdict
+                )}`}
+              >
+                {displayAchVerdict === "SUPPORT" ? (
+                  <ShieldCheck className="h-3 w-3 shrink-0" />
+                ) : (
+                  <ShieldAlert className="h-3 w-3 shrink-0" />
+                )}
+                <span>ACH {displayAchVerdict}</span>
+                {displayProvenancePct !== null && <span>· Prov {displayProvenancePct}%</span>}
+              </span>
+            )}
+
+            {activeVerif?.crossview_osm_score !== null &&
+              activeVerif?.crossview_osm_score !== undefined && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/12 px-2 py-0.5 font-semibold text-sky-200">
+                  <span>Cross-View OSM BEV {activeVerif.crossview_osm_score}/100</span>
+                </span>
+              )}
+
+            {activeVerif?.camera_calibration &&
+              (activeVerif.camera_calibration.fov_h_deg !== undefined ||
+                activeVerif.camera_calibration.pitch_deg !== undefined) && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-black/55 px-2 py-0.5 text-zinc-200">
+                  <Camera className="h-3 w-3 text-zinc-400 shrink-0" />
+                  <span>
+                    {activeVerif.camera_calibration.fov_h_deg !== undefined
+                      ? `FOV ${activeVerif.camera_calibration.fov_h_deg.toFixed(1)}°`
+                      : ""}
+                    {activeVerif.camera_calibration.fov_h_deg !== undefined &&
+                    activeVerif.camera_calibration.pitch_deg !== undefined
+                      ? " · "
+                      : ""}
+                    {activeVerif.camera_calibration.pitch_deg !== undefined
+                      ? `Pitch ${activeVerif.camera_calibration.pitch_deg.toFixed(1)}°`
+                      : ""}
+                  </span>
+                </span>
+              )}
+          </div>
+
+          {activeVerif?.crossview_osm_notes && (
+            <p className="text-[10px] leading-snug text-sky-200/85">
+              {activeVerif.crossview_osm_notes}
+            </p>
+          )}
+
+          {activeHypothesisAudit && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.06] pt-1 text-[10px]">
+              <span className="text-zinc-400">
+                Candidate ACH:{" "}
+                <span className="font-mono text-zinc-200">
+                  {activeHypothesisAudit.verdict} ({activeHypothesisAudit.falsification_score}/100)
+                </span>
+              </span>
+              {activeHypothesisAudit.recommended_action && (
+                <span className="truncate text-zinc-300 max-w-full">
+                  {activeHypothesisAudit.recommended_action}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 2. STREET VIEW / STREET-LEVEL PANE AT CYCLE LOCATION */}
       <div className="rounded-xl border border-white/10 bg-white/[0.02] p-2.5 space-y-2">

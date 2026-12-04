@@ -1,10 +1,27 @@
 # High-Precision OSINT / GEOINT Forensic Playbook — Open-Raven (Regional Intersection Method)
 
 This reference structures the exhaustive extraction of biophysical, infrastructural, and cultural signals from an image.
-**Core principle (GeoSpy / PlonkIt-style Multi-Zone Intersection):**
+**Core principle (Multi-Zone Intersection + Deep Causal Context Reconstruction):**
 1. Never guess a major city or capital by default ("metropolitan bias").
-2. Extract **all independent micro-features** visible (lighting, botany, pedology/geology, topography, road markings, safety furniture, utility poles/insulators, vernacular roofs/materials, license plates, phone prefixes).
-3. Outline for **each feature** the geographic zone(s) where that feature is typical, then pinpoint the **strict intersection** where all of those conditions hold simultaneously.
+2. **Inhabit & Play the Scene in 3D:** do not merely list flat surface labels — reconstruct HOW major structures and roads were engineered, WHY they exist in this climate/code/economy, WHERE the camera physically stands, WHAT is conspicuously absent (negative evidence), and how to resolve any apparent clue contradiction.
+3. Extract **all independent micro-features** visible (lighting, botany, pedology/geology, topography, road markings, safety furniture, utility poles/insulators, vernacular roofs/materials, license plates, phone prefixes).
+4. Outline for **each feature** the geographic zone(s) where that feature is typical, then pinpoint the **strict intersection** where all of those conditions hold simultaneously.
+
+---
+
+## 0. Deep Causal Context Reconstruction ("Inhabit & Play the Scene")
+Before narrowing regions, reconstruct the real-world physical causality behind the photograph:
+- **HOW & WHY of Construction & Infrastructure:**
+  - Roof pitch, eaves overhang, snow guards, gutters, flat concrete terraces, and window shutters/louvers encode precipitation, snow load, wind, and solar radiation.
+  - Masonry bond, stone/brick quarry material, plaster/tile cladding, and asphalt aggregate reflect local geology and building codes.
+  - Utility pole casting, voltage spacing, curb beveling, drainage channels, and storm grates follow national or municipal engineering standards.
+- **Camera Vantage & Off-Frame Context:**
+  - Identify camera platform (`handheld_pedestrian`, `car_dashboard`, `streetview_car`, `bicycle_scooter`, `elevated_balcony`, `drone_aerial`, `indoors_through_window`) and eye height.
+  - Play the 30 seconds before/during/after shutter release: why is someone standing or driving here? What do cast shadows, window reflections, road slope, and lane symmetry reveal just behind or outside the frame?
+- **Negative Evidence (Conspicuous Absences):**
+  - Systematically note what is *missing* when it would normally be mandatory: absence of front license plates, absence of EU blue plate strips, absence of sidewalks/curbs, absence of chimneys/heating vents, absence of snow guards on pitched roofs, absence of painted edge lines, or absence of overhead utility wires.
+- **Contradiction Resolution (Immutable Infrastructure vs. Mobile Outliers):**
+  - Never jump to a false region because of one anomalous detail! Separate **mobile or imported elements** (foreign/tourist vehicle plates, international English storefront names, potted or ornamental courtyard palms, imported vehicle brands) from **immutable local constraints** (driving side, utility hardware, drainage/curb engineering, native wild flora, soil, official road signs, vernacular roof/wall construction).
 
 ---
 
@@ -110,17 +127,19 @@ Inspect unpaved verges, embankments, rock cuts, and the color of the asphalt its
 
 ---
 
-## 10. East Asian Urban Signatures (Taiwan, Japan, South Korea, HK) & Worldwide
-- **Taiwan (ultra-discriminating signatures):**
-  - **Solid red edge lines (`紅線`)** painted along roadway/alley curbs (= strict 24/7 no-stopping/no-parking) and yellow lines (`黃線`).
-  - **Large white `停` character painted on the asphalt** just before the stop line of an alley (`巷` / `弄`) meeting a T-junction (whereas Japan paints `止まれ` and South Korea paints `정지`).
-  - **Traditional Chinese script (`繁體中文`)** with hanging vertical signs AND traditional horizontal signs sometimes written **right to left** (e.g., read `科傷` on a sign as **`傷科`** = trauma/bone-setting clinic `國術館`, or `蔘藥行` = ginseng herbalist!).
-  - **1970s–1980s 4–5 story walk-up apartments (`步登公寓`)** clad in small rectangular beige/ochre/white ceramic tiles (`二丁掛`), next to tall 13+ story white residential towers (`大樓`).
-  - **Protruding metal window security cages (`鐵窗`)** topped with green or translucent corrugated polycarbonate/fiberglass rain awnings (`遮雨棚`), blue/gray metal roll-up shutters (`鐵捲門`) at ground level, ornate stainless-steel apartment entry gates.
-  - **Precast concrete drainage slabs with round lifting holes** alongside rectangular metal storm grates (`水溝蓋`), twin convex intersection mirrors on red-and-white striped poles (`紅白反光桿`), rows of `125cc` scooters with white rear plates, lines of potted subtropical plants outside ground floors.
-- **Japan:** `止まれ` ground marking, concrete poles with vertical metal ID plates and yellow guy-wire sleeves, yellow *Kei-car* plates, orange-rimmed convex mirrors, ground-mounted AC units on beige plastic blocks.
-- **South Korea:** Hangul script, pentagonal blue road-name address plaques (`도로명주소`), diagonal yellow/black pole stripes stopping ~30 cm above ground, `정지` markings / white warning diamonds.
-- **Eastern Europe & Ukraine / Poland / Balkans:** Austro-Hungarian tenement buildings (Galicia: Lviv, Ternopil, Ivano-Frankivsk, Chernivtsi) vs *Khrushchyovka* silicate-brick or precast-panel blocks, white-painted curbs, blue/white street plaques in Ukrainian Cyrillic (`вул.`).
+## 10. Global Regional Signatures (Asia, Eastern Europe, Americas, Middle East & Africa)
+Detailed country-by-country checklists live in the structured GeoMeta knowledge base (`geometa_lookup`); apply these broad cross-regional discriminators first:
+- **East & Southeast Asia:**
+  - Distinguish scripts and road-surface stencils carefully: Traditional vs. Simplified Chinese characters, Japanese Kana/Kanji, Korean Hangul, Thai/Khmer/Lao/Burmese scripts, Vietnamese Latin diacritics, and Bahasa Latin. Always inspect vertical signs and check whether older horizontal plaques read right-to-left.
+  - Differentiate curb/edge-line conventions (colored no-stopping curbs, painted intersection stop stencils, scooter/motorcycle waiting boxes), utility pole hazard striping and ID plaques, low-cam street imagery vs. pedestrian vantage, overhead cable density, storm drainage covers, and subtropical vs. temperate building weatherproofing (rain awnings, tiled facades, roll-up shutters, exterior split AC mounts).
+- **Eastern Europe, Post-Soviet Space & Balkans:**
+  - Separate historical urban layers (Austro-Hungarian / Central European perimeter blocks and pitched tile roofs, Ottoman/Balkan masonry and narrow lanes, mid-century silicate-brick or precast panel housing blocks) and note street-plaque typography (Cyrillic variants — Ukrainian `і/ї/є`, Serbian/Bulgarian/Russian distinctions — vs. Latin diacritics in Polish, Czech, Slovak, Hungarian, Romanian, Baltic, and South Slavic languages).
+  - Inspect painted/concrete curbs, district-heating or overhead gas pipes, tram/trolleybus catenary style, and regional bollard/pole geometry.
+- **Americas (North, Central & South):**
+  - **North America:** Yellow center lines, wide lane widths, wooden utility poles with gray cylindrical pole-mounted transformers, octagonal/diamond MUTCD road signage, state-specific rear-only vs. front-and-rear license plate regimes, timber-frame residential siding/asphalt shingles vs. southwestern stucco.
+  - **Latin America:** Painted curb colors, concrete utility poles (slotted, tapered, or runged profiles), Spanish vs. Portuguese signage, corrugated or clay-tile roofs, exposed brick/block infill with rooftop water tanks, and regional soil/flora transitions (Andean highlands, tropical red laterite, temperate pampas/cones).
+- **Middle East, North Africa & Sub-Saharan Africa:**
+  - Arabic/Hebrew/Persian/Amharic/Tifinagh vs. French/English/Portuguese bilingual signage, solid yellow outer road edge lines (Gulf & Southern Africa), flat masonry roofs with rooftop water tanks and solar heaters, arid limestone/sandstone/laterite soils, and left-hand vs. right-hand driving regimes.
 
 ---
 

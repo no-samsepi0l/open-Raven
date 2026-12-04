@@ -1,10 +1,13 @@
 import { Activity, Columns2 } from "lucide-react";
 import { useState } from "react";
 import type {
+  AdversarialAuditReport,
+  CausalSceneReconstruction,
   FinalVerdict,
   GeoCandidate,
   GeoZone,
   InvestigationStatus,
+  NeuralGeoCluster,
   ReverseImageSample,
   SSEEvent,
   VisualVerificationResult,
@@ -20,6 +23,9 @@ interface FeedAndComparePanelProps {
   zoneHistory: GeoZone[];
   candidates: GeoCandidate[];
   verifications: VisualVerificationResult[];
+  adversarialAudits: AdversarialAuditReport[];
+  causalScene?: CausalSceneReconstruction | null;
+  neuralGeoClusters?: NeuralGeoCluster[];
   reverseSamples: ReverseImageSample[];
   verdict: FinalVerdict | null;
   selectedClueId: string | null;
@@ -37,6 +43,7 @@ export function FeedAndComparePanel({
   zoneHistory,
   candidates,
   verifications,
+  adversarialAudits,
   reverseSamples,
   verdict,
   selectedClueId,
@@ -107,6 +114,7 @@ export function FeedAndComparePanel({
           zoneHistory={zoneHistory}
           candidates={candidates}
           verifications={verifications}
+          adversarialAudits={adversarialAudits}
           reverseSamples={reverseSamples}
           verdict={verdict}
           selectedCandidateId={selectedCandidateId}

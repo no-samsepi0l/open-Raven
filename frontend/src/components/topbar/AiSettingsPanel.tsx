@@ -93,10 +93,16 @@ export function AiSettingsPanel({
     setCustomId("");
   };
 
+  const parsePastedKeys = (raw: string): string[] =>
+    raw
+      .split(/[\s,;]+/)
+      .map((k) => k.trim().replace(/^['"]+|['"]+$/g, ""))
+      .filter(Boolean);
+
   const addApiKey = () => {
-    const trimmed = newApiKey.trim();
-    if (!trimmed || config.api_keys.includes(trimmed)) return;
-    onUpdate({ api_keys: [...config.api_keys, trimmed] });
+    const incoming = parsePastedKeys(newApiKey).filter((k) => !config.api_keys.includes(k));
+    if (incoming.length === 0) return;
+    onUpdate({ api_keys: [...config.api_keys, ...incoming] });
     setNewApiKey("");
   };
 
@@ -118,9 +124,11 @@ export function AiSettingsPanel({
   };
 
   const addOpenRouterKey = () => {
-    const trimmed = newOpenRouterKey.trim();
-    if (!trimmed || config.openrouter_api_keys.includes(trimmed)) return;
-    onUpdate({ openrouter_api_keys: [...config.openrouter_api_keys, trimmed] });
+    const incoming = parsePastedKeys(newOpenRouterKey).filter(
+      (k) => !config.openrouter_api_keys.includes(k)
+    );
+    if (incoming.length === 0) return;
+    onUpdate({ openrouter_api_keys: [...config.openrouter_api_keys, ...incoming] });
     setNewOpenRouterKey("");
   };
 
@@ -467,11 +475,15 @@ export function AiSettingsPanel({
                   <KeyRound className="h-3.5 w-3.5 text-zinc-300" />
                   <span>Gemini Multi-API Key Pool</span>
                 </span>
-                <span className="font-mono text-[9px] text-zinc-400">Auto handoff</span>
+                <span className="font-mono text-[9px] text-zinc-400">
+                  {config.api_keys.length > 0
+                    ? `${config.api_keys.length} UI · Round-robin`
+                    : "Round-robin handoff"}
+                </span>
               </div>
               <p className="text-[10px] text-zinc-400 leading-snug">
-                In hybrid mode, Gemini Flash-Lite handles ultra-fast forensic extraction while reasoning
-                routes to OpenRouter or Hydrogen.
+                Rotates evenly across every configured key (comma- or newline-separated paste supported)
+                to prevent early 429 saturation.
               </p>
 
               <div className="flex gap-1.5">
@@ -480,7 +492,7 @@ export function AiSettingsPanel({
                   value={newApiKey}
                   onChange={(e) => setNewApiKey(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && addApiKey()}
-                  placeholder="AIzaSy... (additional key)"
+                  placeholder="AIzaSy... (1 or multiple keys)"
                   className="flex-1 rounded-lg border border-white/12 bg-black/70 px-2 py-1 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-white/35 focus:outline-none"
                 />
                 <button
@@ -495,7 +507,7 @@ export function AiSettingsPanel({
               </div>
 
               {config.api_keys.length > 0 && (
-                <div className="space-y-1 pt-1">
+                <div className="max-h-40 overflow-y-auto space-y-1 pt-1 pr-0.5">
                   {config.api_keys.map((k, idx) => (
                     <div
                       key={`${idx}-${k.slice(-4)}`}
