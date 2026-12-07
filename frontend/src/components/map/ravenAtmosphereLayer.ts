@@ -81,12 +81,11 @@ void main() {
   float perpDist = sqrt(d2);
   float rho = perpDist / u_globe_radius;
 
-  // Beyond the outer atmospheric corona -> leave the #353535 starfield untouched
   if (rho >= 1.055) {
     discard;
   }
 
-  // OceanIR studio lighting direction (upper-left front in camera space)
+  // Monochrome studio lighting direction (upper-left front in camera space)
   vec3 lightDir = normalize(vec3(-0.62, 0.64, 0.45));
 
   if (rho <= 1.0) {
@@ -102,11 +101,9 @@ void main() {
     float fresnel = 1.0 - mu;
     float ndotl = dot(N, lightDir);
 
-    // 1. Soft upper-left directional illumination + deep lower-right shadow
     float keyLit = smoothstep(-0.15, 0.92, ndotl);
     float shadowSide = smoothstep(0.18, -0.78, ndotl);
 
-    // 2. OceanIR concentric inner atmospheric veil (blending smooth gradient and subtle steps)
     float limbZone = smoothstep(0.56, 1.0, rho);
     float steppedLimb = floor(limbZone * 7.0 + 0.35) / 7.0;
     float concentricHaze = mix(pow(fresnel, 2.15), steppedLimb * limbZone, 0.34);
@@ -116,30 +113,24 @@ void main() {
     float litAlpha = keyLit * (0.048 + 0.055 * pow(fresnel, 1.4)) * u_inner_strength;
     float shadowAlpha = shadowSide * 0.21 * (1.0 - 0.55 * limbZone) * u_inner_strength;
 
-    // 3. Fine crisp silver rim along the exact globe circumference (rho ~ 0.992..1.000)
     float innerRim = smoothstep(0.985, 0.999, rho) * (0.72 + 0.28 * smoothstep(-0.4, 0.8, ndotl));
     float rimAlpha = innerRim * 0.34;
 
-    // Premultiplied compositing over the globe (preserves destination alpha = 1.0)
     vec3 accumRgb = vec3(0.0);
     float remain = 1.0;
 
-    // Shadow first (darkens toward deep black #080808 on the Arabian Sea / Indian Ocean side)
     float aShadow = shadowAlpha * u_blend;
     remain *= (1.0 - aShadow);
 
-    // Soft silver diffuse light from upper-left
     float aLit = litAlpha * u_blend;
     accumRgb += vec3(0.82, 0.82, 0.83) * aLit * remain;
     remain *= (1.0 - aLit);
 
-    // Concentric gray atmospheric haze toward the limb
     float aHaze = hazeAlpha * u_blend;
     vec3 hazeTone = mix(vec3(0.28, 0.28, 0.28), vec3(0.46, 0.46, 0.47), smoothstep(0.72, 1.0, rho));
     accumRgb += hazeTone * aHaze * remain;
     remain *= (1.0 - aHaze);
 
-    // Silver horizon rim
     float aRim = rimAlpha * u_blend;
     accumRgb += vec3(0.62, 0.62, 0.63) * aRim * remain;
     remain *= (1.0 - aRim);
@@ -149,7 +140,6 @@ void main() {
     return;
   }
 
-  // Subtle outer atmospheric halo just outside the limb (1.000 < rho < 1.055)
   vec3 closestPt = rd * tClosest - u_globe_position;
   vec3 edgeNormal = normalize(closestPt);
   float edgeLight = 0.68 + 0.32 * smoothstep(-0.5, 0.85, dot(edgeNormal, lightDir));
@@ -259,16 +249,16 @@ function compileShader(
   return shader;
 }
 
-export interface OceanIrAtmosphereLayer extends CustomLayerInterface {
+export interface RavenAtmosphereLayer extends CustomLayerInterface {
   setSatelliteMode: (isSatellite: boolean) => void;
 }
 
 /**
  * Custom MapLibre v5 WebGL layer reproducing monochrome directional lighting,
- * concentric inner atmospheric rings, and the silver rim of the OceanIR globe.
- * Inserted below labels (`symbol`) so country and ocean names stay razor-sharp.
+ * concentric inner atmospheric rings, and the silver rim of the Open-Raven 3D globe.
+ * Inserted below labels (`symbol`) so country and water names stay razor-sharp.
  */
-export function createOceanIrAtmosphereLayer(): OceanIrAtmosphereLayer {
+export function createRavenAtmosphereLayer(): RavenAtmosphereLayer {
   let mapInstance: MapLibreMap | null = null;
   let program: WebGLProgram | null = null;
   let quadBuffer: WebGLBuffer | null = null;
@@ -283,7 +273,7 @@ export function createOceanIrAtmosphereLayer(): OceanIrAtmosphereLayer {
   const invProj = new Float32Array(16);
 
   return {
-    id: "oceanir-globe-lighting",
+    id: "raven-globe-lighting",
     type: "custom",
     renderingMode: "2d",
 
@@ -341,7 +331,6 @@ export function createOceanIrAtmosphereLayer(): OceanIrAtmosphereLayer {
 
       if (!invertMat4(options.projectionMatrix, invProj)) return;
 
-      // Exact position of the globe center (0, 0, 0) in MapLibre camera space
       const mvp = options.modelViewProjectionMatrix;
       const clipW = mvp[15];
       if (!Number.isFinite(clipW) || Math.abs(clipW) < 1e-9) return;

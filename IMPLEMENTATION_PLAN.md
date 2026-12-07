@@ -172,7 +172,7 @@ open-Raven/
             │   ├── ImageViewer.tsx        # Smooth zoom/pan + interactive SVG Bounding Boxes layer
             │   └── ExifDrawer.tsx         # Collapsible EXIF/XMP/GPS metadata drawer
             ├── map/
-            │   ├── TacticalGlobeMap.tsx   # Raven/OceanIR/GeoAxis-style MapLibre v5 3D Globe + cinematic flyTo
+            │   ├── TacticalGlobeMap.tsx   # Open-Raven MapLibre v5 3D Globe + dark mountain relief + cinematic flyTo
             │   ├── mapStyles.ts           # Carbon-black Dark Matter OSINT + Esri Satellite + sky/atmosphere styles
             │   ├── MapHudOverlay.tsx      # Tactical HUD (LAT/LNG/AZIMUTH, Dark/Satellite/2D-3D toggle, SV/OSM links)
             │   └── TargetLockMarker.tsx   # Animated target lock reticle + numbered candidate markers with tooltips
@@ -662,7 +662,7 @@ flowchart TD
     - **Live Agent Feed**: real-time SSE feed with timestamps, active model badge, `model_switched` badges, collapsible accordions for DuckDuckGo & Overpass QL queries, cycle dividers.
     - **Visual Comparator**: dual **Side-by-side** and interactive **Before/After Slider** modes comparing the target image against the best Panoramax/Mapillary/Wikimedia photo (served via the backend proxy URL), `visual_match_score` gauge, match (emerald) / mismatch (amber) lists, or automatic fallback to an annotated **Esri Satellite** preview when no street-level coverage exists.
 
-### 8.2 Raven / OceanIR / GeoAxis-Style 3D Globe Map & Camera Animation
+### 8.2 Open-Raven 3D Globe Map & Camera Animation
 - **Engine:** **MapLibre GL JS v5+** natively configured in **3D Globe** projection (`projection: { type: 'globe' }`).
 - **Deep-black OSINT intelligence aesthetic:**
   - Obsidian-black space backdrop (`#050508`) with subtle cyan/midnight-blue atmospheric halo (`sky` + zoom-interpolated `atmosphere-blend` + subtle orbital vignette/glow).

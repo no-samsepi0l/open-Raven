@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Crop,
   Crosshair,
   FileImage,
   Film,
@@ -44,6 +45,7 @@ interface DossierPanelProps {
   onAddAdditionalPhoto: (file: File, proximity: PhotoProximityRelation) => void;
   onUpdateAdditionalPhotoProximity: (photoId: string, proximity: PhotoProximityRelation) => void;
   onRemoveAdditionalPhoto: (photoId: string) => void;
+  onRecropPrimary?: () => void;
 }
 
 function formatPlatformLabel(raw: string): string {
@@ -95,6 +97,7 @@ export function DossierPanel({
   onAddAdditionalPhoto,
   onUpdateAdditionalPhotoProximity,
   onRemoveAdditionalPhoto,
+  onRecropPrimary,
 }: DossierPanelProps) {
   const [dragActive, setDragActive] = useState(false);
   const [cluesOpen, setCluesOpen] = useState(true);
@@ -166,14 +169,27 @@ export function DossierPanel({
           }}
         />
         {imageUrl && (
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            className="flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-white/30 hover:text-white transition-colors cursor-pointer shrink-0"
-          >
-            <RefreshCw className="h-3 w-3" />
-            <span>New</span>
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onRecropPrimary && status === "idle" && (
+              <button
+                type="button"
+                onClick={onRecropPrimary}
+                className="flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-200 hover:border-white/35 hover:bg-white/12 hover:text-white transition-colors cursor-pointer"
+                title="Re-open crop window on the full original photo"
+              >
+                <Crop className="h-3 w-3" />
+                <span>Crop</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-300 hover:border-white/30 hover:text-white transition-colors cursor-pointer"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>New</span>
+            </button>
+          </div>
         )}
       </div>
 

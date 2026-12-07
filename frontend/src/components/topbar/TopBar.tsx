@@ -77,7 +77,7 @@ export function TopBar({
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold tracking-[0.2em] text-zinc-100">OPEN-RAVEN</span>
               <span className="rounded border border-white/12 bg-white/[0.05] px-1 py-0.5 font-mono text-[9px] text-zinc-300">
-                OCEAN·IR
+                RAVEN·3D
               </span>
             </div>
             <div className="mt-0.5 font-mono text-[9px] tracking-wider text-zinc-500">

@@ -163,7 +163,7 @@ export function ModelQuickSelector({
       </button>
 
       {open && (
-        <div className="absolute left-0 top-full z-50 mt-1.5 w-[355px] rounded-xl ocean-glass p-2">
+        <div className="absolute left-0 top-full z-50 mt-1.5 w-[355px] rounded-xl raven-glass p-2">
           {!hasOpenRouterKey && (
             <div className="mb-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[10px] text-zinc-400 leading-snug">
               Add an <span className="text-zinc-200 font-medium">OpenRouter</span> key in{" "}

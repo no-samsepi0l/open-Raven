@@ -1,12 +1,19 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AgentGraphModal } from "./components/agents/AgentGraphModal";
 import { DossierPanel } from "./components/left-panel/DossierPanel";
 import { TacticalGlobeMap } from "./components/map/TacticalGlobeMap";
+import { PhotoCropModal } from "./components/modals/PhotoCropModal";
 import { FeedAndComparePanel } from "./components/right-panel/FeedAndComparePanel";
 import { TopBar } from "./components/topbar/TopBar";
 import { useInvestigation } from "./hooks/useInvestigation";
 import { useModelSettings } from "./hooks/useModelSettings";
 import { useResizablePanels } from "./hooks/useResizablePanels";
+import type { PhotoProximityRelation } from "./types/geoint";
+
+type CropQueueState =
+  | { kind: "primary_stack"; files: File[]; defaultProximity: PhotoProximityRelation }
+  | { kind: "extra_photo"; files: File[]; proximity: PhotoProximityRelation }
+  | { kind: "recrop_primary"; files: File[] };
 
 export function App() {
   const {
@@ -45,9 +52,49 @@ export function App() {
   } = useInvestigation();
   const { leftWidth, rightWidth, startResizeLeft, startResizeRight } = useResizablePanels();
 
-  // Right panel is hidden by default for a clean OceanIR-style interface
+  // Right panel is hidden by default for a clean tactical interface
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [agentGraphOpen, setAgentGraphOpen] = useState(false);
+  const [cropQueue, setCropQueue] = useState<CropQueueState | null>(null);
+  const originalPrimaryFileRef = useRef<File | null>(null);
+  const lastPrimaryProximityRef = useRef<PhotoProximityRelation>("exact_spot");
+
+  const handleRequestUploadFiles = (files: File[], defaultProximity: PhotoProximityRelation) => {
+    if (files.length === 0) return;
+    originalPrimaryFileRef.current = files[0];
+    lastPrimaryProximityRef.current = defaultProximity;
+    setCropQueue({ kind: "primary_stack", files, defaultProximity });
+  };
+
+  const handleRequestAddExtra = (file: File, proximity: PhotoProximityRelation) => {
+    setCropQueue((prev) =>
+      prev && prev.kind === "extra_photo"
+        ? { ...prev, files: [...prev.files, file] }
+        : { kind: "extra_photo", files: [file], proximity }
+    );
+  };
+
+  const handleRequestRecropPrimary = () => {
+    const src = originalPrimaryFileRef.current ?? pendingFile;
+    if (!src) return;
+    setCropQueue({ kind: "recrop_primary", files: [src] });
+  };
+
+  const handleCropComplete = (croppedFiles: File[]) => {
+    const active = cropQueue;
+    setCropQueue(null);
+    if (!active || croppedFiles.length === 0) return;
+
+    if (active.kind === "primary_stack") {
+      stageFilesForCycle1(croppedFiles, active.defaultProximity);
+    } else if (active.kind === "extra_photo") {
+      for (const f of croppedFiles) {
+        void addAdditionalPhoto(f, active.proximity);
+      }
+    } else if (active.kind === "recrop_primary") {
+      stageFilesForCycle1([croppedFiles[0]], lastPrimaryProximityRef.current);
+    }
+  };
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-black text-zinc-100">
@@ -82,10 +129,13 @@ export function App() {
             convergenceSummary={state.convergenceSummary}
             selectedClueId={selectedClueId}
             onSelectClue={setSelectedClueId}
-            onUploadFiles={stageFilesForCycle1}
-            onAddAdditionalPhoto={(f, p) => void addAdditionalPhoto(f, p)}
+            onUploadFiles={handleRequestUploadFiles}
+            onAddAdditionalPhoto={handleRequestAddExtra}
             onUpdateAdditionalPhotoProximity={(id, p) => void setAdditionalPhotoProximity(id, p)}
             onRemoveAdditionalPhoto={(id) => void deleteAdditionalPhoto(id)}
+            onRecropPrimary={
+              state.imageUrl && state.status === "idle" ? handleRequestRecropPrimary : undefined
+            }
           />
         </div>
 
@@ -177,6 +227,21 @@ export function App() {
         investigation={state}
         configuredModel={config.reasoning_model}
       />
+
+      {cropQueue && (
+        <PhotoCropModal
+          files={cropQueue.files}
+          title={
+            cropQueue.kind === "extra_photo"
+              ? "Crop Additional Photo"
+              : cropQueue.kind === "recrop_primary"
+                ? "Adjust Scan Area"
+                : "Select Scan Area"
+          }
+          onComplete={handleCropComplete}
+          onCancel={() => setCropQueue(null)}
+        />
+      )}
     </div>
   );
 }

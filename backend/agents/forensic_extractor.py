@@ -217,7 +217,7 @@ class ForensicExtractorAgent(BaseAgent):
                 "agent": self.name,
                 "step": "Fast forensic inventory & bounding boxes [0, 1000]",
                 "model": ctx.state.config.fast_model,
-                "thinking_level": "low",
+                "thinking_level": "medium",
                 "message": (
                     "Multi-layer mechanical extraction on fast model (signs, OCR, road markings, architecture, "
                     "vehicles, vegetation) — 100% of strong model quota reserved for geographic triangulation."

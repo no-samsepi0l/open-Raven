@@ -252,7 +252,7 @@ export function AgentGraphModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xl">
-      <div className="flex h-[600px] max-h-[90vh] w-[1180px] max-w-full flex-col rounded-2xl ocean-glass overflow-hidden">
+      <div className="flex h-[600px] max-h-[90vh] w-[1180px] max-w-full flex-col rounded-2xl raven-glass overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -304,7 +304,7 @@ export function AgentGraphModal({
                         fill="none"
                         stroke="#ffffff"
                         strokeWidth={2.2}
-                        className="ocean-flow-line"
+                        className="raven-flow-line"
                       />
                     )}
                   </g>

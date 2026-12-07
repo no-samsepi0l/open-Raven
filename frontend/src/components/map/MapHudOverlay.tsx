@@ -1,42 +1,53 @@
-import { Compass, ExternalLink, Eye, EyeOff, Globe2, Layers, Map as MapIcon, RotateCw, Satellite } from "lucide-react";
+import { Compass, ExternalLink, Eye, EyeOff, Globe2, Layers, Map as MapIcon, Mountain, RotateCw, Satellite } from "lucide-react";
 import { useState } from "react";
-import type { FinalVerdict, IntersectionOverlay } from "../../types/geoint";
+import type { FinalVerdict, GlobalPlaceResult, IntersectionOverlay } from "../../types/geoint";
+import { GlobalGlobeSearch } from "./GlobalGlobeSearch";
 import type { MapBaseMode } from "./mapStyles";
 
 interface MapHudOverlayProps {
   baseMode: MapBaseMode;
   isGlobe: boolean;
+  showRelief: boolean;
   isFinalLocked: boolean;
   cameraHud: { lat: number; lng: number; zoom: number; pitch: number };
   verdict: FinalVerdict | null;
   intersectionOverlay: IntersectionOverlay | null;
   showVennZones: boolean;
+  explorePin: { label: string; lat: number; lng: number } | null;
   onToggleVennZones: () => void;
   onToggleBaseMode: (mode: MapBaseMode) => void;
+  onToggleRelief: () => void;
   onToggleProjection: () => void;
+  onSelectGlobalPlace: (place: GlobalPlaceResult) => void;
+  onClearExplorePin: () => void;
   onReplayCinematicZoom: () => void;
 }
 
 export function MapHudOverlay({
   baseMode,
   isGlobe,
+  showRelief,
   isFinalLocked,
   cameraHud,
   verdict,
   intersectionOverlay,
   showVennZones,
+  explorePin,
   onToggleVennZones,
   onToggleBaseMode,
+  onToggleRelief,
   onToggleProjection,
+  onSelectGlobalPlace,
+  onClearExplorePin,
   onReplayCinematicZoom,
 }: MapHudOverlayProps) {
   const [legendExpanded, setLegendExpanded] = useState(false);
 
   return (
     <>
-      {/* Top-Left HUD: Minimalist OceanIR-style silver coordinates */}
+      {/* Top-Left HUD: Minimalist tactical coordinates + Global Globe Search */}
       <div className="pointer-events-none absolute left-3 top-3 z-20 flex flex-col gap-1.5">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-xl ocean-glass-subtle px-3 py-1.5">
+        <div className="pointer-events-auto flex items-center gap-2 rounded-xl raven-glass-subtle px-3 py-1.5">
           <Compass className="h-3.5 w-3.5 text-zinc-300" />
           <span className="font-mono text-[11px] text-zinc-200">
             {cameraHud.lat.toFixed(5)}°, {cameraHud.lng.toFixed(5)}°
@@ -47,8 +58,14 @@ export function MapHudOverlay({
           </span>
         </div>
 
+        <GlobalGlobeSearch
+          activePin={explorePin}
+          onSelectPlace={onSelectGlobalPlace}
+          onClearPin={onClearExplorePin}
+        />
+
         {!isFinalLocked && intersectionOverlay && intersectionOverlay.element_count > 0 && (
-          <div className="pointer-events-auto max-w-xs rounded-xl ocean-glass-subtle px-2.5 py-2 text-[10px]">
+          <div className="pointer-events-auto max-w-xs rounded-xl raven-glass-subtle px-2.5 py-2 text-[10px]">
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -94,7 +111,7 @@ export function MapHudOverlay({
         )}
 
         {isFinalLocked && verdict && (
-          <div className="pointer-events-auto max-w-xs rounded-xl ocean-glass px-3 py-2">
+          <div className="pointer-events-auto max-w-xs rounded-xl raven-glass px-3 py-2">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
               <div className="min-w-0">
@@ -110,9 +127,9 @@ export function MapHudOverlay({
         )}
       </div>
 
-      {/* Top-Right HUD: OceanIR / Satellite + 3D / 2D Switch */}
+      {/* Top-Right HUD: Tactical / Satellite + Dark Mountain Relief + 3D / 2D Switch */}
       <div className="absolute right-3 top-3 z-20 flex flex-col items-end gap-1.5">
-        <div className="flex items-center gap-1 rounded-xl ocean-glass-subtle p-1">
+        <div className="flex items-center gap-1 rounded-xl raven-glass-subtle p-1">
           <button
             type="button"
             onClick={() => onToggleBaseMode("dark")}
@@ -123,7 +140,7 @@ export function MapHudOverlay({
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            <span>OceanIR</span>
+            <span>Tactical</span>
           </button>
           <button
             type="button"
@@ -142,6 +159,22 @@ export function MapHudOverlay({
 
           <button
             type="button"
+            onClick={onToggleRelief}
+            className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+              showRelief
+                ? "bg-white/15 text-white border border-white/25"
+                : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+            }`}
+            title={showRelief ? "Disable dark 3D mountain relief" : "Enable dark 3D mountain relief"}
+          >
+            <Mountain className="h-3.5 w-3.5" />
+            <span>Relief</span>
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-white/10" />
+
+          <button
+            type="button"
             onClick={onToggleProjection}
             className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-300 hover:bg-white/10 transition-colors cursor-pointer"
           >
@@ -154,7 +187,7 @@ export function MapHudOverlay({
           <button
             type="button"
             onClick={onReplayCinematicZoom}
-            className="flex items-center gap-1.5 rounded-xl ocean-glass-subtle px-2.5 py-1.5 font-mono text-[10px] text-zinc-200 hover:bg-white/10 transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 rounded-xl raven-glass-subtle px-2.5 py-1.5 font-mono text-[10px] text-zinc-200 hover:bg-white/10 transition-colors cursor-pointer"
           >
             <RotateCw className="h-3 w-3" />
             <span>Replay Zoom</span>
@@ -164,7 +197,7 @@ export function MapHudOverlay({
 
       {/* Bottom bar of external links displayed once the final result is locked */}
       {isFinalLocked && verdict && (
-        <div className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 rounded-2xl ocean-glass px-3 py-1.5">
+        <div className="absolute bottom-4 left-1/2 z-20 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1.5 rounded-2xl raven-glass px-3 py-1.5">
           {[
             { label: "Street View", href: verdict.verification_links.google_street_view },
             { label: "Google Maps", href: verdict.verification_links.google_maps },

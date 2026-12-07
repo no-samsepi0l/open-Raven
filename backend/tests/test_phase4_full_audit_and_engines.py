@@ -976,3 +976,147 @@ async def test_cannes_mobile_plate_decoy_vs_immutable_french_infrastructure(
     assert audits_by_id["c1_cand_01"].verdict == "REFUTE"
     assert audits_by_id["c1_cand_02"].verdict != "REFUTE"
     assert audit.lead_candidate_id == "c1_cand_02"
+
+
+def test_drilldown_request_sanitizes_long_labels_and_edge_values() -> None:
+    """
+    Regression test for the '[object Object]' HTTP 422 bug when advancing to Cycle 2/3 or clicking Retry:
+    long candidate labels (>200 chars), out-of-range radii, NaN/None radii, zero time budgets,
+    and empty model override strings must be cleanly sanitized instead of failing Pydantic validation!
+    """
+    from backend.schemas.models import DrilldownRequest, ModelConfigOverride
+
+    long_label = "Two-story detached residential street near " + ("Székesfehérvár, Fejér County, Dunántúl, Hungary, " * 8)
+    assert len(long_label) > 250
+
+    req = DrilldownRequest.model_validate(
+        {
+            "mode": "continue_zone",
+            "target_stage": "street",
+            "focus_label": long_label,
+            "focus_lat": 95.0,
+            "focus_lng": 190.0,
+            "focus_radius_m": 420000.0,
+            "thinking_level": "MEDIUM",
+            "time_budget_seconds": 0,
+            "model_config_override": {
+                "reasoning_model": "gemini-4-hydrogen",
+                "fast_model": "   ",
+                "fallback_model": "",
+                "max_cycles": 5,
+                "time_budget_seconds": 0,
+            },
+        }
+    )
+    assert req.focus_label is not None and len(req.focus_label) <= 400
+    assert req.focus_lat == 90.0
+    assert req.focus_lng == -170.0
+    assert req.focus_radius_m == 420000.0
+    assert req.thinking_level == "medium"
+    assert req.time_budget_seconds is None
+    assert isinstance(req.model_config_override, ModelConfigOverride)
+    assert req.model_config_override.fast_model is None
+    assert req.model_config_override.fallback_model is None
+    assert req.model_config_override.max_cycles == 3
+    assert req.model_config_override.time_budget_seconds is None
+
+    # Also verify None / NaN / tiny radius fallbacks
+    req2 = DrilldownRequest.model_validate(
+        {
+            "target_stage": "district",
+            "focus_radius_m": None,
+            "time_budget_seconds": "",
+        }
+    )
+    assert req2.focus_radius_m == 2500.0
+    assert req2.time_budget_seconds is None
+
+    req3 = DrilldownRequest.model_validate({"target_stage": "street", "focus_radius_m": 15.0})
+    assert req3.focus_radius_m == 50.0
+
+
+@pytest.mark.asyncio
+async def test_danville_suburban_overpass_presweep_and_timeout_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for the Danville, Illinois (zero-text suburban) run findings:
+    1) validate_overpass_ql accepts Cycle 2 district around:8000 and around:12000 (while rejecting around:25000).
+    2) _run_cycle1_presweep skips automatic reverse-image search on generic suburban scenes with no landmark/business sign.
+    3) GeminiGateway places a silently stalling model on soft cooldown after 2 consecutive persistent timeouts.
+    """
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
+    from backend.schemas.investigation import ExifMetadata
+    from backend.schemas.models import ResolvedModelConfig
+    from backend.tools.overpass_validator import OverpassValidationError, validate_overpass_ql
+
+    # 1. Overpass district around:8000 / 12000 accepted, 25000 rejected
+    q8k = '[out:json][timeout:15];nwr["addr:housenumber"="113"](around:8000,41.52,-88.08);out center 25;'
+    assert validate_overpass_ql(q8k) == q8k
+    q12k = '[out:json][timeout:15];nwr["addr:housenumber"="113"](around:12000,41.52,-88.08);out center 25;'
+    assert validate_overpass_ql(q12k) == q12k
+    with pytest.raises(OverpassValidationError):
+        validate_overpass_ql('[out:json][timeout:15];nwr["addr:housenumber"="113"](around:25000,41.52,-88.08);out center 25;')
+
+    # 2. Presweep skips reverse-image on generic suburban house with no landmark/business_sign and no SerpApi key
+    rev_called: list[str] = []
+
+    async def _fail_if_reverse(**kwargs):
+        rev_called.append(str(kwargs.get("visual_query") or ""))
+        return ({}, 1)
+
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.reverse_image_search_and_verify", _fail_if_reverse)
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.get_settings", lambda: Settings(GEMINI_API_KEY="test-key", SERPAPI_API_KEY=""))
+
+    forensic = ForensicReport(
+        summary="Flat US Midwest suburban street with vinyl-sided houses.",
+        initial_region_hints=["Illinois, United States", "[reverse_query] beige vinyl house Illinois"],
+        clues=[
+            VisualClue(
+                id="c1",
+                category="architecture",
+                label="Two-story vinyl house",
+                description="Suburban tan vinyl-sided home",
+                geo_implication="US Midwest",
+                confidence=0.9,
+            )
+        ],
+        model_used="gemini-3.5-flash-lite",
+    )
+    exif = ExifMetadata(
+        has_exif=False, width=1493, height=953, raw_width=1493, raw_height=953,
+        orientation_applied=False, aspect_ratio=1.57, format="JPEG",
+    )
+    state = InvestigationState(
+        investigation_id="inv_danville_suburban",
+        created_at=datetime.now(timezone.utc),
+        filename="danville.jpg",
+        image_url="/api/investigations/inv_danville_suburban/image",
+        config=ResolvedModelConfig(
+            reasoning_model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            fast_model="gemini-3.5-flash-lite",
+            thinking_level="medium",
+            max_cycles=2,
+            max_candidates=3,
+        ),
+        active_reasoning_model="gemini-4-hydrogen",
+        exif=exif,
+        forensic_report=forensic,
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=Settings(GEMINI_API_KEY="test-key")),
+        gemini_image_bytes=_make_road_scene_jpeg(),
+    )
+    await GeoHypothesizerAgent()._run_cycle1_presweep(ctx, [])  # noqa: SLF001
+    assert rev_called == [], f"Auto reverse-image should skip generic suburban houses, called: {rev_called}"
+
+    # 3. GeminiGateway timeout-strike soft cooldown clears on success
+    gw = GeminiGateway(settings=Settings(GEMINI_API_KEY="test-key"))
+    assert gw._is_model_overloaded("gemini-3.8-flash") is False  # noqa: SLF001
+    gw._trip_model_overload("gemini-3.8-flash", reason="timeout_model_stalled_skip", base_cooldown_s=90.0)  # noqa: SLF001
+    assert gw._is_model_overloaded("gemini-3.8-flash") is True  # noqa: SLF001
+    gw._clear_model_overload("gemini-3.8-flash")  # noqa: SLF001
+    assert gw._model_timeout_strikes.get("gemini-3.8-flash") is None  # noqa: SLF001

@@ -518,7 +518,13 @@ export function useInvestigation() {
             next.status = "cancelled";
             next.activeAgent = null;
             next.activeStep = null;
-            next.errorMessage = (event.payload.reason as string) || "Cycle interrupted.";
+            const rawReason = event.payload.reason;
+            next.errorMessage =
+              typeof rawReason === "string" && rawReason.trim()
+                ? rawReason
+                : rawReason
+                  ? JSON.stringify(rawReason)
+                  : "Cycle interrupted.";
             closeStream();
             break;
           }
@@ -526,7 +532,13 @@ export function useInvestigation() {
             next.status = "failed";
             next.activeAgent = null;
             next.activeStep = null;
-            next.errorMessage = (event.payload.message as string) || "Unknown pipeline error.";
+            const rawMsg = event.payload.message;
+            next.errorMessage =
+              typeof rawMsg === "string" && rawMsg.trim()
+                ? rawMsg
+                : rawMsg
+                  ? JSON.stringify(rawMsg)
+                  : "Unknown pipeline error.";
             closeStream();
             break;
           }
@@ -808,14 +820,27 @@ export function useInvestigation() {
     async (override: ModelConfigOverride) => {
       // If forensic extraction and at least one candidate already exist, retry via drilldown on the active session
       if (state.investigationId && state.clues.length > 0 && state.candidates.length > 0) {
-        const topCand = state.candidates[0];
+        const latestCycle = Math.max(...state.candidates.map((c) => c.cycle));
+        const latestCands = state.candidates
+          .filter((c) => c.cycle === latestCycle)
+          .sort((a, b) => a.rank - b.rank);
+        const topCand = latestCands[0] ?? state.candidates[0];
+        const safeRad = Number.isFinite(topCand.uncertainty_radius_m)
+          ? topCand.uncertainty_radius_m
+          : 12000;
+        const targetStage: "district" | "street" =
+          latestCycle <= 1 && safeRad > 3500 ? "district" : "street";
+        const clampedRad =
+          targetStage === "district"
+            ? Math.max(4000, Math.min(180000, safeRad))
+            : Math.max(500, Math.min(6000, safeRad));
         await runNextCycle({
           mode: "continue_zone",
-          target_stage: topCand.uncertainty_radius_m > 1200 ? "district" : "street",
-          focus_label: topCand.name,
+          target_stage: targetStage,
+          focus_label: (topCand.name || "Target zone").slice(0, 190),
           focus_lat: topCand.lat,
           focus_lng: topCand.lng,
-          focus_radius_m: Math.max(500, Math.min(8000, topCand.uncertainty_radius_m)),
+          focus_radius_m: clampedRad,
           thinking_level: override.thinking_level ?? "medium",
           time_budget_seconds: override.time_budget_seconds ?? null,
           model_config_override: override,

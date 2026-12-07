@@ -455,6 +455,7 @@ class OrchestratorAgent(BaseAgent):
         ctx.state.error_message = None
         if ctx.state.config.time_budget_seconds is not None:
             ctx.deadline_monotonic = time.monotonic() + float(ctx.state.config.time_budget_seconds)
+        prev_cycle = ctx.state.current_cycle
         try:
             ctx.state.current_cycle += 1
             stage_label = (
@@ -616,6 +617,8 @@ class OrchestratorAgent(BaseAgent):
             )
             return ctx.state
         except asyncio.CancelledError:
+            if not any(c.cycle == ctx.state.current_cycle for c in ctx.state.candidates):
+                ctx.state.current_cycle = prev_cycle
             ctx.state.status = "cancelled"
             ctx.state.completed_at = datetime.now(timezone.utc)
             ctx.state.error_message = "Drill-down cancelled by user."
@@ -628,6 +631,8 @@ class OrchestratorAgent(BaseAgent):
             raise
         except Exception as exc:
             logger.exception("OrchestratorAgent drill-down error (%s)", ctx.state.investigation_id)
+            if not any(c.cycle == ctx.state.current_cycle for c in ctx.state.candidates):
+                ctx.state.current_cycle = prev_cycle
             ctx.state.status = "failed"
             ctx.state.completed_at = datetime.now(timezone.utc)
             ctx.state.error_message = str(exc)
@@ -989,6 +994,22 @@ class OrchestratorAgent(BaseAgent):
             estimated_error_m = max(estimated_error_m, float(chosen_cand.uncertainty_radius_m))
             confidence_cap = 78 if chosen_cand.source != "visual_reasoning" else 62
             confidence_score = min(confidence_score, confidence_cap)
+            # If zero visual match AND zero tool provenance (0%) on an unverified visual/Venn guess,
+            # NEVER report a falsely tight 2 km radius when only a broad regional prior backed it!
+            if (
+                visual_score == 0
+                and latest_audit is not None
+                and latest_audit.provenance_verified_ratio <= 0.0
+                and chosen_cand.source in ("visual_reasoning", "zone_intersection")
+            ):
+                parent_radii = [
+                    float(c.uncertainty_radius_m)
+                    for c in all_candidates
+                    if c.cycle < chosen_cand.cycle and c.uncertainty_radius_m > estimated_error_m
+                ]
+                honest_floor = max(15000.0, min(parent_radii)) if parent_radii else 15000.0
+                estimated_error_m = max(estimated_error_m, honest_floor)
+                confidence_score = min(confidence_score, 40)
         if not is_visually_confirmed and (
             (latest_audit is not None and latest_audit.overall_verdict == "REFUTE")
             or chosen_ach == "REFUTE"

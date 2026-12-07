@@ -7,6 +7,7 @@ import json
 import time
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -544,6 +545,112 @@ def create_api_router(
             ),
         ]
         return ProvidersStatusResponse(providers=items)
+
+    @router.get("/geo/search-global")
+    async def geo_search_global(
+        q: str = Query(min_length=2, max_length=160),
+        limit: int = Query(default=6, ge=1, le=10),
+    ) -> dict[str, object]:
+        """Global geocoding search across the entire globe (countries, cities, streets, landmarks, mountains)."""
+        cleaned = q.strip()
+        results: list[dict[str, object]] = []
+        seen_keys: set[str] = set()
+        headers = {"User-Agent": cfg.http_user_agent, "Accept-Language": "en"}
+
+        async with httpx.AsyncClient(timeout=6.0, headers=headers) as client:
+            # 1. Photon (Komoot/OSM) — very fast global autocomplete for cities, streets, mountains, landmarks
+            try:
+                resp = await client.get(
+                    "https://photon.komoot.io/api/",
+                    params={"q": cleaned, "limit": str(limit), "lang": "en"},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    for feat in data.get("features") or []:
+                        coords = (feat.get("geometry") or {}).get("coordinates") or []
+                        if len(coords) < 2:
+                            continue
+                        lng_f, lat_f = float(coords[0]), float(coords[1])
+                        props = feat.get("properties") or {}
+                        name = str(props.get("name") or props.get("street") or props.get("city") or "").strip()
+                        if not name:
+                            continue
+                        sub_parts = [
+                            str(props.get(k) or "").strip()
+                            for k in ("street", "city", "county", "state", "country")
+                            if props.get(k) and str(props.get(k)).strip().lower() != name.lower()
+                        ]
+                        sublabel = ", ".join(dict.fromkeys(sub_parts))
+                        ext = props.get("extent")
+                        bbox: list[float] | None = None
+                        if isinstance(ext, list) and len(ext) == 4:
+                            try:
+                                # Photon extent is [minLng, maxLat, maxLng, minLat]
+                                w_b, n_b, e_b, s_b = (float(x) for x in ext)
+                                bbox = [min(w_b, e_b), min(s_b, n_b), max(w_b, e_b), max(s_b, n_b)]
+                            except (TypeError, ValueError):
+                                bbox = None
+                        key = f"{name.lower()}|{round(lat_f, 3)}|{round(lng_f, 3)}"
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
+                        results.append(
+                            {
+                                "id": f"photon_{len(results)}_{round(lat_f, 4)}_{round(lng_f, 4)}",
+                                "name": name,
+                                "label": f"{name}, {sublabel}" if sublabel else name,
+                                "sublabel": sublabel,
+                                "kind": str(props.get("osm_value") or props.get("type") or "place"),
+                                "lat": round(lat_f, 6),
+                                "lng": round(lng_f, 6),
+                                "bbox": bbox,
+                            }
+                        )
+            except Exception:
+                pass
+
+            # 2. Nominatim fallback when Photon returned < 2 results (exact street addresses & obscure places)
+            if len(results) < 2:
+                try:
+                    resp = await client.get(
+                        "https://nominatim.openstreetmap.org/search",
+                        params={"q": cleaned, "format": "jsonv2", "limit": str(limit), "addressdetails": "1"},
+                    )
+                    if resp.status_code == 200:
+                        for item in resp.json() or []:
+                            lat_f = float(item["lat"])
+                            lng_f = float(item["lon"])
+                            disp = str(item.get("display_name") or "").strip()
+                            short = str(item.get("name") or disp.split(",")[0]).strip()
+                            sub = ", ".join(p.strip() for p in disp.split(",")[1:4] if p.strip())
+                            bb_raw = item.get("boundingbox")
+                            bbox = None
+                            if isinstance(bb_raw, list) and len(bb_raw) == 4:
+                                try:
+                                    s_b, n_b, w_b, e_b = (float(x) for x in bb_raw)
+                                    bbox = [w_b, s_b, e_b, n_b]
+                                except (TypeError, ValueError):
+                                    bbox = None
+                            key = f"{short.lower()}|{round(lat_f, 3)}|{round(lng_f, 3)}"
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            results.append(
+                                {
+                                    "id": f"nom_{item.get('place_id', len(results))}",
+                                    "name": short,
+                                    "label": disp or short,
+                                    "sublabel": sub,
+                                    "kind": str(item.get("type") or item.get("class") or "place"),
+                                    "lat": round(lat_f, 6),
+                                    "lng": round(lng_f, 6),
+                                    "bbox": bbox,
+                                }
+                            )
+                except Exception:
+                    pass
+
+        return {"query": cleaned, "results": results[:limit]}
 
     @router.get("/geo/search-areas", response_model=GeoAreaSearchResponse)
     async def geo_search_areas(

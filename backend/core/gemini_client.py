@@ -483,6 +483,7 @@ class GeminiGateway:
         self._openrouter_rpm_limiters_by_key: dict[int, SlidingWindowRateLimiter] = {}
         self._circuit_breaker = ModelCircuitBreaker()
         self._model_overload_strikes: dict[str, int] = {}
+        self._model_timeout_strikes: dict[str, int] = {}
         self._routing_plans: dict[tuple[tuple[int, int], ...], KeyRoutingPlan] = {}
         # Round-robin cursor keyed by (provider, model_id) so large multi-key pools (e.g. 16 keys)
         # spread load evenly across Keys #1..#N instead of repeatedly hammering Keys #1..#6.
@@ -539,6 +540,7 @@ class GeminiGateway:
 
     def _clear_model_overload(self, model_id: str) -> None:
         self._model_overload_strikes.pop(model_id, None)
+        self._model_timeout_strikes.pop(model_id, None)
 
     def _advance_rr_cursor(self, provider: str, model_id: str, key_index: int, pool_size: int) -> None:
         """Advance the round-robin start offset for (provider, model_id) past `key_index` (1-based)."""
@@ -1709,9 +1711,24 @@ class GeminiGateway:
                             or _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
                         )
                     else:
-                        # On Gemini, a timeout NEVER bans the model globally across all keys:
-                        # cleanly move to the next slot (another key of the same strong model or next tier).
-                        jump_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                        # Track consecutive persistent timeouts per Gemini model: after 2 consecutive
+                        # full-timeout failures (even after lowering thinking), apply a 90s soft cooldown
+                        # so subsequent calls don't stall for 5+ minutes on a silently hanging backend!
+                        t_strikes = self._model_timeout_strikes.get(model_id, 0) + 1
+                        self._model_timeout_strikes[model_id] = t_strikes
+                        if t_strikes >= 2:
+                            skipped_models_this_call.add(model_id)
+                            self._trip_model_overload(
+                                model_id,
+                                reason="timeout_model_stalled_skip",
+                                base_cooldown_s=90.0,
+                            )
+                            jump_slot = (
+                                _find_next_distinct_model_slot(slot_pos, model_id, allow_reprioritize=True)
+                                or _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                            )
+                        else:
+                            jump_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
                     jump_label = _slot_label(jump_slot[0], jump_slot[1], jump_slot[3]) if jump_slot else None
                     logger.warning(
                         "Persistent timeout (%.1fs) on %s (thinking=%s) -> switching to %s (key quota preserved)",

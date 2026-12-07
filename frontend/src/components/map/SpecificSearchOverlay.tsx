@@ -116,7 +116,7 @@ export function SpecificSearchOverlay({
     if (!selectedArea) return null;
     return (
       <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-xl ocean-glass-subtle border border-emerald-400/30 px-3 py-1.5 text-[11px] text-zinc-100">
+        <div className="pointer-events-auto flex items-center gap-2 rounded-xl raven-glass-subtle border border-emerald-400/30 px-3 py-1.5 text-[11px] text-zinc-100">
           {selectedArea.area_type === "city" ? (
             <MapPin className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
           ) : (
@@ -140,7 +140,7 @@ export function SpecificSearchOverlay({
       className="pointer-events-none absolute left-1/2 top-3 z-30 flex w-[450px] max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5"
     >
       {/* Main toggle: Global Search vs Specific Search */}
-      <div className="pointer-events-auto inline-flex items-center gap-1 rounded-xl ocean-glass p-1 shadow-xl">
+      <div className="pointer-events-auto inline-flex items-center gap-1 rounded-xl raven-glass p-1 shadow-xl">
         <button
           type="button"
           onClick={() => onToggleSpecificMode(false)}
@@ -178,7 +178,7 @@ export function SpecificSearchOverlay({
 
       {/* Embedded search bar shown when "Specific Search" is active */}
       {specificSearchMode && (
-        <div className="pointer-events-auto w-full rounded-2xl ocean-glass border border-sky-400/25 p-2.5 text-zinc-100 shadow-2xl">
+        <div className="pointer-events-auto w-full rounded-2xl raven-glass border border-sky-400/25 p-2.5 text-zinc-100 shadow-2xl">
           <div className="flex items-center gap-2">
             {/* Region / City granularity switch (controls both map hover and search sorting) */}
             <div className="flex items-center rounded-lg border border-white/12 bg-black/55 p-0.5 shrink-0">

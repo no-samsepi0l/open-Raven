@@ -60,7 +60,7 @@ export function FeedAndComparePanel({
   };
 
   return (
-    <aside className="flex h-full flex-col border-l border-white/10 ocean-glass-subtle">
+    <aside className="flex h-full flex-col border-l border-white/10 raven-glass-subtle">
       <div className="grid grid-cols-2 border-b border-white/10 bg-black/70 px-2 pt-2 gap-1.5">
         <button
           type="button"

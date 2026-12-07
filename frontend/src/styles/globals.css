@@ -3,11 +3,11 @@
 
 @layer base {
   :root {
-    --ocean-bg: #000000;
-    --ocean-glass: rgba(12, 13, 17, 0.62);
-    --ocean-glass-strong: rgba(9, 10, 13, 0.78);
-    --ocean-border: rgba(255, 255, 255, 0.11);
-    --ocean-silver: #d4d4d8;
+    --raven-bg: #000000;
+    --raven-glass: rgba(12, 13, 17, 0.62);
+    --raven-glass-strong: rgba(9, 10, 13, 0.78);
+    --raven-border: rgba(255, 255, 255, 0.11);
+    --raven-silver: #d4d4d8;
     font-family: "Inter", system-ui, -apple-system, sans-serif;
     color-scheme: dark;
   }
@@ -34,8 +34,8 @@
   }
 }
 
-/* Frosted black glass panels & silver highlights in OceanIR style */
-.ocean-glass {
+/* Frosted black glass panels & silver highlights in Open-Raven tactical style */
+.raven-glass {
   background: linear-gradient(180deg, rgba(24, 25, 30, 0.62) 0%, rgba(8, 9, 12, 0.72) 100%);
   backdrop-filter: blur(24px) saturate(120%);
   -webkit-backdrop-filter: blur(24px) saturate(120%);
@@ -45,7 +45,7 @@
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
-.ocean-glass-subtle {
+.raven-glass-subtle {
   background: rgba(10, 11, 14, 0.56);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
@@ -79,7 +79,7 @@
   background: transparent !important;
 }
 
-@keyframes ocean-pulse-ring {
+@keyframes raven-pulse-ring {
   0% {
     transform: translate(-50%, -50%) scale(0.75);
     opacity: 0.85;
@@ -94,7 +94,7 @@
   }
 }
 
-@keyframes ocean-reticle-spin {
+@keyframes raven-reticle-spin {
   from {
     transform: translate(-50%, -50%) rotate(0deg);
   }
@@ -103,7 +103,7 @@
   }
 }
 
-@keyframes ocean-scanline {
+@keyframes raven-scanline {
   0% {
     transform: translateY(-100%);
   }
@@ -112,18 +112,18 @@
   }
 }
 
-@keyframes ocean-dash-flow {
+@keyframes raven-dash-flow {
   to {
     stroke-dashoffset: -24;
   }
 }
 
 .raven-target-pulse {
-  animation: ocean-pulse-ring 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation: raven-pulse-ring 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .raven-target-spin {
-  animation: ocean-reticle-spin 22s linear infinite;
+  animation: raven-reticle-spin 22s linear infinite;
 }
 
 .raven-scan-overlay {
@@ -133,12 +133,12 @@
     rgba(228, 228, 231, 0.09) 50%,
     transparent 100%
   );
-  animation: ocean-scanline 4s linear infinite;
+  animation: raven-scanline 4s linear infinite;
 }
 
-.ocean-flow-line {
+.raven-flow-line {
   stroke-dasharray: 6 6;
-  animation: ocean-dash-flow 1.1s linear infinite;
+  animation: raven-dash-flow 1.1s linear infinite;
 }
 
 .maplibregl-ctrl-group {

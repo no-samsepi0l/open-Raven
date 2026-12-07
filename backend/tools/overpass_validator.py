@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 MAX_BBOX_SPAN_DEG = 0.5  # ~55 km max to prevent planet-wide queries
-MAX_AROUND_RADIUS_M = 5000.0
+MAX_AROUND_RADIUS_M = 15000.0  # 15 km max (supports Cycle 2 district queries cleanly)
 REQUIRED_TIMEOUT_S = 15
 MAX_OUT_LIMIT = 25
 
@@ -48,7 +48,7 @@ def validate_overpass_ql(query_ql: str) -> str:
     """
     Strictly validates an Overpass QL query before network execution:
     1. Mandatory `[out:json]` and `[timeout:15]` headers (timeout <= 15s).
-    2. Mandatory bounded `bbox` (<= 0.5° per side) OR bounded `around:` filter (<= 5000 m).
+    2. Mandatory bounded `bbox` (<= 0.5° per side) OR bounded `around:` filter (<= 15000 m).
     3. Explicit `out center 25;` termination (mandatory limit <= 25).
     """
     cleaned = query_ql.strip()

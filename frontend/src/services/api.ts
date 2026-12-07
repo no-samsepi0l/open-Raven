@@ -6,6 +6,7 @@ import type {
   DrilldownPayload,
   FinalVerdict,
   GeoCandidate,
+  GlobalPlaceResult,
   IntersectionOverlay,
   InvestigationStartResponse,
   InvestigationState,
@@ -39,12 +40,63 @@ export interface RollbackCycleResponse {
   error_message: string | null;
 }
 
+function formatApiErrorDetail(raw: unknown, status: number): string {
+  if (typeof raw === "string" && raw.trim()) {
+    return raw.trim();
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    const parts = raw
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const obj = item as { loc?: unknown[]; msg?: unknown; message?: unknown; detail?: unknown };
+          const loc = Array.isArray(obj.loc)
+            ? obj.loc
+                .filter((seg) => seg !== "body")
+                .map((seg) => String(seg))
+                .join(".")
+            : "";
+          const msg =
+            typeof obj.msg === "string"
+              ? obj.msg
+              : typeof obj.message === "string"
+                ? obj.message
+                : typeof obj.detail === "string"
+                  ? obj.detail
+                  : JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    if (parts.length > 0) {
+      return `HTTP ${status} — ${parts.join(" | ")}`;
+    }
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as { message?: unknown; msg?: unknown; error?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.msg === "string" && obj.msg.trim()) return obj.msg.trim();
+    if (typeof obj.error === "string" && obj.error.trim()) return obj.error.trim();
+    try {
+      return `HTTP ${status} — ${JSON.stringify(raw)}`;
+    } catch {
+      return `HTTP ${status}`;
+    }
+  }
+  return `HTTP ${status}`;
+}
+
 async function handleJson<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      const body = (await resp.json()) as { detail?: unknown; message?: unknown };
+      if (body.detail !== undefined && body.detail !== null) {
+        detail = formatApiErrorDetail(body.detail, resp.status);
+      } else if (body.message !== undefined && body.message !== null) {
+        detail = formatApiErrorDetail(body.message, resp.status);
+      }
     } catch {
       // ignore non-json error body
     }
@@ -66,6 +118,17 @@ export async function fetchOpenRouterModels(refresh = false): Promise<ModelsResp
 export async function fetchProvidersStatus(): Promise<ProvidersStatusResponse> {
   const resp = await fetch(resolveApiUrl("/api/providers/status"));
   return handleJson<ProvidersStatusResponse>(resp);
+}
+
+export async function searchGlobalPlaces(
+  query: string,
+  limit = 6,
+  signal?: AbortSignal
+): Promise<GlobalPlaceResult[]> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  const resp = await fetch(resolveApiUrl(`/api/geo/search-global?${params.toString()}`), { signal });
+  const data = await handleJson<{ results: GlobalPlaceResult[] }>(resp);
+  return data.results ?? [];
 }
 
 export async function searchGeoAreas(

@@ -26,6 +26,9 @@ export const MAP_TILE_SOURCES = {
   esriWorldImagery: [
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
   ],
+  terrariumDem: [
+    "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png",
+  ],
 } as const;
 
 export const LOCAL_STORAGE_KEYS = {

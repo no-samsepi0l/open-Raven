@@ -246,7 +246,7 @@ export function CenterWorkflowOverlay({
 
     if (specificSearchMode) {
       return (
-        <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass border border-sky-400/25 p-3.5 text-zinc-100 shadow-2xl">
+        <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl raven-glass border border-sky-400/25 p-3.5 text-zinc-100 shadow-2xl">
           <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-2.5">
             <div className="flex items-center gap-2 min-w-0">
               <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-400/35 bg-sky-500/15 text-sky-200 shrink-0">
@@ -355,7 +355,7 @@ export function CenterWorkflowOverlay({
     }
 
     return (
-      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[430px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[430px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl raven-glass p-5 text-zinc-100">
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
@@ -482,7 +482,7 @@ export function CenterWorkflowOverlay({
       mappedStepIdx >= 0 ? Math.max(highWaterStep, mappedStepIdx) : highWaterStep;
 
     return (
-      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[440px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[440px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl raven-glass p-5 text-zinc-100">
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <div className="flex items-center gap-2.5">
             <div className="relative flex h-8 w-10 items-center justify-center rounded-lg border border-white/15 bg-black/80 px-1.5">
@@ -570,7 +570,7 @@ export function CenterWorkflowOverlay({
   if (status === "failed" || status === "cancelled") {
     const isCancelled = status === "cancelled";
     return (
-      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[450px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+      <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[450px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl raven-glass p-5 text-zinc-100">
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
           <div className="flex items-start gap-2.5 min-w-0">
             <AlertTriangle className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
@@ -679,7 +679,7 @@ export function CenterWorkflowOverlay({
   if (status === "completed" && !isFinalLocked) {
     if (!focusedCandidate && !verdict) {
       return (
-        <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl ocean-glass p-5 text-zinc-100">
+        <div className="pointer-events-auto absolute left-1/2 top-1/2 z-30 w-[420px] max-w-[calc(100%-32px)] -translate-x-1/2 -translate-y-1/2 rounded-2xl raven-glass p-5 text-zinc-100">
           <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-zinc-400">
             Cycle #{currentCycle} returned no candidates
           </div>
@@ -736,10 +736,13 @@ export function CenterWorkflowOverlay({
 
     const triggerContinue = () => {
       if (confirmedSample && confirmedSample.lat !== null && confirmedSample.lng !== null) {
+        const sampleLabel = (confirmedSample.extracted_location || confirmedSample.title || "Confirmed sample")
+          .trim()
+          .slice(0, 190);
         onRunNextCycle({
           mode: "continue_zone",
           target_stage: "street",
-          focus_label: confirmedSample.extracted_location || confirmedSample.title,
+          focus_label: sampleLabel,
           focus_lat: confirmedSample.lat,
           focus_lng: confirmedSample.lng,
           focus_radius_m: 450,
@@ -750,13 +753,29 @@ export function CenterWorkflowOverlay({
         return;
       }
 
-      const lat = focusedCandidate?.lat ?? verdict?.lat ?? 0;
-      const lng = focusedCandidate?.lng ?? verdict?.lng ?? 0;
-      const label = focusedCandidate
+      const lat = Number.isFinite(focusedCandidate?.lat)
+        ? (focusedCandidate!.lat as number)
+        : Number.isFinite(verdict?.lat)
+          ? (verdict!.lat as number)
+          : 0;
+      const lng = Number.isFinite(focusedCandidate?.lng)
+        ? (focusedCandidate!.lng as number)
+        : Number.isFinite(verdict?.lng)
+          ? (verdict!.lng as number)
+          : 0;
+      const rawLabelParts = focusedCandidate
         ? [focusedCandidate.street_hint, focusedCandidate.name, focusedCandidate.city, focusedCandidate.region, focusedCandidate.country]
-            .filter(Boolean)
-            .join(", ")
-        : verdict?.location_label || "Target zone";
+            .filter((p): p is string => Boolean(p && p.trim()))
+            .map((p) => p.trim())
+        : [verdict?.location_label || "Target zone"];
+      const dedupParts: string[] = [];
+      for (const part of rawLabelParts) {
+        if (!dedupParts.some((existing) => existing.toLowerCase().includes(part.toLowerCase()))) {
+          dedupParts.push(part);
+        }
+      }
+      const label = (dedupParts.join(", ") || "Target zone").slice(0, 190);
+      const safeRadius = Number.isFinite(radiusM) ? radiusM : 12000;
 
       onRunNextCycle({
         mode: "continue_zone",
@@ -766,8 +785,8 @@ export function CenterWorkflowOverlay({
         focus_lng: lng,
         focus_radius_m:
           nextStage === "district"
-            ? Math.max(4000, Math.min(120000, radiusM))
-            : Math.max(500, Math.min(6000, radiusM)),
+            ? Math.max(4000, Math.min(180000, safeRadius))
+            : Math.max(500, Math.min(6000, safeRadius)),
         thinking_level: chosenThinking,
         time_budget_seconds: chosenBudget,
         model_config_override: baseOverride,
@@ -786,7 +805,7 @@ export function CenterWorkflowOverlay({
     };
 
     return (
-      <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl ocean-glass p-4 text-zinc-100">
+      <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl raven-glass p-4 text-zinc-100">
         {/* 3-cycle progress bar: 1. Region/City -> 2. District -> 3. Exact Road/Street */}
         <div className="mb-2.5 grid grid-cols-3 gap-1.5">
           {FUNNEL_STAGES.map((st) => {

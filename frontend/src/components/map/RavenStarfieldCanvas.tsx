@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-interface OceanIrStarfieldCanvasProps {
+interface RavenStarfieldCanvasProps {
   lng: number;
   lat: number;
   bearing: number;
@@ -18,7 +18,7 @@ interface Star3D {
   softGlow: boolean;
 }
 
-const OCEAN_IR_SPACE_BG = "#353535";
+const RAVEN_SPACE_BG = "#353535";
 const STAR_COUNT = 3200;
 
 /**
@@ -26,7 +26,7 @@ const STAR_COUNT = 3200;
  * the entire 3D celestial sphere (full 360°, seamless at the ±180° antimeridian).
  */
 function createSeededStars(count: number): Star3D[] {
-  let seed = 0x6f636561; // "ocea"
+  let seed = 0x7261766e; // "ravn"
   const nextRand = () => {
     seed |= 0;
     seed = (seed + 0x6d2b79f5) | 0;
@@ -72,17 +72,16 @@ const CELESTIAL_STARS = createSeededStars(STAR_COUNT);
  * True 3D celestial vault (skybox at infinity) projected in the exact orbital camera frame
  * around the globe (longitude, latitude, `bearing`, and `pitch`).
  * - Because stars lie at infinity BEHIND Earth, rotating Earth's front face to the right
- *   shifts the celestial background behind it to the left (true 3D optics matching
- *   OceanIR / Mapbox Globe), with a constant angular field independent of zoom.
+ *   shifts the celestial background behind it to the left with a constant angular field independent of zoom.
  */
-export function OceanIrStarfieldCanvas({
+export function RavenStarfieldCanvas({
   lng,
   lat,
   bearing,
   pitch,
   zoom,
   isGlobe,
-}: OceanIrStarfieldCanvasProps) {
+}: RavenStarfieldCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
     width: 0,
@@ -102,7 +101,7 @@ export function OceanIrStarfieldCanvas({
     if (width <= 0 || height <= 0) return;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = OCEAN_IR_SPACE_BG;
+    ctx.fillStyle = RAVEN_SPACE_BG;
     ctx.fillRect(0, 0, width, height);
 
     const cam = cameraRef.current;
@@ -114,7 +113,6 @@ export function OceanIrStarfieldCanvas({
 
     if (zoomVisibility <= 0.01) return;
 
-    // Exact orthonormal basis for the orbital camera at (lng, lat) looking toward Earth's center (0,0,0)
     const lam = (cam.lng * Math.PI) / 180;
     const phi = (cam.lat * Math.PI) / 180;
     const bear = (cam.bearing * Math.PI) / 180;
@@ -125,7 +123,6 @@ export function OceanIrStarfieldCanvas({
     const cosLam = Math.cos(lam);
     const sinLam = Math.sin(lam);
 
-    // Look vector toward Earth (-U_cam), East (right at 0° bearing), and North (up at 0° bearing)
     const fx = -cosPhi * sinLam;
     const fy = -sinPhi;
     const fz = -cosPhi * cosLam;
@@ -138,7 +135,6 @@ export function OceanIrStarfieldCanvas({
     const ny = cosPhi;
     const nz = -sinPhi * cosLam;
 
-    // Apply bearing rotation
     const cosB = Math.cos(bear);
     const sinB = Math.sin(bear);
     const rx = ex * cosB - nx * sinB;
@@ -149,7 +145,6 @@ export function OceanIrStarfieldCanvas({
     const uy0 = ey * sinB + ny * cosB;
     const uz0 = ez * sinB + nz * cosB;
 
-    // Apply pitch tilt toward the horizon
     const cosP = Math.cos(pit);
     const sinP = Math.sin(pit);
     const lx = fx * cosP + ux0 * sinP;
@@ -162,7 +157,6 @@ export function OceanIrStarfieldCanvas({
 
     const cx = width * 0.5;
     const cy = height * 0.5;
-    // Constant angular field: stars at infinity do not scale up when zooming into Earth
     const focal = Math.hypot(width, height) * 0.62;
 
     for (let i = 0; i < CELESTIAL_STARS.length; i++) {

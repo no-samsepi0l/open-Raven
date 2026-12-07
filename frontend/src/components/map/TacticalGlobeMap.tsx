@@ -8,6 +8,7 @@ import type {
   FinalVerdict,
   GeoCandidate,
   GeoZone,
+  GlobalPlaceResult,
   IntersectionOverlay,
   InvestigationStatus,
   ModelConfigOverride,
@@ -20,7 +21,7 @@ import type {
 } from "../../types/geoint";
 import { CenterWorkflowOverlay } from "./CenterWorkflowOverlay";
 import { MapHudOverlay } from "./MapHudOverlay";
-import { OceanIrStarfieldCanvas } from "./OceanIrStarfieldCanvas";
+import { RavenStarfieldCanvas } from "./RavenStarfieldCanvas";
 import { SpecificSearchOverlay } from "./SpecificSearchOverlay";
 import {
   buildAreaFeatureCollection,
@@ -29,7 +30,7 @@ import {
   pointInGeoJsonGeometry,
   type MapBaseMode,
 } from "./mapStyles";
-import { createOceanIrAtmosphereLayer, type OceanIrAtmosphereLayer } from "./oceanIrAtmosphereLayer";
+import { createRavenAtmosphereLayer, type RavenAtmosphereLayer } from "./ravenAtmosphereLayer";
 
 interface TacticalGlobeMapProps {
   hasPendingFile: boolean;
@@ -99,8 +100,24 @@ function createFinalLockReticle(verdict: FinalVerdict): HTMLDivElement {
     <div class="raven-target-pulse absolute left-0 top-0 h-16 w-16 rounded-full border border-white/55"></div>
     <div class="raven-target-spin absolute left-0 top-0 h-11 w-11 rounded-full border border-dashed border-zinc-300/80"></div>
     <div class="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 h-3 w-3 rounded-full bg-emerald-400 shadow-[0_0_14px_rgba(16,185,129,0.9)] ring-4 ring-white/20"></div>
-    <div class="absolute left-0 top-8 -translate-x-1/2 whitespace-nowrap rounded-lg ocean-glass px-2.5 py-1 font-mono text-[10px] text-zinc-100">
+    <div class="absolute left-0 top-8 -translate-x-1/2 whitespace-nowrap rounded-lg raven-glass px-2.5 py-1 font-mono text-[10px] text-zinc-100">
       LOCKED · ${verdict.lat.toFixed(5)}, ${verdict.lng.toFixed(5)}
+    </div>
+  `;
+  return wrapper;
+}
+
+function createExplorePinMarker(label: string, lat: number, lng: number): HTMLDivElement {
+  const wrapper = document.createElement("div");
+  wrapper.className = "relative pointer-events-none select-none";
+  wrapper.style.width = "0px";
+  wrapper.style.height = "0px";
+  const safeLabel = label.replace(/[<>&"]/g, "");
+  wrapper.innerHTML = `
+    <div class="raven-target-pulse absolute left-0 top-0 h-11 w-11 rounded-full border border-white/45"></div>
+    <div class="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 h-2.5 w-2.5 rounded-full bg-white shadow-[0_0_12px_rgba(255,255,255,0.9)] ring-4 ring-white/20"></div>
+    <div class="absolute left-0 top-6 -translate-x-1/2 whitespace-nowrap rounded-lg raven-glass px-2 py-0.5 font-mono text-[10px] text-zinc-100 max-w-[220px] truncate">
+      ${safeLabel} · ${lat.toFixed(4)}, ${lng.toFixed(4)}
     </div>
   `;
   return wrapper;
@@ -149,9 +166,10 @@ export function TacticalGlobeMap({
 }: TacticalGlobeMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
-  const atmosphereLayerRef = useRef<OceanIrAtmosphereLayer | null>(null);
+  const atmosphereLayerRef = useRef<RavenAtmosphereLayer | null>(null);
   const markersRef = useRef<maplibregl.Marker[]>([]);
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const exploreMarkerRef = useRef<maplibregl.Marker | null>(null);
   const userInteractedRef = useRef<boolean>(false);
   const lastZoomedCycleRef = useRef<string | null>(null);
   const areaSpatialCacheRef = useRef<Map<string, PredefinedSearchArea[]>>(new Map());
@@ -160,7 +178,9 @@ export function TacticalGlobeMap({
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
+  const [showRelief, setShowRelief] = useState(true);
   const [showVennZones, setShowVennZones] = useState(true);
+  const [explorePin, setExplorePin] = useState<{ label: string; lat: number; lng: number } | null>(null);
   const [hoverScope, setHoverScope] = useState<SearchAreaType>("region");
   const [hoveredArea, setHoveredArea] = useState<PredefinedSearchArea | null>(null);
   const [searchPreviewArea, setSearchPreviewArea] = useState<PredefinedSearchArea | null>(null);
@@ -258,7 +278,7 @@ export function TacticalGlobeMap({
     return m;
   }, [verifications]);
 
-  // 1. Initialize the OceanIR 3D Globe (silver & black monochrome without orange accents)
+  // 1. Initialize the Open-Raven 3D Globe (monochrome dark relief + silver tactical accents)
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return;
     let cancelled = false;
@@ -274,16 +294,16 @@ export function TacticalGlobeMap({
         zoom: 1.55,
         pitch: 8,
         bearing: 0,
-        maxPitch: 70,
+        maxPitch: 75,
         canvasContextAttributes: { antialias: true, alpha: true },
         attributionControl: { compact: true },
       });
 
       map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
 
-      const mountOceanIrAtmosphere = () => {
-        if (map.getLayer("oceanir-globe-lighting")) return;
-        const atmosphereLayer = createOceanIrAtmosphereLayer();
+      const mountRavenAtmosphere = () => {
+        if (map.getLayer("raven-globe-lighting")) return;
+        const atmosphereLayer = createRavenAtmosphereLayer();
         atmosphereLayerRef.current = atmosphereLayer;
         const styleLayers = map.getStyle()?.layers ?? [];
         const firstSymbolId = styleLayers.find((l) => l.type === "symbol")?.id;
@@ -311,12 +331,12 @@ export function TacticalGlobeMap({
 
       map.on("style.load", () => {
         map.setProjection({ type: "globe" });
-        mountOceanIrAtmosphere();
+        mountRavenAtmosphere();
       });
 
       map.on("load", () => {
         map.setProjection({ type: "globe" });
-        mountOceanIrAtmosphere();
+        mountRavenAtmosphere();
         setMapReady(true);
       });
 
@@ -333,6 +353,7 @@ export function TacticalGlobeMap({
       ro?.disconnect();
       markersRef.current.forEach((m) => m.remove());
       targetMarkerRef.current?.remove();
+      exploreMarkerRef.current?.remove();
       atmosphereLayerRef.current = null;
       mapRef.current?.remove();
       mapRef.current = null;
@@ -652,7 +673,7 @@ export function TacticalGlobeMap({
     predefinedArea,
   ]);
 
-  // 3. Toggle OceanIR <-> Esri Satellite
+  // 3. Toggle Tactical Dark <-> Esri Satellite + Dark Mountain Relief (Hillshade & 3D Terrain)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -660,14 +681,90 @@ export function TacticalGlobeMap({
     if (map.getLayer("esri-dark-base-layer")) {
       map.setLayoutProperty("esri-dark-base-layer", "visibility", isSat ? "none" : "visible");
     }
+    if (map.getLayer("raven-mountain-hillshade")) {
+      map.setLayoutProperty("raven-mountain-hillshade", "visibility", showRelief && !isSat ? "visible" : "none");
+    }
     if (map.getLayer("3d-buildings")) {
       map.setLayoutProperty("3d-buildings", "visibility", isSat ? "none" : "visible");
     }
     if (map.getLayer("esri-satellite-layer")) {
       map.setLayoutProperty("esri-satellite-layer", "visibility", isSat ? "visible" : "none");
     }
+    try {
+      if (showRelief && map.getSource("raven-terrain-dem")) {
+        map.setTerrain({ source: "raven-terrain-dem", exaggeration: 1.45 });
+      } else {
+        map.setTerrain(null);
+      }
+    } catch {
+      // ignore transient terrain switch error while tiles settle
+    }
     atmosphereLayerRef.current?.setSatelliteMode(isSat);
-  }, [baseMode, mapReady]);
+  }, [baseMode, showRelief, mapReady]);
+
+  // 3b. Global Globe Search: fly to any place or coordinates + drop a temporary exploration pin
+  const handleSelectGlobalPlace = useCallback((place: GlobalPlaceResult) => {
+    const map = mapRef.current;
+    if (!map) return;
+    userInteractedRef.current = true;
+    setExplorePin({ label: place.name, lat: place.lat, lng: place.lng });
+
+    exploreMarkerRef.current?.remove();
+    exploreMarkerRef.current = new maplibregl.Marker({
+      element: createExplorePinMarker(place.name, place.lat, place.lng),
+      anchor: "center",
+    })
+      .setLngLat([place.lng, place.lat])
+      .addTo(map);
+
+    if (place.bbox && place.bbox.length === 4) {
+      const [minLng, minLat, maxLng, maxLat] = place.bbox;
+      const spanLng = Math.abs(maxLng - minLng);
+      const spanLat = Math.abs(maxLat - minLat);
+      if (spanLng > 0.004 && spanLng < 140 && spanLat > 0.004 && spanLat < 110) {
+        map.fitBounds(
+          [
+            [minLng, minLat],
+            [maxLng, maxLat],
+          ],
+          {
+            padding: { top: 120, bottom: 120, left: 80, right: 80 },
+            maxZoom: 13.5,
+            duration: 1650,
+            essential: true,
+          }
+        );
+        return;
+      }
+    }
+
+    const targetZoom =
+      place.kind === "coordinates"
+        ? 14.5
+        : place.kind === "country"
+          ? 4.6
+          : place.kind === "state" || place.kind === "county"
+            ? 7.2
+            : place.kind === "city" || place.kind === "town"
+              ? 11.2
+              : 13.6;
+
+    map.flyTo({
+      center: [place.lng, place.lat],
+      zoom: targetZoom,
+      pitch: targetZoom >= 10 ? 45 : 22,
+      duration: 1850,
+      curve: 1.45,
+      easing: easeInOutCubic,
+      essential: true,
+    });
+  }, []);
+
+  const handleClearExplorePin = useCallback(() => {
+    exploreMarkerRef.current?.remove();
+    exploreMarkerRef.current = null;
+    setExplorePin(null);
+  }, []);
 
   // 4. Toggle 3D Globe <-> 2D Flat Map
   useEffect(() => {
@@ -830,7 +927,7 @@ export function TacticalGlobeMap({
 
   return (
     <section className="raven-space-backdrop relative flex-1 min-w-0 h-full overflow-hidden">
-      <OceanIrStarfieldCanvas
+      <RavenStarfieldCanvas
         lng={cameraHud.lng}
         lat={cameraHud.lat}
         bearing={cameraHud.bearing}
@@ -846,7 +943,7 @@ export function TacticalGlobeMap({
         cursorScreenPos &&
         (hoveredArea || hoverPendingLabel) && (
           <div
-            className="pointer-events-none absolute z-30 flex items-center gap-2 rounded-xl ocean-glass border border-sky-400/45 px-2.5 py-1.5 text-[11px] text-zinc-100 shadow-2xl"
+            className="pointer-events-none absolute z-30 flex items-center gap-2 rounded-xl raven-glass border border-sky-400/45 px-2.5 py-1.5 text-[11px] text-zinc-100 shadow-2xl"
             style={{
               left: Math.max(12, cursorScreenPos.x + 16),
               top: Math.max(12, cursorScreenPos.y - 16),
@@ -927,14 +1024,19 @@ export function TacticalGlobeMap({
       <MapHudOverlay
         baseMode={baseMode}
         isGlobe={isGlobe}
+        showRelief={showRelief}
         isFinalLocked={isFinalLocked}
         cameraHud={cameraHud}
         verdict={verdict}
         intersectionOverlay={intersectionOverlay}
         showVennZones={showVennZones}
+        explorePin={explorePin}
         onToggleVennZones={() => setShowVennZones((v) => !v)}
         onToggleBaseMode={setBaseMode}
+        onToggleRelief={() => setShowRelief((r) => !r)}
         onToggleProjection={() => setIsGlobe((g) => !g)}
+        onSelectGlobalPlace={handleSelectGlobalPlace}
+        onClearExplorePin={handleClearExplorePin}
         onReplayCinematicZoom={() => verdict && triggerFinalCinematicZoom(verdict, true)}
       />
     </section>

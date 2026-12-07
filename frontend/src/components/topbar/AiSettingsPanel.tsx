@@ -171,7 +171,7 @@ export function AiSettingsPanel({
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full z-50 mt-2 w-[410px] max-h-[82vh] overflow-y-auto rounded-2xl ocean-glass p-4">
+        <div className="absolute right-0 top-full z-50 mt-2 w-[410px] max-h-[82vh] overflow-y-auto rounded-2xl raven-glass p-4">
           <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
             <div>
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-100">

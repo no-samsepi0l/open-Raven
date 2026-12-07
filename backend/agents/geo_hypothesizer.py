@@ -2492,7 +2492,13 @@ class GeoHypothesizerAgent(BaseAgent):
                     )
 
         # 2. Automatic generation of AI-triaged reverse image search samples (shown to the user)
-        if not ctx.state.reverse_image_samples and not ctx.is_time_budget_low(reserve_s=18.0):
+        # Only run automatically when a genuine landmark, business sign, or SerpApi visual-Lens key is available
+        # (skip generic suburban houses / plain roads where text-to-image DuckDuckGo search wastes 22s with ~0% recall).
+        cfg = get_settings()
+        has_landmark_clue = any(c.category == "landmark" for c in forensic.clues)
+        has_business_clue = any(c.category == "business_sign" for c in forensic.clues)
+        should_auto_reverse = bool(cfg.serpapi_api_key) or has_landmark_clue or has_business_clue
+        if should_auto_reverse and not ctx.state.reverse_image_samples and not ctx.is_time_budget_low(reserve_s=18.0):
             rev_queries = [
                 h.replace("[reverse_query]", "").strip()
                 for h in forensic.initial_region_hints
@@ -2502,7 +2508,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 (
                     c
                     for c in sorted(forensic.clues, key=lambda x: x.confidence, reverse=True)
-                    if c.category in ("landmark", "architecture") and c.bbox is not None
+                    if c.category in ("landmark", "business_sign", "architecture") and c.bbox is not None
                 ),
                 None,
             )
@@ -2517,16 +2523,18 @@ class GeoHypothesizerAgent(BaseAgent):
                 primary_vq = f"{best_arch_clue.label} {region_lbl}".strip()
 
             if primary_vq:
-                cfg = get_settings()
                 crop_box = best_arch_clue.bbox.as_list() if best_arch_clue and best_arch_clue.bbox else None
                 try:
-                    rev_outcome, rev_ms = await reverse_image_search_and_verify(
-                        visual_query=primary_vq,
-                        secondary_query=secondary_vq,
-                        ctx=ctx,
-                        crop_bbox_0_1000=crop_box,
-                        serpapi_api_key=cfg.serpapi_api_key,
-                        user_agent=ctx.http_user_agent,
+                    rev_outcome, rev_ms = await asyncio.wait_for(
+                        reverse_image_search_and_verify(
+                            visual_query=primary_vq,
+                            secondary_query=secondary_vq,
+                            ctx=ctx,
+                            crop_bbox_0_1000=crop_box,
+                            serpapi_api_key=cfg.serpapi_api_key,
+                            user_agent=ctx.http_user_agent,
+                        ),
+                        timeout=15.0,
                     )
                     ws_rev = WebSearchRecord(
                         id=f"rev_{uuid.uuid4().hex[:8]}",

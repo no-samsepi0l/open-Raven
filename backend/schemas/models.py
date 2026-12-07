@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ThinkingLevel = Literal["low", "medium", "high", "xhigh"]
 ModelTier = Literal["free", "paid", "custom"]
@@ -57,6 +58,46 @@ class ModelConfigOverride(BaseModel):
         description="Optional pool of OpenRouter API keys (never persisted in state or exports).",
     )
 
+    @field_validator("reasoning_model", "fast_model", "fallback_model", mode="before")
+    @classmethod
+    def _clean_model_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned[:128] if cleaned else None
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _clean_optional_thinking(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned if cleaned in ("low", "medium", "high", "xhigh") else None
+
+    @field_validator("max_cycles", mode="before")
+    @classmethod
+    def _clamp_max_cycles(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return None
+        return max(1, min(3, n))
+
+    @field_validator("time_budget_seconds", mode="before")
+    @classmethod
+    def _clamp_time_budget(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f) or f <= 0:
+            return None
+        return max(15, min(900, int(round(f))))
+
 
 class ResolvedModelConfig(BaseModel):
     """Effective resolved configuration for a given investigation (without any API secrets)."""
@@ -83,10 +124,10 @@ class DrilldownRequest(BaseModel):
         default="district",
         description="Target stage: 'city', 'district', or 'street' (exact street/address).",
     )
-    focus_label: str | None = Field(default=None, max_length=200)
+    focus_label: str | None = Field(default=None, max_length=400)
     focus_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     focus_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
-    focus_radius_m: float = Field(default=2500.0, ge=50.0, le=250000.0)
+    focus_radius_m: float = Field(default=2500.0, ge=50.0, le=500000.0)
     exclude_current_candidates: bool = Field(
         default=False,
         description="If True, adds candidates from the last cycle to the exclusion blacklist.",
@@ -94,6 +135,77 @@ class DrilldownRequest(BaseModel):
     thinking_level: ThinkingLevel = "high"
     time_budget_seconds: int | None = Field(default=None, ge=15, le=900)
     model_config_override: ModelConfigOverride | None = None
+
+    @field_validator("focus_label", mode="before")
+    @classmethod
+    def _clean_focus_label(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(str(value).split()).strip()
+        if not cleaned:
+            return None
+        return cleaned[:400]
+
+    @field_validator("focus_lat", mode="before")
+    @classmethod
+    def _clean_focus_lat(cls, value: Any) -> float | None:
+        if value is None or value == "":
+            return None
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f):
+            return None
+        return max(-90.0, min(90.0, f))
+
+    @field_validator("focus_lng", mode="before")
+    @classmethod
+    def _clean_focus_lng(cls, value: Any) -> float | None:
+        if value is None or value == "":
+            return None
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f):
+            return None
+        # Wrap antimeridian-overflow longitudes cleanly into [-180, 180]
+        return ((f + 180.0) % 360.0) - 180.0 if abs(f) > 180.0 else f
+
+    @field_validator("focus_radius_m", mode="before")
+    @classmethod
+    def _clean_focus_radius(cls, value: Any) -> float:
+        if value is None or value == "":
+            return 2500.0
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return 2500.0
+        if not math.isfinite(f):
+            return 2500.0
+        return max(50.0, min(500000.0, f))
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _clean_thinking_level(cls, value: Any) -> str:
+        if value is None:
+            return "medium"
+        cleaned = str(value).strip().lower()
+        return cleaned if cleaned in ("low", "medium", "high", "xhigh") else "medium"
+
+    @field_validator("time_budget_seconds", mode="before")
+    @classmethod
+    def _clean_time_budget(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f) or f <= 0:
+            return None
+        return max(15, min(900, int(round(f))))
 
 
 class FinalizeRequest(BaseModel):

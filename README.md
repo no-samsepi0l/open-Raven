@@ -45,7 +45,7 @@
 | **Venn Spatial Intersection** | In Cycle 2, draws one geographic zone per independent visual clue and computes their exact curved overlaps to isolate the highest-agreement core on the globe (partial overlaps in green, maximum core in red). |
 | **PyTorch Street Hunter (Cycle 3)** | Uniform, OSM-guided street-level sweep across *Panoramax / KartaView / Mapillary / Wikimedia* using **0 LLM API calls**: **MegaLoc** global ranking + **XFeat/LighterGlue** Top-20 pixel verification + **ALIKED/LightGlue** precision arbiter + aerial orthophoto fallback. |
 | **Ground & Aerial Verification** | Multi-source *Street Scout* (`50 m → 350 m` + sequence walk refinement), 4-view rectilinear gnomonic 360° unwarping, OpenStreetMap road geometry stitching, 3D mountain horizon profiling, and centered *Esri Zoom 18/19* orthophoto verification. |
-| **OceanIR 3D Tactical UI** | **MapLibre GL JS v5** 3D globe, anthracite WebGL starfield, real-time **SSE** agent feed, cycle rollback, false-positive exclusion memory, live agent graph modal, and Markdown / JSON report export. |
+| **3D Tactical Globe UI** | **MapLibre GL JS v5** 3D globe with dark mountain relief, anthracite WebGL starfield, global globe search, interactive photo cropper, real-time **SSE** agent feed, cycle rollback, false-positive exclusion memory, live agent graph modal, and Markdown / JSON report export. |
 
 ---
 
@@ -55,7 +55,7 @@
 flowchart TB
     subgraph FE["3D Tactical Frontend (React 19 + TypeScript + MapLibre GL v5)"]
         UI_DOSSIER["Dossier Panel\n(Multi-Photo + EXIF + Clues)"]
-        UI_GLOBE["OceanIR 3D Globe\n(Venn · Candidates · Specific Search)"]
+        UI_GLOBE["Open-Raven 3D Globe\n(Dark Relief · Global Search · Venn · Candidates)"]
         UI_FEED["Live SSE Feed & Comparator\n(Street-Level + Mini-Map + Agent Graph)"]
     end
 

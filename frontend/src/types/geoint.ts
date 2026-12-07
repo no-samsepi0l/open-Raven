@@ -58,6 +58,17 @@ export interface DrilldownPayload {
   model_config_override?: ModelConfigOverride;
 }
 
+export interface GlobalPlaceResult {
+  id: string;
+  name: string;
+  label: string;
+  sublabel: string;
+  kind: string;
+  lat: number;
+  lng: number;
+  bbox: [number, number, number, number] | null;
+}
+
 export interface ModelsResponse {
   models: ModelInfo[];
   defaults: ResolvedModelConfig;

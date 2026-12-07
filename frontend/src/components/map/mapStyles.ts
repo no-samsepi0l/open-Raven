@@ -5,10 +5,10 @@ export type MapBaseMode = "dark" | "satellite";
 
 /**
  * Transparent MapLibre sky (`alpha: 0` + `atmosphere-blend: 0`) so that:
- * 1. The `#353535` starfield canvas (OceanIR) shines crisply behind the globe.
- * 2. MapLibre's native blue Rayleigh atmosphere is disabled in favor of our monochrome OceanIR shader.
+ * 1. The `#353535` starfield canvas shines crisply behind the globe.
+ * 2. MapLibre's native blue Rayleigh atmosphere is disabled in favor of our monochrome Raven shader.
  */
-const OCEAN_IR_TRANSPARENT_SKY: StyleSpecification["sky"] = {
+const RAVEN_TRANSPARENT_SKY: StyleSpecification["sky"] = {
   "sky-color": "rgba(0, 0, 0, 0)",
   "horizon-color": "rgba(0, 0, 0, 0)",
   "fog-color": "rgba(0, 0, 0, 0)",
@@ -19,10 +19,10 @@ const OCEAN_IR_TRANSPARENT_SKY: StyleSpecification["sky"] = {
 };
 
 /**
- * Top-left directional lighting (315° NW) aligned with the OceanIR globe shader
- * to consistently illuminate extruded 3D buildings at high zoom levels.
+ * Top-left directional lighting (315° NW) aligned with the Raven globe shader
+ * to consistently illuminate extruded 3D buildings and dark mountain relief.
  */
-const OCEAN_IR_DIRECTIONAL_LIGHT: StyleSpecification["light"] = {
+const RAVEN_DIRECTIONAL_LIGHT: StyleSpecification["light"] = {
   anchor: "viewport",
   color: "#e4e4e7",
   intensity: 0.48,
@@ -39,7 +39,7 @@ const HIDDEN_CLUTTER_LAYERS = new Set([
   "highway_name_motorway",
 ]);
 
-function buildOceanIrMacroLabelsGeoJson(): GeoJSON.FeatureCollection {
+function buildRavenMacroLabelsGeoJson(): GeoJSON.FeatureCollection {
   const continents: Array<{ name: string; coords: [number, number] }> = [
     { name: "EUROPE", coords: [16.5, 49.5] },
     { name: "AFRICA", coords: [19.5, 5.5] },
@@ -440,9 +440,9 @@ function buildOverlayLayers(labelFont?: string[]): LayerSpecification[] {
 function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): LayerSpecification[] {
   return [
     {
-      id: "oceanir-continent-labels",
+      id: "raven-continent-labels",
       type: "symbol",
-      source: "oceanir-macro-labels",
+      source: "raven-macro-labels",
       filter: ["==", ["get", "kind"], "continent"],
       minzoom: 0.7,
       maxzoom: 4.4,
@@ -462,9 +462,9 @@ function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): Lay
       },
     },
     {
-      id: "oceanir-ocean-labels",
+      id: "raven-ocean-labels",
       type: "symbol",
-      source: "oceanir-macro-labels",
+      source: "raven-macro-labels",
       filter: ["==", ["get", "kind"], "ocean"],
       minzoom: 0.7,
       maxzoom: 4.6,
@@ -488,11 +488,11 @@ function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): Lay
 }
 
 /**
- * Exact OceanIR monochrome palette:
- * - Matte continents #1e1e1e, deep oceans #090909, crisp solid borders #686868,
+ * Open-Raven monochrome tactical palette:
+ * - Matte continents #1e1e1e, deep water #090909, crisp solid borders #686868,
  * - Silver-gray country labels #a3a3a3, ZERO orange lines or stray maritime borders.
  */
-function restyleLayerToOceanIrSilver(layer: LayerSpecification): LayerSpecification | null {
+function restyleLayerToRavenSilver(layer: LayerSpecification): LayerSpecification | null {
   const id = layer.id;
   if (
     HIDDEN_CLUTTER_LAYERS.has(id) ||
@@ -671,13 +671,45 @@ function build3DBuildingsLayer(): LayerSpecification {
   };
 }
 
+function buildDarkMountainHillshadeLayer(): LayerSpecification {
+  return {
+    id: "raven-mountain-hillshade",
+    type: "hillshade",
+    source: "raven-hillshade-dem",
+    layout: { visibility: "visible" },
+    paint: {
+      "hillshade-shadow-color": "#000000",
+      "hillshade-highlight-color": "#525866",
+      "hillshade-accent-color": "#111318",
+      "hillshade-exaggeration": 0.82,
+      "hillshade-illumination-direction": 315,
+      "hillshade-illumination-anchor": "viewport",
+    },
+  };
+}
+
 export function buildFallbackDarkMapStyle(): StyleSpecification {
   return {
     version: 8,
     projection: { type: "globe" },
-    sky: OCEAN_IR_TRANSPARENT_SKY,
-    light: OCEAN_IR_DIRECTIONAL_LIGHT,
+    sky: RAVEN_TRANSPARENT_SKY,
+    light: RAVEN_DIRECTIONAL_LIGHT,
     sources: {
+      "raven-hillshade-dem": {
+        type: "raster-dem",
+        tiles: [...MAP_TILE_SOURCES.terrariumDem],
+        encoding: "terrarium",
+        tileSize: 256,
+        maxzoom: 14,
+        attribution: "© Mapzen / AWS Terrarium",
+      },
+      "raven-terrain-dem": {
+        type: "raster-dem",
+        tiles: [...MAP_TILE_SOURCES.terrariumDem],
+        encoding: "terrarium",
+        tileSize: 256,
+        maxzoom: 14,
+      },
       "esri-dark-base": {
         type: "raster",
         tiles: [...MAP_TILE_SOURCES.esriDarkGrayBase],
@@ -727,6 +759,7 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
           "raster-saturation": -1.0,
         },
       },
+      buildDarkMountainHillshadeLayer(),
       {
         id: "esri-satellite-layer",
         type: "raster",
@@ -769,14 +802,21 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
     const { regular, italic } = extractStyleFonts(baseStyle.layers || []);
 
     const tunedLayers: LayerSpecification[] = (baseStyle.layers || [])
-      .map(restyleLayerToOceanIrSilver)
+      .map(restyleLayerToRavenSilver)
       .filter((l): l is LayerSpecification => l !== null);
 
-    // Strictly separate ground geometry (background, water, roads, bridges, 2D footprints, boundaries)
-    // from labels (`symbol`): this keeps `3d-buildings` and `esri-satellite-layer` ALWAYS above
-    // all roads and 2D footprints (no road or 2D polygon ever clips through 3D walls).
-    const groundLayers = tunedLayers.filter((l) => l.type !== "symbol");
-    const symbolLayers = tunedLayers.filter((l) => l.type === "symbol");
+    // Strictly separate ground geometry (background, land, mountain hillshade, water, roads, bridges, boundaries)
+    // from labels (`symbol`): mountain hillshade is injected right BEFORE the first water layer so mountain
+    // ranges sculpt crisply in obsidian/graphite relief while oceans & lakes stay pitch black #090909!
+    const groundLayers: LayerSpecification[] = tunedLayers.filter((l) => l.type !== "symbol");
+    const symbolLayers: LayerSpecification[] = tunedLayers.filter((l) => l.type === "symbol");
+    const hillshadeLayer = buildDarkMountainHillshadeLayer();
+    const firstWaterIdx = groundLayers.findIndex((l) => l.id === "water" || l.id.startsWith("water"));
+    if (firstWaterIdx >= 0) {
+      groundLayers.splice(firstWaterIdx, 0, hillshadeLayer);
+    } else {
+      groundLayers.splice(Math.min(1, groundLayers.length), 0, hillshadeLayer);
+    }
 
     const buildings3D = build3DBuildingsLayer();
     const satelliteLayer: LayerSpecification = {
@@ -800,10 +840,25 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
     return {
       ...baseStyle,
       projection: { type: "globe" },
-      sky: OCEAN_IR_TRANSPARENT_SKY,
-      light: OCEAN_IR_DIRECTIONAL_LIGHT,
+      sky: RAVEN_TRANSPARENT_SKY,
+      light: RAVEN_DIRECTIONAL_LIGHT,
       sources: {
         ...baseStyle.sources,
+        "raven-hillshade-dem": {
+          type: "raster-dem",
+          tiles: [...MAP_TILE_SOURCES.terrariumDem],
+          encoding: "terrarium",
+          tileSize: 256,
+          maxzoom: 14,
+          attribution: "© Mapzen / AWS Terrarium",
+        },
+        "raven-terrain-dem": {
+          type: "raster-dem",
+          tiles: [...MAP_TILE_SOURCES.terrariumDem],
+          encoding: "terrarium",
+          tileSize: 256,
+          maxzoom: 14,
+        },
         "esri-satellite": {
           type: "raster",
           tiles: [...MAP_TILE_SOURCES.esriWorldImagery],
@@ -811,9 +866,9 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
           attribution: "© Esri World Imagery",
           maxzoom: 19,
         },
-        "oceanir-macro-labels": {
+        "raven-macro-labels": {
           type: "geojson",
-          data: buildOceanIrMacroLabelsGeoJson(),
+          data: buildRavenMacroLabelsGeoJson(),
         },
         graticule: {
           type: "geojson",

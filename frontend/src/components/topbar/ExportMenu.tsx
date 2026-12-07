@@ -29,7 +29,7 @@ export function ExportMenu({ investigationId }: { investigationId: string | null
       </button>
 
       {open && investigationId && (
-        <div className="absolute right-0 top-full z-50 mt-1.5 w-48 rounded-xl ocean-glass p-1">
+        <div className="absolute right-0 top-full z-50 mt-1.5 w-48 rounded-xl raven-glass p-1">
           <a
             href={getExportUrl(investigationId, "markdown")}
             download={`open-raven-${investigationId}.md`}
