@@ -45,7 +45,7 @@ UrbanScale = Literal[
 GeoZoneLevel = Literal["world", "continent", "country", "region", "city", "district", "street"]
 InvestigationStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 PhotoProximityRelation = Literal["exact_spot", "within_500m"]
-SearchAreaType = Literal["region", "city"]
+SearchAreaType = Literal["region", "city", "circle"]
 ArbiterVerdictKind = Literal["SUPPORT", "REFUTE", "REFINE"]
 
 
@@ -138,7 +138,7 @@ class AdditionalPhotoItem(BaseModel):
 
 
 class PredefinedSearchArea(BaseModel):
-    """Predefined geographic area (Region or City) selected before starting a specific search."""
+    """Predefined geographic area (Region, City, or Tactical Circle <= 25 km) selected for Specific Search."""
 
     id: str | None = None
     label: str = Field(min_length=1, max_length=240)
@@ -149,9 +149,15 @@ class PredefinedSearchArea(BaseModel):
     city: str | None = None
     lat: float = Field(ge=-90.0, le=90.0)
     lng: float = Field(ge=-180.0, le=180.0)
-    radius_m: float = Field(default=25000.0, ge=500.0, le=2_000_000.0)
+    radius_m: float = Field(default=25000.0, ge=150.0, le=2_000_000.0)
     bbox: list[float] | None = None
     geojson: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _enforce_tactical_circle_cap(self) -> "PredefinedSearchArea":
+        if self.area_type == "circle" and self.radius_m > 25_000.0:
+            self.radius_m = 25_000.0
+        return self
 
 
 class ClueFootprintZone(BaseModel):
@@ -506,17 +512,20 @@ class CycleCritique(BaseModel):
 
 
 class ReverseImageSample(BaseModel):
-    """Visual sample from reverse image search, ranked by AI score and confirmable by the user."""
+    """Visual sample from on-demand Google Lens / Google Web Detection search, confirmable by the user."""
 
     id: str
     cycle: int = 1
     source: str
+    match_type: Literal["exact_match", "visual_match", "knowledge_graph", "web_entity"] = "visual_match"
+    source_domain: str | None = None
     title: str
     page_url: str
     image_url: str
     proxy_url: str | None = None
     crop_proxy_url: str | None = None
     extracted_location: str | None = None
+    snippet: str | None = None
     lat: float | None = None
     lng: float | None = None
     similarity_score: int = Field(default=0, ge=0, le=100)

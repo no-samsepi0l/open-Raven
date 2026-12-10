@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Literal
 
 from google.genai import types
@@ -45,12 +46,130 @@ _PASS2_CATEGORY_PRIORITY: dict[str, int] = {
     "street_furniture": 4,
     "bollard": 5,
     "utility_pole": 6,
-    "architecture": 7,
-    "language_script": 8,
-    "transit": 9,
+    "road_marking": 7,
+    "drainage_curb": 8,
+    "building_fixture": 9,
+    "architecture": 10,
+    "language_script": 11,
+    "transit": 12,
 }
 
 _PASS2_CROP_CATEGORIES: frozenset[str] = frozenset(_PASS2_CATEGORY_PRIORITY.keys()) | _TEXT_CLUE_CATEGORIES
+
+# Deterministic high-precision filters to drop zero-GEOINT filler / UI artifacts and neutralize misleading global decoys
+_UI_ARTIFACT_RE = re.compile(
+    r"\b("
+    r"google street view|street\s?view\s+(?:arrow|oval|chevron|navigation|watermark|copyright|car|blur|stitch)|"
+    r"©\s*google|20\d\d\s+google|copyright\s+watermark|3\s*[x×]\s*3\s*(?:crop\s+)?grid|"
+    r"crop\s+grid|grid\s+overlay|screenshot\s+(?:ui|overlay|bar|frame)|"
+    r"camera\s+(?:stitch|blur|glare|timestamp)|dashboard\s+reflection|car\s+hood\s+blur"
+    r")\b",
+    re.IGNORECASE,
+)
+_PURE_SKY_FILLER_RE = re.compile(
+    r"\b(blue\s+sky|clear\s+sky|cloudy\s+sky|overcast\s+sky|partly\s+cloudy|white\s+clouds|"
+    r"fluffy\s+clouds|daylight|sunny\s+(?:sky|day|weather)|bright\s+sky|sky\s+with\s+clouds)\b",
+    re.IGNORECASE,
+)
+_SHADOW_OR_HORIZON_SIGNAL_RE = re.compile(
+    r"\b(shadow|azimuth|elevation|hemisphere|north|south|east|west|sun\s+angle|mountain|ridge|peak|valley|coast|sea|ocean|horizon)\b",
+    re.IGNORECASE,
+)
+_GENERIC_SURFACE_FILLER_RE = re.compile(
+    r"^(?:green\s+)?(?:grass|lawn|mowed\s+lawn|plain\s+asphalt|asphalt\s+road|paved\s+road|paved\s+street|"
+    r"empty\s+road|grey\s+asphalt|sidewalk|pedestrian|walking\s+person|person\s+walking|people\s+walking|trees?|green\s+trees?)$",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_VEHICLE_SIGNAL_RE = re.compile(
+    r"\b(plate|eu\s+band|blue\s+strip|euro|us\s+plate|california|tall\s+plate|wide\s+plate|yellow\s+plate|"
+    r"green\s+plate|steering|rhd|lhd|right-hand|left-hand|driving\s+side|taxi|cab|police|gendarmerie|polizia|"
+    r"carabinieri|ambulance|postal|post\s+office|la\s+poste|dhl|ups|bus|tram|trolley|tuk|rikshaw|rickshaw|"
+    r"kei\s+car|lada|dacia|renault|peugeot|citroen|citroën|fiat|seat|skoda|škoda|maruti|suzuki|holden|"
+    r"pickup|f-150|silverado|ram\s+1500|scooter|moped|vespa|tractor|license|registration|sticker|bumper\s+sticker|"
+    r"commercial\s+van|livery|logo|phone|url|\.fr|\.de|\.it|\.es|\.uk|\.pl|\.nl|\.cz|\.jp|\.au|\.ca)\b",
+    re.IGNORECASE,
+)
+_GLOBAL_BRAND_DECOY_RE = re.compile(
+    r"\b(coca[\s-]?cola|pepsi|mcdonald'?s|burger\s+king|kfc|starbucks|subway|shell|bp|esso|nike|adidas|"
+    r"apple\s+store|samsung|range\s+rover|land\s+rover|bmw|mercedes|audi|volkswagen|tesla|toyota|honda|ford|nissan)\b",
+    re.IGNORECASE,
+)
+_ORNAMENTAL_PLANT_RE = re.compile(
+    r"\b(potted|flower\s?pot|planter\s+box|in\s+a\s+pot|container\s+plant|balcony\s+plant|ornamental\s+potted)\b",
+    re.IGNORECASE,
+)
+_FIXED_HIGH_SIGNAL_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "business_sign",
+        "road_sign",
+        "license_plate",
+        "bollard",
+        "utility_pole",
+        "street_furniture",
+        "drainage_curb",
+        "architecture",
+        "building_fixture",
+        "road_marking",
+        "landmark",
+        "transit",
+        "language_script",
+        "reflection_interior",
+    }
+)
+
+
+def _is_useless_or_noise_clue(clue: VisualClue) -> bool:
+    """
+    Deterministically discard capture/UI artifacts and zero-GEOINT filler clues so they
+    never clutter the inventory or dilute spatial intersection, while preserving ALL real cues.
+    """
+    label = clue.label.strip()
+    desc = clue.description.strip()
+    geo = clue.geo_implication.strip()
+    combined = f"{label} {desc} {geo}"
+
+    # 1. Always reject UI/screenshot overlays & Street View watermarks/arrows
+    if _UI_ARTIFACT_RE.search(combined):
+        return True
+    if clue.ocr_text and _UI_ARTIFACT_RE.search(clue.ocr_text):
+        return True
+
+    # Never drop clues that carry legitimate OCR text or belong to core fixed infrastructure
+    if clue.ocr_text and clue.ocr_text.strip() and clue.ocr_text.strip().lower() not in ("[illegible]", "illegible", "none", "n/a"):
+        return False
+
+    # 2. Pure sky/cloud/weather filler with no shadow azimuth or horizon/topography measurement
+    if clue.category in ("atmosphere_camera", "sun_shadow", "other"):
+        if _PURE_SKY_FILLER_RE.search(combined) and not _SHADOW_OR_HORIZON_SIGNAL_RE.search(combined):
+            return True
+
+    # 3. Pure generic vehicle filler (no plate, steering side, livery, or regional model cue)
+    if clue.category == "vehicle" and not _DIAGNOSTIC_VEHICLE_SIGNAL_RE.search(combined):
+        return True
+
+    # 4. Generic surface/pedestrian/grass filler outside fixed high-signal categories
+    if clue.category not in _FIXED_HIGH_SIGNAL_CATEGORIES:
+        if _GENERIC_SURFACE_FILLER_RE.match(label) and clue.confidence < 0.8:
+            return True
+
+    return False
+
+
+def _sanitize_misleading_clue_zones(clue: VisualClue) -> None:
+    """
+    Prevent globally ubiquitous brands or potted/ornamental plants from stamping bogus narrow
+    regional_zones onto the spatial convergence intersection.
+    """
+    if not clue.regional_zones:
+        return
+    blob = f"{clue.label} {clue.ocr_text or ''} {clue.description}"
+    if clue.category == "vegetation" and _ORNAMENTAL_PLANT_RE.search(blob):
+        clue.regional_zones = []
+        return
+    if clue.category in ("vehicle", "business_sign") and _GLOBAL_BRAND_DECOY_RE.search(blob):
+        # Keep zones ONLY if a non-global local clue (local script, phone code, plate format) is also present
+        if not re.search(r"\b(plate|phone|street|via|rue|strasse|straße|avenue|local|french|italian|german|japanese|cyrillic)\b", blob, re.IGNORECASE):
+            clue.regional_zones = []
 
 
 def _pass2_box_sort_key(clue: VisualClue) -> tuple[int, int, float, float]:
@@ -126,6 +245,12 @@ _RawZoomOcrOutput = _RawMicroSweepOutput
 
 
 class _RawForensicOutput(BaseModel):
+    # CRITICAL FOR FLASH-LITE (non-thinking autoregressive JSON):
+    # Place `clues` FIRST so the model dedicates peak visual attention to exhaustive atomic extraction
+    # BEFORE writing summary/causal metadata (grounded directly in the clues it just observed).
+    clues: list[_RawVisualClue] = Field(default_factory=list)
+    ocr_strings: list[str] = Field(default_factory=list)
+    detected_languages: list[str] = Field(default_factory=list)
     summary: str
     environment_type: EnvironmentType = "unknown"
     urban_scale: UrbanScale = "unknown"
@@ -149,11 +274,8 @@ class _RawForensicOutput(BaseModel):
         "unknown",
     ] = "unknown"
     driving_side: Literal["left", "right", "unknown"] = "unknown"
-    detected_languages: list[str] = Field(default_factory=list)
-    ocr_strings: list[str] = Field(default_factory=list)
-    causal_scene: CausalSceneReconstruction | None = None
     initial_region_hints: list[str] = Field(default_factory=list)
-    clues: list[_RawVisualClue] = Field(default_factory=list)
+    causal_scene: CausalSceneReconstruction | None = None
 
 
 def _bbox_iou(a: BoundingBox | None, b: BoundingBox | None) -> float:
@@ -264,6 +386,9 @@ class ForensicExtractorAgent(BaseAgent):
             if not raw_clue.label.strip():
                 continue
             cand_clue = _convert_raw_clue(raw_clue, f"clue_{len(clues) + 1:02d}")
+            if _is_useless_or_noise_clue(cand_clue):
+                continue
+            _sanitize_misleading_clue_zones(cand_clue)
             # Avoid only exact duplicates from Pass 1
             duplicate = next(
                 (
@@ -282,17 +407,19 @@ class ForensicExtractorAgent(BaseAgent):
         ocr_seen: list[str] = []
         for text in list(raw_output.ocr_strings) + [c.ocr_text for c in clues if c.ocr_text]:
             clean = text.strip()
-            if clean and clean not in ocr_seen:
+            if clean and not _UI_ARTIFACT_RE.search(clean) and clean not in ocr_seen:
                 ocr_seen.append(clean)
 
         summary_text = raw_output.summary.strip()
 
-        # Systematic Pass 2 on any real photo (>= 640px) only if enough time budget remains (>= 42s)
-        # so GeoHypothesizerAgent is never starved of investigation time under tight budgets (30s-60s)!
+        # Systematic Pass 2 (6-zone HD zoomed micro-sweep) on any real photo (>= 640px).
+        # Use a lean reserve (14s when Pass 1 yielded < 12 clues, 22s otherwise) so 60s runs
+        # reliably receive the zoomed HD sweep without starving GeoHypothesizerAgent!
+        pass2_reserve_s = 14.0 if len(clues) < 12 else 22.0
         can_run_micro_sweep = (
             bool(ctx.full_res_image_bytes)
             and max(exif.width, exif.height) >= 640
-            and not ctx.is_time_budget_low(reserve_s=42.0)
+            and not ctx.is_time_budget_low(reserve_s=pass2_reserve_s)
         )
         pass2_contradictions: list[str] = []
         pass2_corrected_hints: list[str] = []
@@ -421,7 +548,11 @@ class ForensicExtractorAgent(BaseAgent):
                     + local_ocr_hint
                 )
                 try:
-                    micro_deadline = ctx.sub_deadline(20.0, reserve_s=32.0, libre_max_s=38.0)
+                    micro_deadline = ctx.sub_deadline(
+                        16.0 if len(clues) < 12 else 20.0,
+                        reserve_s=pass2_reserve_s,
+                        libre_max_s=36.0,
+                    )
                     micro_out, _ = await ctx.gateway.generate_structured(
                         contents=micro_contents,
                         response_schema=_RawMicroSweepOutput,
@@ -457,11 +588,14 @@ class ForensicExtractorAgent(BaseAgent):
                             if clean_ocr not in ocr_seen:
                                 ocr_seen.append(clean_ocr)
 
-                    # 2. Merge new non-redundant micro-clues
+                    # 2. Merge new non-redundant high-signal micro-clues
                     for raw_extra in micro_out.additional_clues:
                         if not raw_extra.label.strip():
                             continue
                         extra_clue = _convert_raw_clue(raw_extra, f"clue_{len(clues) + 1:02d}")
+                        if _is_useless_or_noise_clue(extra_clue):
+                            continue
+                        _sanitize_misleading_clue_zones(extra_clue)
                         norm_extra = _normalize_label(extra_clue.label)
 
                         overlapping = next(

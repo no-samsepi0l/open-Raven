@@ -1,31 +1,34 @@
-"""Multi-source reverse image search: reasoning-model visual identity ranking for human review + strict >= 95% gate."""
+"""True pixel-based Google Lens & Google Cloud Vision Web Detection reverse image search (100% user-triggered on-demand)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 
 import httpx
-from ddgs import DDGS
-from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, Field
 
 from backend.schemas.investigation import ReverseImageSample
+from backend.schemas.models import GoogleLensKnowledgeGraph, GoogleLensSearchResponse
 
 if TYPE_CHECKING:
-    from backend.agents.base import AgentContext
+    from backend.core.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
 
 REVERSE_IMAGE_MIN_IDENTITY_SCORE = 95
-COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
+SERPAPI_IMAGE_UPLOAD_URL = "https://serpapi.com/image"
 SERPAPI_SEARCH_URL = "https://serpapi.com/search.json"
+GOOGLE_VISION_ANNOTATE_URL = "https://vision.googleapis.com/v1/images:annotate"
+SERPAPI_MAX_IMAGE_BYTES = 480_000  # SerpApi Image API enforces a strict 500 KB upload ceiling
 
 
 @dataclass
@@ -34,6 +37,9 @@ class _CandidateVisualHit:
     title: str
     page_url: str
     image_url: str
+    match_type: Literal["exact_match", "visual_match", "knowledge_graph", "web_entity"] = "visual_match"
+    source_domain: str | None = None
+    snippet: str | None = None
     lat: float | None = None
     lng: float | None = None
     jpeg_bytes: bytes | None = None
@@ -52,220 +58,6 @@ class _RawReverseImageAuditOutput(BaseModel):
     audits: list[_RawSingleMatchAudit] = Field(default_factory=list)
 
 
-def _crop_target_for_reverse(image_bytes: bytes, bbox_0_1000: list[int] | None) -> bytes:
-    """Optionally crops the target building/landmark on [0, 1000] to isolate the subject."""
-    if not bbox_0_1000 or len(bbox_0_1000) != 4:
-        return image_bytes
-    try:
-        ymin, xmin, ymax, xmax = (max(0, min(1000, int(v))) for v in bbox_0_1000)
-        if ymax - ymin < 60 or xmax - xmin < 60:
-            return image_bytes
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            rgb = img.convert("RGB")
-            w, h = rgb.size
-            pad_x = int(w * 0.08)
-            pad_y = int(h * 0.08)
-            left = max(0, int((xmin / 1000.0) * w) - pad_x)
-            top = max(0, int((ymin / 1000.0) * h) - pad_y)
-            right = min(w, int((xmax / 1000.0) * w) + pad_x)
-            bottom = min(h, int((ymax / 1000.0) * h) + pad_y)
-            crop = rgb.crop((left, top, right, bottom))
-            crop.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            crop.save(buf, format="JPEG", quality=88)
-            return buf.getvalue()
-    except Exception:
-        return image_bytes
-
-
-def _normalize_candidate_thumb(raw_bytes: bytes) -> bytes | None:
-    """Validates and normalizes a remote thumbnail to a compact JPEG (<= 768px) for Gemini comparison and UI display."""
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            rgb = img.convert("RGB")
-            if rgb.width < 80 or rgb.height < 80:
-                return None
-            rgb.thumbnail((768, 768), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=84)
-            return buf.getvalue()
-    except Exception:
-        return None
-
-
-def _ddgs_images_sync(query: str, max_results: int = 5) -> list[_CandidateVisualHit]:
-    hits: list[_CandidateVisualHit] = []
-    try:
-        with DDGS(timeout=8) as ddgs:
-            raw = list(ddgs.images(query, safesearch="off", max_results=max_results))
-        for item in raw:
-            thumb = str(item.get("thumbnail") or item.get("image") or "").strip()
-            page = str(item.get("url") or item.get("image") or "").strip()
-            title = str(item.get("title") or "").strip()
-            if thumb and title:
-                hits.append(
-                    _CandidateVisualHit(
-                        source="ddgs_images",
-                        title=title,
-                        page_url=page,
-                        image_url=thumb,
-                    )
-                )
-    except Exception as exc:
-        logger.debug("DDGS images unavailable (%s): %s", query, exc)
-    return hits
-
-
-async def _search_wikimedia_visual_candidates(
-    query: str,
-    client: httpx.AsyncClient,
-    limit: int = 4,
-) -> list[_CandidateVisualHit]:
-    hits: list[_CandidateVisualHit] = []
-    params = {
-        "action": "query",
-        "generator": "search",
-        "gsrsearch": query,
-        "gsrnamespace": 6,
-        "gsrlimit": limit,
-        "prop": "imageinfo|coordinates",
-        "iiprop": "url|mime",
-        "iiurlwidth": 800,
-        "format": "json",
-    }
-    try:
-        resp = await client.get(COMMONS_API_URL, params=params)
-        if resp.status_code != 200:
-            return []
-        pages = ((resp.json() or {}).get("query") or {}).get("pages") or {}
-        for page in pages.values():
-            if not isinstance(page, dict):
-                continue
-            infos = page.get("imageinfo") or []
-            if not infos:
-                continue
-            ii = infos[0]
-            mime = str(ii.get("mime") or "")
-            if not mime.startswith("image/") or "svg" in mime:
-                continue
-            thumb = str(ii.get("thumburl") or ii.get("url") or "").strip()
-            desc_url = str(ii.get("descriptionurl") or thumb).strip()
-            title = str(page.get("title") or "").replace("File:", "").strip()
-            coords = page.get("coordinates") or []
-            lat = float(coords[0]["lat"]) if coords and "lat" in coords[0] else None
-            lng = float(coords[0]["lon"]) if coords and "lon" in coords[0] else None
-            if thumb and title:
-                hits.append(
-                    _CandidateVisualHit(
-                        source="wikimedia_commons",
-                        title=title,
-                        page_url=desc_url,
-                        image_url=thumb,
-                        lat=lat,
-                        lng=lng,
-                    )
-                )
-    except Exception as exc:
-        logger.debug("Wikimedia visual search unavailable (%s): %s", query, exc)
-    return hits
-
-
-async def _search_serpapi_google_lens_optional(
-    query: str,
-    api_key: str,
-    client: httpx.AsyncClient,
-    *,
-    image_url_for_lens: str | None = None,
-) -> list[_CandidateVisualHit]:
-    """
-    Queries SerpApi (optional):
-      - If a public `image_url_for_lens` is provided: true pixel-based `engine=google_lens` + `engine=yandex_images`.
-      - Otherwise: dual visual search via `google_images` + `yandex_images` (Yandex excels on facades/Europe/Asia).
-    """
-    clean_key = api_key.strip()
-    if not clean_key:
-        return []
-    hits: list[_CandidateVisualHit] = []
-
-    if image_url_for_lens and image_url_for_lens.startswith(("http://", "https://")):
-        # True pixel-based Google Lens + Yandex Reverse Image search
-        try:
-            r_lens = await client.get(
-                SERPAPI_SEARCH_URL,
-                params={"engine": "google_lens", "url": image_url_for_lens, "api_key": clean_key},
-            )
-            if r_lens.status_code == 200:
-                for item in (r_lens.json().get("visual_matches") or [])[:4]:
-                    thumb = str(item.get("thumbnail") or "").strip()
-                    link = str(item.get("link") or "").strip()
-                    title = str(item.get("title") or "").strip()
-                    if thumb and title:
-                        hits.append(
-                            _CandidateVisualHit(
-                                source="google_lens_serpapi",
-                                title=title,
-                                page_url=link,
-                                image_url=thumb,
-                            )
-                        )
-        except Exception:
-            pass
-
-        try:
-            r_yan = await client.get(
-                SERPAPI_SEARCH_URL,
-                params={"engine": "yandex_images", "url": image_url_for_lens, "api_key": clean_key},
-            )
-            if r_yan.status_code == 200:
-                data_y = r_yan.json()
-                for item in (data_y.get("similar_images") or data_y.get("images_results") or [])[:3]:
-                    thumb = str(item.get("thumbnail") or item.get("original") or "").strip()
-                    link = str(item.get("link") or "").strip()
-                    title = str(item.get("title") or "Yandex visual match").strip()
-                    if thumb:
-                        hits.append(
-                            _CandidateVisualHit(
-                                source="yandex_serpapi",
-                                title=title,
-                                page_url=link,
-                                image_url=thumb,
-                            )
-                        )
-        except Exception:
-            pass
-        if hits:
-            return hits
-
-    # Multi-engine text-to-image fallback (Google Images + Yandex Images)
-    for engine, src_label, q_param in (
-        ("google_images", "google_images_serpapi", "q"),
-        ("yandex_images", "yandex_serpapi", "text"),
-    ):
-        try:
-            params: dict[str, Any] = {"engine": engine, q_param: query, "api_key": clean_key}
-            if engine == "google_images":
-                params["num"] = 4
-            resp = await client.get(SERPAPI_SEARCH_URL, params=params)
-            if resp.status_code != 200:
-                continue
-            for item in (resp.json().get("images_results") or [])[:3]:
-                thumb = str(item.get("thumbnail") or item.get("original") or "").strip()
-                link = str(item.get("link") or "").strip()
-                title = str(item.get("title") or "").strip()
-                if thumb and title:
-                    hits.append(
-                        _CandidateVisualHit(
-                            source=src_label,
-                            title=title,
-                            page_url=link,
-                            image_url=thumb,
-                        )
-                    )
-        except Exception:
-            continue
-    return hits
-
-
 def filter_verified_reverse_matches(
     candidates: list[_CandidateVisualHit],
     audits: list[_RawSingleMatchAudit],
@@ -273,7 +65,7 @@ def filter_verified_reverse_matches(
     min_score: int = REVERSE_IMAGE_MIN_IDENTITY_SCORE,
 ) -> tuple[list[dict[str, Any]], int]:
     """
-    Strict deterministic filter for the AI: automatically rejects any result below `min_score` (95%)
+    Deterministic filter: rejects any audited match below `min_score` (95%)
     or carrying any major structural contradiction.
     """
     verified: list[dict[str, Any]] = []
@@ -304,229 +96,517 @@ def filter_verified_reverse_matches(
     return verified, best_raw_score
 
 
-async def reverse_image_search_and_verify(
-    *,
-    visual_query: str,
-    ctx: AgentContext,
-    secondary_query: str | None = None,
+def _extract_domain(url: str) -> str | None:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        return host or None
+    except Exception:
+        return None
+
+
+def _prepare_lens_jpeg(
+    image_bytes: bytes,
     crop_bbox_0_1000: list[int] | None = None,
-    serpapi_api_key: str = "",
-    user_agent: str = "OpenRaven-GEOINT/1.0",
-) -> tuple[dict[str, Any], int]:
+    *,
+    max_bytes: int = SERPAPI_MAX_IMAGE_BYTES,
+) -> bytes:
     """
-    Fetches candidate visual samples, ranks them by AI similarity score (0..100%),
-    stores them in `ctx.state.reverse_image_samples` (with proxied thumbnails so the user
-    can manually confirm or reject each sample), and only allows the AI to use samples
-    scoring >= 95% automatically.
+    Optionally crops the user-selected region on [0..1000] and encodes a crisp RGB JPEG
+    strictly below `max_bytes` (480 KB) for direct upload to SerpApi Image API or Vision API.
     """
-    t0 = time.monotonic()
-    clean_query = visual_query.strip()
-    if not clean_query:
-        return {"accepted": False, "error": "Empty visual query.", "verified_matches": []}, 0
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
 
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(8.5, connect=4.5),
-        follow_redirects=True,
-        headers={"User-Agent": user_agent},
-    ) as client:
-        tasks: list[Any] = [
-            asyncio.to_thread(_ddgs_images_sync, clean_query, 4),
-            _search_wikimedia_visual_candidates(clean_query, client, limit=3),
-            _search_serpapi_google_lens_optional(clean_query, serpapi_api_key, client),
-        ]
-        if secondary_query and secondary_query.strip() and secondary_query.strip() != clean_query:
-            tasks.append(asyncio.to_thread(_ddgs_images_sync, secondary_query.strip(), 3))
-            tasks.append(_search_wikimedia_visual_candidates(secondary_query.strip(), client, limit=2))
+        if crop_bbox_0_1000 and len(crop_bbox_0_1000) == 4:
+            ymin, xmin, ymax, xmax = (max(0, min(1000, int(v))) for v in crop_bbox_0_1000)
+            if ymax - ymin >= 30 and xmax - xmin >= 30:
+                left = max(0, int(round((xmin / 1000.0) * w)))
+                top = max(0, int(round((ymin / 1000.0) * h)))
+                right = min(w, int(round((xmax / 1000.0) * w)))
+                bottom = min(h, int(round((ymax / 1000.0) * h)))
+                if right - left >= 24 and bottom - top >= 24:
+                    rgb = rgb.crop((left, top, right, bottom))
 
-        batches = await asyncio.gather(*tasks)
-        flat_hits = [h for batch in batches for h in batch]
+        for max_side in (1440, 1200, 960, 768, 600):
+            candidate = rgb.copy()
+            candidate.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            for quality in (88, 80, 72, 62, 52):
+                buf = io.BytesIO()
+                candidate.save(buf, format="JPEG", quality=quality, optimize=True)
+                data = buf.getvalue()
+                if len(data) <= max_bytes:
+                    return data
 
-        existing_page_urls = {s.page_url for s in ctx.state.reverse_image_samples}
-        merged: list[_CandidateVisualHit] = []
-        seen_urls: set[str] = set()
-        for hit in flat_hits:
-            if hit.image_url not in seen_urls and hit.page_url not in existing_page_urls:
-                seen_urls.add(hit.image_url)
-                merged.append(hit)
-            if len(merged) >= 7:
-                break
+        # Extreme fallback for very high-frequency noise images
+        candidate = rgb.copy()
+        candidate.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        candidate.save(buf, format="JPEG", quality=45, optimize=True)
+        return buf.getvalue()
 
-        async def _dl(hit: _CandidateVisualHit) -> _CandidateVisualHit | None:
-            try:
-                r = await client.get(hit.image_url)
-                if r.status_code == 200 and len(r.content) <= 2_500_000:
-                    norm = _normalize_candidate_thumb(r.content)
-                    if norm:
-                        hit.jpeg_bytes = norm
-                        return hit
-            except Exception:
-                pass
-            return None
 
-        dl_results = await asyncio.gather(*(_dl(h) for h in merged[:6]))
-        downloaded = [h for h in dl_results if h is not None][:5]
+def _normalize_candidate_thumb(raw_bytes: bytes) -> bytes | None:
+    """Validates and normalizes a remote thumbnail to a compact JPEG (<= 640px) for reliable UI display."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            if rgb.width < 40 or rgb.height < 40:
+                return None
+            rgb.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=82)
+            return buf.getvalue()
+    except Exception:
+        return None
 
-    if not downloaded:
-        elapsed = int((time.monotonic() - t0) * 1000)
-        return (
-            {
-                "accepted": False,
-                "threshold_required": REVERSE_IMAGE_MIN_IDENTITY_SCORE,
-                "best_score": 0,
-                "verified_matches": [],
-                "message": "No candidate images retrieved — disregard.",
-            },
-            elapsed,
+
+async def _upload_to_serpapi_image_api(
+    jpeg_bytes: bytes,
+    api_key: str,
+    client: httpx.AsyncClient,
+) -> str:
+    """
+    Uploads the local JPEG directly to SerpApi's ephemeral Image API (expires in 10 min,
+    free — does not consume search credits) and returns an `image_id` for `engine=google_lens`.
+    """
+    resp = await client.post(
+        SERPAPI_IMAGE_UPLOAD_URL,
+        data={"api_key": api_key.strip()},
+        files={"image": ("open-raven-lens.jpg", jpeg_bytes, "image/jpeg")},
+    )
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            payload = resp.json()
+            detail = str(payload.get("error") or payload.get("message") or "").strip()
+        except Exception:
+            detail = resp.text[:180].strip()
+        raise RuntimeError(
+            f"SerpApi image upload failed (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else ".")
+        )
+    data = resp.json() or {}
+    image_id = str(data.get("image_id") or "").strip()
+    if not image_id:
+        err = str(data.get("error") or "Missing image_id in SerpApi response.").strip()
+        raise RuntimeError(f"SerpApi image upload error: {err}")
+    return image_id
+
+
+async def _query_serpapi_google_lens(
+    image_id: str,
+    api_key: str,
+    client: httpx.AsyncClient,
+    *,
+    search_type: Literal["all", "exact_matches", "visual_matches"] = "all",
+    max_results: int = 12,
+) -> tuple[list[_CandidateVisualHit], list[GoogleLensKnowledgeGraph]]:
+    """Queries true consumer Google Lens via SerpApi using an uploaded `image_id`."""
+    params: dict[str, Any] = {
+        "engine": "google_lens",
+        "image_id": image_id,
+        "type": search_type,
+        "hl": "en",
+        "api_key": api_key.strip(),
+    }
+    resp = await client.get(SERPAPI_SEARCH_URL, params=params)
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            body = resp.json()
+            detail = str(body.get("error") or "").strip()
+        except Exception:
+            detail = resp.text[:180].strip()
+        raise RuntimeError(
+            f"SerpApi Google Lens request failed (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else ".")
         )
 
-    target_crop = _crop_target_for_reverse(
-        ctx.full_res_image_bytes or ctx.gemini_image_bytes,
-        crop_bbox_0_1000,
+    data = resp.json() or {}
+    if data.get("error"):
+        raise RuntimeError(f"SerpApi Google Lens error: {data['error']}")
+
+    kg_cards: list[GoogleLensKnowledgeGraph] = []
+    raw_kg = data.get("knowledge_graph")
+    kg_items = raw_kg if isinstance(raw_kg, list) else ([raw_kg] if isinstance(raw_kg, dict) else [])
+    for kg in kg_items[:4]:
+        if not isinstance(kg, dict):
+            continue
+        title = str(kg.get("title") or "").strip()
+        if not title:
+            continue
+        kg_cards.append(
+            GoogleLensKnowledgeGraph(
+                title=title,
+                subtitle=str(kg.get("subtitle") or kg.get("description") or "").strip() or None,
+                link=str(kg.get("link") or "").strip() or None,
+                thumbnail=str(kg.get("thumbnail") or "").strip() or None,
+            )
+        )
+
+    hits: list[_CandidateVisualHit] = []
+    seen_pages: set[str] = set()
+
+    def _append_items(
+        raw_list: Any,
+        match_type: Literal["exact_match", "visual_match"],
+        limit: int,
+    ) -> None:
+        if not isinstance(raw_list, list):
+            return
+        added = 0
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            link = str(item.get("link") or "").strip()
+            thumb = str(item.get("thumbnail") or item.get("image") or "").strip()
+            if not link and not thumb:
+                continue
+            dedup_key = link or thumb
+            if dedup_key in seen_pages:
+                continue
+            seen_pages.add(dedup_key)
+            source_name = str(item.get("source") or "").strip() or _extract_domain(link)
+            snippet_parts: list[str] = []
+            if source_name:
+                snippet_parts.append(source_name)
+            if item.get("actual_image_width") and item.get("actual_image_height"):
+                snippet_parts.append(f"{item['actual_image_width']}×{item['actual_image_height']}")
+            elif item.get("price") and isinstance(item["price"], dict) and item["price"].get("value"):
+                snippet_parts.append(str(item["price"]["value"]))
+            hits.append(
+                _CandidateVisualHit(
+                    source="google_lens_serpapi",
+                    match_type=match_type,
+                    source_domain=source_name,
+                    title=title or source_name or "Google Lens Match",
+                    page_url=link or thumb,
+                    image_url=thumb or link,
+                    snippet=" · ".join(snippet_parts) if snippet_parts else None,
+                )
+            )
+            added += 1
+            if added >= limit:
+                break
+
+    _append_items(data.get("exact_matches"), "exact_match", max_results)
+    remaining = max(0, max_results - len(hits))
+    if remaining > 0:
+        _append_items(data.get("visual_matches"), "visual_match", remaining)
+
+    return hits, kg_cards
+
+
+async def _query_google_cloud_vision_web_detection(
+    jpeg_bytes: bytes,
+    api_key: str,
+    client: httpx.AsyncClient,
+    *,
+    search_type: Literal["all", "exact_matches", "visual_matches"] = "all",
+    max_results: int = 12,
+) -> tuple[list[_CandidateVisualHit], list[GoogleLensKnowledgeGraph]]:
+    """
+    Queries Google's official Cloud Vision API (`WEB_DETECTION`) with direct Base64 upload
+    (zero third-party image hosting, 1,000 free units/month on GCP).
+    """
+    payload = {
+        "requests": [
+            {
+                "image": {"content": base64.b64encode(jpeg_bytes).decode("ascii")},
+                "features": [{"type": "WEB_DETECTION", "maxResults": max_results}],
+            }
+        ]
+    }
+    resp = await client.post(
+        GOOGLE_VISION_ANNOTATE_URL,
+        params={"key": api_key.strip()},
+        json=payload,
     )
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            body = resp.json()
+            detail = str((body.get("error") or {}).get("message") or "").strip()
+        except Exception:
+            detail = resp.text[:180].strip()
+        raise RuntimeError(
+            f"Google Cloud Vision API failed (HTTP {resp.status_code})"
+            + (f": {detail}" if detail else ".")
+        )
+
+    responses = (resp.json() or {}).get("responses") or []
+    first = responses[0] if responses and isinstance(responses[0], dict) else {}
+    if first.get("error"):
+        err_msg = str((first["error"] or {}).get("message") or first["error"])
+        raise RuntimeError(f"Google Cloud Vision error: {err_msg}")
+
+    web_det = first.get("webDetection") or {}
+    kg_cards: list[GoogleLensKnowledgeGraph] = []
+
+    best_guesses = [
+        str(g.get("label") or "").strip()
+        for g in (web_det.get("bestGuessLabels") or [])
+        if isinstance(g, dict) and str(g.get("label") or "").strip()
+    ]
+    if best_guesses:
+        kg_cards.append(
+            GoogleLensKnowledgeGraph(
+                title=best_guesses[0],
+                subtitle="Google Vision Best Guess",
+            )
+        )
+    for ent in (web_det.get("webEntities") or [])[:3]:
+        if not isinstance(ent, dict):
+            continue
+        desc = str(ent.get("description") or "").strip()
+        score = ent.get("score")
+        if desc and desc not in best_guesses:
+            sub = f"Web Entity · score {float(score):.2f}" if isinstance(score, (int, float)) else "Web Entity"
+            kg_cards.append(GoogleLensKnowledgeGraph(title=desc, subtitle=sub))
+
+    hits: list[_CandidateVisualHit] = []
+    seen_urls: set[str] = set()
+
+    if search_type in ("all", "exact_matches"):
+        for page in (web_det.get("pagesWithMatchingImages") or [])[:max_results]:
+            if not isinstance(page, dict):
+                continue
+            page_url = str(page.get("url") or "").strip()
+            if not page_url or page_url in seen_urls:
+                continue
+            seen_urls.add(page_url)
+            full_imgs = page.get("fullMatchingImages") or []
+            partial_imgs = page.get("partialMatchingImages") or []
+            thumb = ""
+            if full_imgs and isinstance(full_imgs[0], dict):
+                thumb = str(full_imgs[0].get("url") or "").strip()
+            elif partial_imgs and isinstance(partial_imgs[0], dict):
+                thumb = str(partial_imgs[0].get("url") or "").strip()
+            title = str(page.get("pageTitle") or "").strip()
+            # Clean simple HTML bold tags that Vision occasionally includes in pageTitle
+            title = title.replace("<b>", "").replace("</b>", "").strip()
+            dom = _extract_domain(page_url)
+            hits.append(
+                _CandidateVisualHit(
+                    source="google_cloud_vision",
+                    match_type="exact_match",
+                    source_domain=dom,
+                    title=title or dom or "Matching Page",
+                    page_url=page_url,
+                    image_url=thumb or page_url,
+                    snippet="Full image match" if full_imgs else "Partial image match",
+                )
+            )
+
+    if search_type in ("all", "visual_matches") and len(hits) < max_results:
+        for img in (web_det.get("visuallySimilarImages") or [])[: max_results - len(hits)]:
+            if not isinstance(img, dict):
+                continue
+            img_url = str(img.get("url") or "").strip()
+            if not img_url or img_url in seen_urls:
+                continue
+            seen_urls.add(img_url)
+            dom = _extract_domain(img_url)
+            hits.append(
+                _CandidateVisualHit(
+                    source="google_cloud_vision",
+                    match_type="visual_match",
+                    source_domain=dom,
+                    title=dom or "Visually Similar Image",
+                    page_url=img_url,
+                    image_url=img_url,
+                    snippet="Google Vision visually similar match",
+                )
+            )
+
+    return hits, kg_cards
+
+
+async def run_google_lens_search(
+    *,
+    image_bytes: bytes,
+    crop_bbox_0_1000: list[int] | None = None,
+    search_type: Literal["all", "exact_matches", "visual_matches"] = "all",
+    engine_preference: Literal["auto", "serpapi_lens", "google_vision"] = "auto",
+    serpapi_api_key: str = "",
+    google_vision_api_key: str = "",
+    investigation_id: str | None = None,
+    current_cycle: int = 1,
+    session_store: SessionStore | None = None,
+    user_agent: str = "OpenRaven-GEOINT/1.0",
+    max_results: int = 12,
+) -> tuple[GoogleLensSearchResponse, list[ReverseImageSample]]:
+    """
+    Executes a strictly user-triggered, true pixel-based Google reverse image search:
+      1. Primary: SerpApi Google Lens (`POST /image` -> `image_id` + `engine=google_lens`).
+      2. Secondary: Official Google Cloud Vision API (`WEB_DETECTION`, direct Base64).
+      3. If neither key is configured: returns `needs_configuration=True` immediately so the UI
+         can guide the user to either configure a free key or use the $0 direct `lens.google.com` button.
+    Zero Gemini quota is consumed.
+    """
+    t0 = time.monotonic()
+    clean_serpapi = serpapi_api_key.strip()
+    if clean_serpapi == "your_serpapi_key_here":
+        clean_serpapi = ""
+    clean_vision = google_vision_api_key.strip()
+    if clean_vision == "your_google_vision_api_key_here":
+        clean_vision = ""
+
+    use_serpapi = False
+    use_vision = False
+    if engine_preference == "serpapi_lens":
+        use_serpapi = bool(clean_serpapi)
+    elif engine_preference == "google_vision":
+        use_vision = bool(clean_vision)
+    else:
+        if clean_serpapi:
+            use_serpapi = True
+        elif clean_vision:
+            use_vision = True
+
+    if not use_serpapi and not use_vision:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return (
+            GoogleLensSearchResponse(
+                engine_used="unconfigured",
+                search_type=search_type,
+                duration_ms=elapsed,
+                needs_configuration=True,
+                message=(
+                    "No Google Lens API key is configured yet. Add a free SerpApi key (250 Google Lens searches/month, "
+                    "no credit card) or a Google Cloud Vision key in AI Settings, or use the $0 'Copy & Open lens.google.com' button."
+                ),
+            ),
+            [],
+        )
+
+    lens_jpeg = await asyncio.to_thread(
+        _prepare_lens_jpeg,
+        image_bytes,
+        crop_bbox_0_1000,
+        max_bytes=SERPAPI_MAX_IMAGE_BYTES,
+    )
+
     crop_proxy_url: str | None = None
-    if ctx.session_store is not None:
-        crop_id = f"revcrop_{uuid.uuid4().hex[:6]}"
-        crop_proxy_url = ctx.session_store.register_photo(
-            ctx.state.investigation_id,
+    if session_store is not None and investigation_id:
+        crop_id = f"lenscrop_{uuid.uuid4().hex[:6]}"
+        crop_proxy_url = session_store.register_photo(
+            investigation_id,
             crop_id,
-            target_crop,
+            lens_jpeg,
             media_type="image/jpeg",
         )
 
-    contents: list[Any] = [types.Part.from_bytes(data=target_crop, mime_type="image/jpeg")]
-    desc_lines = ["IMAGE #0 = Target photo (or crop of the searched building/place)."]
-    for idx, cand in enumerate(downloaded, start=1):
-        assert cand.jpeg_bytes is not None
-        contents.append(types.Part.from_bytes(data=cand.jpeg_bytes, mime_type="image/jpeg"))
-        desc_lines.append(f"CANDIDATE #{idx} ({cand.source}) — Title: {cand.title} | URL: {cand.page_url}")
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(18.0, connect=6.0),
+        follow_redirects=True,
+        headers={"User-Agent": user_agent},
+    ) as client:
+        if use_serpapi:
+            engine_used: Literal["google_lens_serpapi", "google_cloud_vision"] = "google_lens_serpapi"
+            image_id = await _upload_to_serpapi_image_api(lens_jpeg, clean_serpapi, client)
+            hits, kg_cards = await _query_serpapi_google_lens(
+                image_id,
+                clean_serpapi,
+                client,
+                search_type=search_type,
+                max_results=max_results,
+            )
+        else:
+            engine_used = "google_cloud_vision"
+            hits, kg_cards = await _query_google_cloud_vision_web_detection(
+                lens_jpeg,
+                clean_vision,
+                client,
+                search_type=search_type,
+                max_results=max_results,
+            )
 
-    audit_prompt = (
-        "\n".join(desc_lines)
-        + "\n\nVISUAL AUDIT AND RANKING MISSION (REVERSE IMAGE SAMPLES):\n"
-        "Evaluate EACH candidate #1..#N (you must provide 1 `audits` entry per candidate) by comparing its pixels "
-        "and exact architectural geometry against IMAGE #0 (window counts/shapes, floor count, roofline, facade "
-        "ornamentation, street/neighbor layout, and signage):\n"
-        "- List ANY structural discrepancy in `major_structural_contradictions` (empty list ONLY if zero major "
-        "structural contradictions exist).\n"
-        "- 0 to 45: Clearly a different place.\n"
-        "- 46 to 74: Similar architectural style or regional lookalike, but a different building -> "
-        "is_exact_same_physical_place=false.\n"
-        "- 75 to 94: Strong resemblance (different angle, different season, or possibly the same street) but not proven "
-        "at 95% -> is_exact_same_physical_place=false (will be shown to the human user for manual confirmation).\n"
-        "- 95 to 100 ONLY: >= 95% certainty that it is THE EXACT SAME PHYSICAL BUILDING / LANDMARK with ZERO major "
-        "structural contradictions (`major_structural_contradictions=[]`) -> is_exact_same_physical_place=true. "
-        "If ANY major structural mismatch exists (different floor count, window rhythm, roofline, or facade bays), "
-        "you MUST cap `identity_score` <= 74 and set `is_exact_same_physical_place=false`.\n"
-        "Fill in `extracted_location_name` (city + street/landmark mentioned in the title/URL) and `critical_justification` in English."
-    )
-    contents.append(audit_prompt)
+        # Best-effort thumbnail proxying when an investigation session exists (prevents hotlink blocks)
+        if session_store is not None and investigation_id and hits:
+            async def _fetch_thumb(hit: _CandidateVisualHit) -> None:
+                if not hit.image_url or not hit.image_url.startswith(("http://", "https://")):
+                    return
+                try:
+                    r = await client.get(hit.image_url, timeout=4.5)
+                    if r.status_code == 200 and len(r.content) <= 2_500_000:
+                        norm = _normalize_candidate_thumb(r.content)
+                        if norm:
+                            hit.jpeg_bytes = norm
+                except Exception:
+                    return
 
-    audit_out, _ = await ctx.gateway.generate_structured(
-        contents=contents,
-        response_schema=_RawReverseImageAuditOutput,
-        config=ctx.state.config,
-        role="reasoning",
-        thinking_level="low",
-        api_keys=ctx.api_keys,
-        paid_api_key=ctx.paid_api_key,
-        openrouter_api_keys=ctx.openrouter_api_keys,
-        timeout_override_s=ctx.call_timeout_seconds(floor_s=20.0, ceiling_s=45.0),
-        deadline_monotonic=ctx.deadline_monotonic,
-        on_model_switch=None,
-    )
+            await asyncio.gather(*(_fetch_thumb(h) for h in hits[:max_results]))
 
-    audit_by_num = {a.candidate_number: a for a in audit_out.audits}
-    new_samples: list[ReverseImageSample] = []
-    for idx, cand in enumerate(downloaded, start=1):
-        aud = audit_by_num.get(idx)
-        score = int(aud.identity_score) if aud else 15
-        has_contradictions = bool(
-            aud and any(str(c).strip() for c in (aud.major_structural_contradictions or []))
-        )
-        exact_95 = bool(
-            aud
-            and aud.is_exact_same_physical_place
-            and score >= REVERSE_IMAGE_MIN_IDENTITY_SCORE
-            and not has_contradictions
-        )
-        sample_id = f"rev_{ctx.state.current_cycle}_{uuid.uuid4().hex[:6]}"
-        proxy_url = None
-        if ctx.session_store is not None and cand.jpeg_bytes:
-            proxy_url = ctx.session_store.register_photo(
-                ctx.state.investigation_id,
+    samples: list[ReverseImageSample] = []
+    exact_count = 0
+    visual_count = 0
+    visual_rank = 0
+    for hit in hits[:max_results]:
+        sample_id = f"lens_{current_cycle}_{uuid.uuid4().hex[:6]}"
+        proxy_url: str | None = None
+        if session_store is not None and investigation_id and hit.jpeg_bytes:
+            proxy_url = session_store.register_photo(
+                investigation_id,
                 sample_id,
-                cand.jpeg_bytes,
+                hit.jpeg_bytes,
                 media_type="image/jpeg",
             )
-        new_samples.append(
+        if hit.match_type == "exact_match":
+            exact_count += 1
+            display_score = 95
+        else:
+            visual_count += 1
+            display_score = max(55, 88 - visual_rank * 3)
+            visual_rank += 1
+
+        # Always keep user_decision='pending' and is_exact_match_95=False so the user
+        # explicitly chooses which Google Lens match (if any) to feed into the investigation.
+        samples.append(
             ReverseImageSample(
                 id=sample_id,
-                cycle=ctx.state.current_cycle,
-                source=cand.source,
-                title=cand.title,
-                page_url=cand.page_url,
-                image_url=cand.image_url,
+                cycle=current_cycle,
+                source=hit.source,
+                match_type=hit.match_type,
+                source_domain=hit.source_domain,
+                title=hit.title,
+                page_url=hit.page_url,
+                image_url=hit.image_url,
                 proxy_url=proxy_url,
                 crop_proxy_url=crop_proxy_url,
-                extracted_location=(aud.extracted_location_name if aud and aud.extracted_location_name else cand.title),
-                lat=cand.lat,
-                lng=cand.lng,
-                similarity_score=max(0, min(100, score)),
-                is_exact_match_95=exact_95,
-                ai_rationale=(
-                    aud.critical_justification.strip()
-                    if aud and aud.critical_justification
-                    else "Candidate visual sample evaluated."
+                extracted_location=hit.title,
+                snippet=hit.snippet,
+                lat=hit.lat,
+                lng=hit.lng,
+                similarity_score=display_score,
+                is_exact_match_95=False,
+                ai_rationale=hit.snippet or (
+                    "Exact visual match returned by Google Lens."
+                    if hit.match_type == "exact_match"
+                    else "Visual match returned by Google Lens."
                 ),
                 user_decision="pending",
             )
         )
 
-    # Sort all samples by descending AI visual similarity
-    merged_samples = [*ctx.state.reverse_image_samples, *new_samples]
-    merged_samples.sort(key=lambda s: s.similarity_score, reverse=True)
-    ctx.state.reverse_image_samples = merged_samples[:10]
-
-    ctx.emit(
-        "reverse_samples_ready",
-        {"samples": [s.model_dump(mode="json") for s in ctx.state.reverse_image_samples]},
-        agent="GeoHypothesizerAgent",
-    )
-
-    verified_matches, best_score = filter_verified_reverse_matches(
-        downloaded,
-        audit_out.audits,
-        min_score=REVERSE_IMAGE_MIN_IDENTITY_SCORE,
-    )
     elapsed = int((time.monotonic() - t0) * 1000)
-
-    if not verified_matches:
-        return (
-            {
-                "accepted": False,
-                "threshold_required": REVERSE_IMAGE_MIN_IDENTITY_SCORE,
-                "best_rejected_score": best_score,
-                "samples_presented_to_user": len(new_samples),
-                "verified_matches": [],
-                "message": (
-                    f"THRESHOLD < 95% (best score {best_score}%): no sample auto-approved for the AI "
-                    "(samples were ranked and shown to the user for optional manual confirmation). "
-                    "Ignore them completely for this cycle to prevent false positives."
-                ),
-            },
-            elapsed,
-        )
-
-    return (
-        {
-            "accepted": True,
-            "threshold_required": REVERSE_IMAGE_MIN_IDENTITY_SCORE,
-            "best_score": best_score,
-            "verified_matches": verified_matches,
-            "message": (
-                f"EXACT MATCH CONFIRMED (>= {REVERSE_IMAGE_MIN_IDENTITY_SCORE}%): identical building verified. "
-                "Lock its exact coordinates via geocode_place."
-            ),
-        },
-        elapsed,
+    resp_obj = GoogleLensSearchResponse(
+        engine_used=engine_used,
+        search_type=search_type,
+        duration_ms=elapsed,
+        knowledge_graph=kg_cards,
+        exact_matches_count=exact_count,
+        visual_matches_count=visual_count,
+        samples=[s.model_dump(mode="json") for s in samples],
+        needs_configuration=False,
+        message=(
+            None
+            if samples or kg_cards
+            else "Google Lens returned no visual matches for this crop. Try adjusting the selection box or using the full image."
+        ),
     )
+    return resp_obj, samples

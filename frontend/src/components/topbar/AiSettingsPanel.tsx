@@ -5,6 +5,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   SlidersHorizontal,
   Sparkles,
   Timer,
@@ -65,6 +66,8 @@ export function AiSettingsPanel({
   const [newApiKey, setNewApiKey] = useState("");
   const [newPaidApiKey, setNewPaidApiKey] = useState("");
   const [newOpenRouterKey, setNewOpenRouterKey] = useState("");
+  const [newSerpapiKey, setNewSerpapiKey] = useState("");
+  const [newVisionKey, setNewVisionKey] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -133,8 +136,14 @@ export function AiSettingsPanel({
   };
 
   const hasSavedPaidKey = config.paid_api_key.trim().length > 0;
+  const hasSavedSerpapiKey = config.serpapi_api_key.trim().length > 0;
+  const hasSavedVisionKey = config.google_vision_api_key.trim().length > 0;
   const totalExtraKeys =
-    config.api_keys.length + config.openrouter_api_keys.length + (hasSavedPaidKey ? 1 : 0);
+    config.api_keys.length +
+    config.openrouter_api_keys.length +
+    (hasSavedPaidKey ? 1 : 0) +
+    (hasSavedSerpapiKey ? 1 : 0) +
+    (hasSavedVisionKey ? 1 : 0);
   const openRouterFreeModels = models.filter(
     (m) => (m.provider === "openrouter" || m.id.includes("/")) && m.tier === "free"
   );
@@ -571,6 +580,116 @@ export function AiSettingsPanel({
                     {opt.label}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            {/* Optional On-Demand Google Lens Reverse Image Search Keys */}
+            <div className="rounded-xl border border-sky-400/20 bg-sky-500/[0.04] p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-200">
+                  <ScanSearch className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Google Lens (On-Demand Only)</span>
+                </div>
+                <span className="rounded border border-sky-400/30 bg-sky-500/15 px-1.5 py-0.2 font-mono text-[9px] text-sky-200">
+                  MANUAL
+                </span>
+              </div>
+              <p className="text-[10px] leading-relaxed text-zinc-400">
+                Never runs automatically. Add a free SerpApi key (250 exact Google Lens searches/mo, no card) or a Google Cloud Vision key (1,000/mo), or use the $0 browser handoff.
+              </p>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-mono text-zinc-300">
+                  SerpApi Key (Exact Google Lens)
+                </label>
+                {hasSavedSerpapiKey ? (
+                  <div className="flex items-center justify-between rounded-lg border border-sky-400/30 bg-black/50 px-2.5 py-1.5 font-mono text-[10px] text-sky-200">
+                    <span>{maskKey(config.serpapi_api_key)}</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdate({ serpapi_api_key: "" })}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                      title="Remove SerpApi key"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="password"
+                      value={newSerpapiKey}
+                      onChange={(e) => setNewSerpapiKey(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && newSerpapiKey.trim()) {
+                          e.preventDefault();
+                          onUpdate({ serpapi_api_key: newSerpapiKey.trim() });
+                          setNewSerpapiKey("");
+                        }
+                      }}
+                      placeholder="SerpApi private_api_key..."
+                      className="flex-1 min-w-0 rounded-lg border border-white/12 bg-black/60 px-2 py-1 font-mono text-[10px] text-zinc-100 placeholder:text-zinc-600 focus:border-sky-400/50 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newSerpapiKey.trim()) return;
+                        onUpdate({ serpapi_api_key: newSerpapiKey.trim() });
+                        setNewSerpapiKey("");
+                      }}
+                      className="rounded-lg border border-sky-400/35 bg-sky-500/20 px-2 py-1 text-[10px] font-medium text-sky-100 hover:bg-sky-500/30 cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-mono text-zinc-300">
+                  Google Cloud Vision Key (Official WEB_DETECTION)
+                </label>
+                {hasSavedVisionKey ? (
+                  <div className="flex items-center justify-between rounded-lg border border-emerald-400/30 bg-black/50 px-2.5 py-1.5 font-mono text-[10px] text-emerald-200">
+                    <span>{maskKey(config.google_vision_api_key)}</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdate({ google_vision_api_key: "" })}
+                      className="text-zinc-400 hover:text-white cursor-pointer"
+                      title="Remove Google Cloud Vision key"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-1.5">
+                    <input
+                      type="password"
+                      value={newVisionKey}
+                      onChange={(e) => setNewVisionKey(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && newVisionKey.trim()) {
+                          e.preventDefault();
+                          onUpdate({ google_vision_api_key: newVisionKey.trim() });
+                          setNewVisionKey("");
+                        }
+                      }}
+                      placeholder="AIza... (Cloud Vision API)"
+                      className="flex-1 min-w-0 rounded-lg border border-white/12 bg-black/60 px-2 py-1 font-mono text-[10px] text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-400/50 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newVisionKey.trim()) return;
+                        onUpdate({ google_vision_api_key: newVisionKey.trim() });
+                        setNewVisionKey("");
+                      }}
+                      className="rounded-lg border border-white/18 bg-white/[0.08] px-2 py-1 text-[10px] font-medium text-zinc-100 hover:bg-white/15 cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 

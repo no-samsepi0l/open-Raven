@@ -2,9 +2,12 @@ import {
   Check,
   Crosshair,
   Globe2,
+  Hand,
   Loader2,
   Map as MapIcon,
   MapPin,
+  Radar,
+  RotateCcw,
   Search,
   X,
 } from "lucide-react";
@@ -15,6 +18,14 @@ import type {
   PredefinedSearchArea,
   SearchAreaType,
 } from "../../types/geoint";
+import {
+  TACTICAL_CIRCLE_MAX_KM,
+  TACTICAL_CIRCLE_MIN_KM,
+  formatCoordPair,
+  formatTacticalRadius,
+} from "./mapStyles";
+
+const CIRCLE_RADIUS_PRESETS_KM = [1, 5, 10, 25] as const;
 
 interface SpecificSearchOverlayProps {
   status: InvestigationStatus;
@@ -24,10 +35,13 @@ interface SpecificSearchOverlayProps {
   hoveredArea: PredefinedSearchArea | null;
   hoverPendingLabel: string | null;
   isResolvingHover: boolean;
+  isCircleDrawArmed: boolean;
   onToggleSpecificMode: (enabled: boolean) => void;
   onChangeHoverScope: (scope: SearchAreaType) => void;
   onSelectArea: (area: PredefinedSearchArea | null) => void;
   onPreviewArea: (area: PredefinedSearchArea | null) => void;
+  onSetCircleDrawArmed: (armed: boolean) => void;
+  onUpdateCircleRadiusKm: (radiusKm: number) => void;
 }
 
 function formatAreaRadius(radiusM: number): string {
@@ -43,10 +57,13 @@ export function SpecificSearchOverlay({
   hoveredArea,
   hoverPendingLabel,
   isResolvingHover,
+  isCircleDrawArmed,
   onToggleSpecificMode,
   onChangeHoverScope,
   onSelectArea,
   onPreviewArea,
+  onSetCircleDrawArmed,
+  onUpdateCircleRadiusKm,
 }: SpecificSearchOverlayProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<PredefinedSearchArea[]>([]);
@@ -69,7 +86,7 @@ export function SpecificSearchOverlay({
 
   // Real-time autocomplete (250 ms debounce) with clean request cancellation
   useEffect(() => {
-    if (!specificSearchMode || status !== "idle") return;
+    if (!specificSearchMode || status !== "idle" || hoverScope === "circle") return;
     const trimmed = query.trim();
     if (trimmed.length < 2) {
       setResults([]);
@@ -117,13 +134,15 @@ export function SpecificSearchOverlay({
     return (
       <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2">
         <div className="pointer-events-auto flex items-center gap-2 rounded-xl raven-glass-subtle border border-emerald-400/30 px-3 py-1.5 text-[11px] text-zinc-100">
-          {selectedArea.area_type === "city" ? (
+          {selectedArea.area_type === "circle" ? (
+            <Radar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+          ) : selectedArea.area_type === "city" ? (
             <MapPin className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
           ) : (
             <MapIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
           )}
           <span className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
-            Specific Search
+            {selectedArea.area_type === "circle" ? "Tactical AOI" : "Specific Search"}
           </span>
           <span className="text-zinc-600">·</span>
           <span className="font-medium text-white truncate max-w-[260px]">
@@ -137,7 +156,7 @@ export function SpecificSearchOverlay({
   return (
     <div
       ref={containerRef}
-      className="pointer-events-none absolute left-1/2 top-3 z-30 flex w-[450px] max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5"
+      className="pointer-events-none absolute left-1/2 top-3 z-30 flex w-[500px] max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-1.5"
     >
       {/* Main toggle: Global Search vs Specific Search */}
       <div className="pointer-events-auto inline-flex items-center gap-1 rounded-xl raven-glass p-1 shadow-xl">
@@ -176,12 +195,18 @@ export function SpecificSearchOverlay({
         </button>
       </div>
 
-      {/* Embedded search bar shown when "Specific Search" is active */}
+      {/* Embedded search bar / tactical circle panel shown when "Specific Search" is active */}
       {specificSearchMode && (
-        <div className="pointer-events-auto w-full rounded-2xl raven-glass border border-sky-400/25 p-2.5 text-zinc-100 shadow-2xl">
+        <div
+          className={`pointer-events-auto w-full rounded-2xl raven-glass p-2.5 text-zinc-100 shadow-2xl transition-colors ${
+            hoverScope === "circle"
+              ? "border border-emerald-400/35 shadow-[0_0_28px_rgba(16,185,129,0.14)]"
+              : "border border-sky-400/25"
+          }`}
+        >
           <div className="flex items-center gap-2">
-            {/* Region / City granularity switch (controls both map hover and search sorting) */}
-            <div className="flex items-center rounded-lg border border-white/12 bg-black/55 p-0.5 shrink-0">
+            {/* Region / City / Tactical Circle (<=25 km) granularity switch */}
+            <div className="flex items-center rounded-lg border border-white/12 bg-black/60 p-0.5 shrink-0">
               <button
                 type="button"
                 onClick={() => onChangeHoverScope("region")}
@@ -208,62 +233,215 @@ export function SpecificSearchOverlay({
                 <MapPin className="h-3 w-3" />
                 <span>City</span>
               </button>
+              <button
+                type="button"
+                onClick={() => onChangeHoverScope("circle")}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-mono font-semibold uppercase tracking-wide transition-all cursor-pointer ${
+                  hoverScope === "circle"
+                    ? "bg-emerald-500/25 text-emerald-200 border border-emerald-400/50 shadow-[0_0_12px_rgba(16,185,129,0.22)]"
+                    : "text-zinc-400 hover:text-emerald-200 border border-transparent"
+                }`}
+                title="Draw a tactical AOI circle directly on the globe (max 25 km radius)"
+              >
+                <Radar className="h-3 w-3" />
+                <span>Sector ≤25km</span>
+              </button>
             </div>
 
-            {/* Embedded search input */}
-            <div className="relative flex-1 min-w-0">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-              <input
-                ref={inputRef}
-                type="text"
-                value={query}
-                onFocus={() => {
-                  if (results.length > 0) setDropdownOpen(true);
-                }}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  if (e.target.value.trim().length >= 2) setDropdownOpen(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && results.length > 0) {
-                    e.preventDefault();
-                    onSelectArea(results[0]);
-                    onPreviewArea(null);
-                    setDropdownOpen(false);
-                    setQuery(results[0].short_name);
-                  } else if (e.key === "Escape") {
-                    setDropdownOpen(false);
-                  }
-                }}
-                placeholder={
-                  hoverScope === "city"
-                    ? "Search a city (Lyon, Rome, Tokyo...)"
-                    : "Search a region or country (Brittany, Tuscany...)"
-                }
-                className="w-full rounded-lg border border-white/12 bg-black/55 py-1.5 pl-8 pr-7 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-sky-400/55 focus:outline-none"
-              />
-              {searching ? (
-                <Loader2 className="absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 animate-spin text-sky-300" />
-              ) : query ? (
+            {hoverScope === "circle" ? (
+              <div className="flex flex-1 items-center justify-end gap-1.5 min-w-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuery("");
-                    setResults([]);
-                    setDropdownOpen(false);
-                    onPreviewArea(null);
-                  }}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
-                  title="Clear search"
+                  onClick={() => onSetCircleDrawArmed(!isCircleDrawArmed)}
+                  className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider transition-all cursor-pointer ${
+                    isCircleDrawArmed
+                      ? "border-emerald-400/55 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.22)]"
+                      : "border-white/15 bg-black/50 text-zinc-300 hover:border-emerald-400/40 hover:text-emerald-200"
+                  }`}
+                  title={
+                    isCircleDrawArmed
+                      ? "Drawing armed: click & drag on the globe (switch to Navigate to pan)"
+                      : "Switch back to click-and-drag circle drawing"
+                  }
                 >
-                  <X className="h-3.5 w-3.5" />
+                  {isCircleDrawArmed ? (
+                    <>
+                      <Crosshair className="h-3 w-3 animate-pulse" />
+                      <span>Draw Armed</span>
+                    </>
+                  ) : (
+                    <>
+                      <Hand className="h-3 w-3" />
+                      <span>Navigate</span>
+                    </>
+                  )}
                 </button>
-              ) : null}
-            </div>
+              </div>
+            ) : (
+              /* Embedded search input for Region / City */
+              <div className="relative flex-1 min-w-0">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={query}
+                  onFocus={() => {
+                    if (results.length > 0) setDropdownOpen(true);
+                  }}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    if (e.target.value.trim().length >= 2) setDropdownOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && results.length > 0) {
+                      e.preventDefault();
+                      onSelectArea(results[0]);
+                      onPreviewArea(null);
+                      setDropdownOpen(false);
+                      setQuery(results[0].short_name);
+                    } else if (e.key === "Escape") {
+                      setDropdownOpen(false);
+                    }
+                  }}
+                  placeholder={
+                    hoverScope === "city"
+                      ? "Search a city (Lyon, Rome, Tokyo...)"
+                      : "Search a region or country (Brittany, Tuscany...)"
+                  }
+                  className="w-full rounded-lg border border-white/12 bg-black/55 py-1.5 pl-8 pr-7 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:border-sky-400/55 focus:outline-none"
+                />
+                {searching ? (
+                  <Loader2 className="absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 animate-spin text-sky-300" />
+                ) : query ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      setResults([]);
+                      setDropdownOpen(false);
+                      onPreviewArea(null);
+                    }}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+                    title="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                ) : null}
+              </div>
+            )}
           </div>
 
+          {/* GeoSpy-style Military Tactical Circle Command Deck */}
+          {hoverScope === "circle" && (
+            <div className="mt-2 rounded-xl border border-emerald-400/20 bg-black/60 p-2.5 font-mono">
+              {selectedArea && selectedArea.area_type === "circle" ? (
+                (() => {
+                  const radKm = Math.max(
+                    TACTICAL_CIRCLE_MIN_KM,
+                    Math.min(TACTICAL_CIRCLE_MAX_KM, selectedArea.radius_m / 1000)
+                  );
+                  const areaKm2 = Math.PI * radKm * radKm;
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <div className="flex items-center gap-1.5 min-w-0 text-emerald-300">
+                          <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.95)] shrink-0" />
+                          <span className="uppercase tracking-wider font-semibold">AOI LOCKED</span>
+                          <span className="text-zinc-500">·</span>
+                          <span className="text-zinc-200 truncate">
+                            {formatCoordPair(selectedArea.lat, selectedArea.lng)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onSetCircleDrawArmed(true)}
+                            className="flex items-center gap-1 rounded border border-emerald-400/30 bg-emerald-500/12 px-1.5 py-0.5 text-[9px] uppercase text-emerald-200 hover:bg-emerald-500/22 cursor-pointer"
+                            title="Draw a new tactical circle"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                            <span>Redraw</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectArea(null);
+                              onSetCircleDrawArmed(true);
+                            }}
+                            className="flex items-center gap-0.5 rounded border border-white/12 bg-white/[0.04] px-1.5 py-0.5 text-[9px] uppercase text-zinc-300 hover:bg-white/12 hover:text-white cursor-pointer"
+                            title="Clear tactical circle"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                            <span>Clear</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-[9px] uppercase tracking-wider text-zinc-400 shrink-0">
+                          RAD
+                        </span>
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={TACTICAL_CIRCLE_MAX_KM}
+                          step={0.1}
+                          value={Number(radKm.toFixed(2))}
+                          onChange={(e) => onUpdateCircleRadiusKm(parseFloat(e.target.value))}
+                          className="h-1 flex-1 accent-emerald-400 cursor-pointer"
+                        />
+                        <span className="w-[66px] text-right text-[11px] font-semibold text-emerald-200 shrink-0">
+                          {formatTacticalRadius(radKm)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[9px]">
+                        <div className="flex items-center gap-1">
+                          {CIRCLE_RADIUS_PRESETS_KM.map((preset) => {
+                            const active = Math.abs(radKm - preset) < 0.15;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => onUpdateCircleRadiusKm(preset)}
+                                className={`rounded border px-1.5 py-0.5 uppercase transition-colors cursor-pointer ${
+                                  active
+                                    ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 font-semibold"
+                                    : "border-white/10 bg-white/[0.03] text-zinc-400 hover:border-emerald-400/35 hover:text-emerald-200"
+                                }`}
+                              >
+                                {preset} km
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <span className="text-zinc-400">
+                          AREA {areaKm2 >= 100 ? Math.round(areaKm2) : areaKm2.toFixed(1)} KM² · MAX 25 KM
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <div className="flex items-center gap-2 text-emerald-200/90 min-w-0">
+                    <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                    <span className="truncate">
+                      {isCircleDrawArmed
+                        ? "CLICK & DRAG ON GLOBE TO PULL ≤ 25 KM SECTOR · SHIFT+DRAG TO PAN"
+                        : "NAVIGATE MODE · CLICK 'DRAW ARMED' TO PULL SECTOR"}
+                    </span>
+                  </div>
+                  <span className="rounded border border-emerald-400/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] text-emerald-300 shrink-0">
+                    MAX 25 KM
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Suggestion list with highlighted map preview on hover */}
-          {dropdownOpen && (results.length > 0 || searchError) && (
+          {hoverScope !== "circle" && dropdownOpen && (results.length > 0 || searchError) && (
             <div
               className="mt-2 max-h-52 overflow-y-auto rounded-xl border border-white/10 bg-zinc-950/95 p-1 shadow-xl"
               onMouseLeave={() => onPreviewArea(null)}
@@ -321,7 +499,8 @@ export function SpecificSearchOverlay({
             </div>
           )}
 
-          {/* Status bar: locked area OR live map hover */}
+          {/* Status bar: locked area OR live map hover (Region / City modes) */}
+          {hoverScope !== "circle" && (
           <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/10 pt-2 text-[10px]">
             {selectedArea ? (
               <>
@@ -329,7 +508,7 @@ export function SpecificSearchOverlay({
                   <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
                   <span className="font-semibold truncate">{selectedArea.label}</span>
                   <span className="font-mono text-[9px] text-emerald-300/80 shrink-0">
-                    ({selectedArea.area_type === "city" ? "City" : "Region"} ·{" "}
+                    ({selectedArea.area_type === "circle" ? "Sector" : selectedArea.area_type === "city" ? "City" : "Region"} ·{" "}
                     {formatAreaRadius(selectedArea.radius_m)})
                   </span>
                 </div>
@@ -377,6 +556,7 @@ export function SpecificSearchOverlay({
               </div>
             )}
           </div>
+          )}
         </div>
       )}
     </div>

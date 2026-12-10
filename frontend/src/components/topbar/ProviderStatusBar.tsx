@@ -15,6 +15,7 @@ const SHORT_LABELS: Record<ProviderStatusItem["id"], string> = {
   mapillary: "Mapillary",
   wikimedia: "Wiki",
   geograph: "Geograph",
+  google_lens: "Lens",
   streetlevel_plugin: "StreetLvl",
   local_pytorch_vpr: "PyTorch",
 };

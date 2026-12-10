@@ -216,9 +216,9 @@ def test_api_models_proxy_security_and_cancel() -> None:
         r_prov = client.get("/api/providers/status")
         assert r_prov.status_code == 200
         providers_payload = r_prov.json()["providers"]
-        assert len(providers_payload) == 11
+        assert len(providers_payload) == 12
         prov_ids = {p["id"] for p in providers_payload}
-        assert {"gemini", "openrouter", "kartaview", "geograph", "streetlevel_plugin"} <= prov_ids
+        assert {"gemini", "openrouter", "kartaview", "geograph", "google_lens", "streetlevel_plugin"} <= prov_ids
 
         # Secure proxy: valid ID succeeds, nonexistent ID or path traversal -> 404
         r_photo = client.get(photo_url)

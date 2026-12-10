@@ -43,6 +43,7 @@ from backend.schemas.models import (
     GeoAreaOption,
     GeoAreaPointResponse,
     GeoAreaSearchResponse,
+    GoogleLensSearchResponse,
     ModelConfigOverride,
     ModelsResponse,
     ProvidersStatusResponse,
@@ -58,6 +59,7 @@ from backend.tools.local_ocr import get_local_ocr_status
 from backend.tools.local_vision_vpr import get_local_vision_status
 from backend.tools.neural_geo_prior import get_neural_geo_prior_status
 from backend.tools.osm_geospatial import geocode_osm
+from backend.tools.reverse_image import run_google_lens_search
 from backend.tools.tool_registry import build_default_tool_bundle
 
 _START_TIME = time.monotonic()
@@ -528,6 +530,23 @@ def create_api_router(
                 detail="Active (keyless UK & Ireland archive)" if "geograph" in active_img else "Disabled (provider not registered)",
             ),
             ProviderStatusItem(
+                id="google_lens",
+                name="Google Lens (On-Demand)",
+                status="ready" if (cfg.has_serpapi_key or cfg.has_google_vision_key) else "disabled",
+                requires_key=True,
+                configured=cfg.has_serpapi_key or cfg.has_google_vision_key,
+                detail=(
+                    "Ready on-demand (SerpApi Google Lens"
+                    + (" + Google Cloud Vision)" if cfg.has_google_vision_key else ")")
+                    if cfg.has_serpapi_key
+                    else (
+                        "Ready on-demand (Google Cloud Vision Web Detection)"
+                        if cfg.has_google_vision_key
+                        else "On-demand only: add free SerpApi/Vision key in AI Settings, or use $0 Copy & Open lens.google.com"
+                    )
+                ),
+            ),
+            ProviderStatusItem(
                 id="streetlevel_plugin",
                 name="Streetlevel Multi-Region Plugin",
                 status="ready" if sl_active else "disabled",
@@ -805,11 +824,15 @@ def create_api_router(
             session.state.current_cycle = 2
             session.state.zone_history.append(
                 GeoZone(
-                    level="city" if predefined_area.area_type == "city" else "region",
+                    level=(
+                        "district"
+                        if predefined_area.area_type == "circle"
+                        else ("city" if predefined_area.area_type == "city" else "region")
+                    ),
                     label=predefined_area.label,
                     center_lat=predefined_area.lat,
                     center_lng=predefined_area.lng,
-                    radius_km=max(0.5, round(predefined_area.radius_m / 1000.0, 2)),
+                    radius_km=max(0.15, round(predefined_area.radius_m / 1000.0, 2)),
                 )
             )
             initial_focus_constraint = {
@@ -1034,15 +1057,38 @@ def create_api_router(
         session.cancel_event.clear()
         session.event_bus.reopen()
 
+        if payload.custom_circle_aoi and session.state.current_cycle >= 3:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tactical circle search (<= 25 km) is only available before Cycle 1 and between Cycles 1-2 and 2-3.",
+            )
+
         focus_constraint: dict[str, object] | None = None
         if payload.mode == "continue_zone" and payload.focus_lat is not None and payload.focus_lng is not None:
+            effective_radius_m = (
+                min(25_000.0, max(150.0, float(payload.focus_radius_m)))
+                if payload.custom_circle_aoi
+                else float(payload.focus_radius_m)
+            )
             focus_constraint = {
                 "target_stage": payload.target_stage,
                 "focus_label": payload.focus_label or "Selected zone",
                 "focus_lat": payload.focus_lat,
                 "focus_lng": payload.focus_lng,
-                "focus_radius_m": payload.focus_radius_m,
+                "focus_radius_m": effective_radius_m,
             }
+            if payload.custom_circle_aoi:
+                focus_constraint["predefined_area_type"] = "circle"
+                focus_constraint["custom_circle_aoi"] = True
+                session.state.predefined_area = PredefinedSearchArea(
+                    id=f"circle_{round(payload.focus_lat, 4)}_{round(payload.focus_lng, 4)}",
+                    label=payload.focus_label or f"Tactical AOI ({effective_radius_m / 1000:.1f} km)",
+                    short_name=f"AOI · {effective_radius_m / 1000:.1f} km",
+                    area_type="circle",
+                    lat=payload.focus_lat,
+                    lng=payload.focus_lng,
+                    radius_m=effective_radius_m,
+                )
         elif payload.mode == "retry_exclude":
             focus_constraint = {"target_stage": payload.target_stage}
             if session.state.predefined_area is not None:
@@ -1339,6 +1385,104 @@ def create_api_router(
             state.verdict = None
 
         return state
+
+    @router.post("/reverse-image/google-lens", response_model=GoogleLensSearchResponse)
+    async def google_lens_reverse_search(
+        image: UploadFile | None = File(default=None),
+        investigation_id: str | None = Form(default=None),
+        crop_bbox: str | None = Form(default=None),
+        search_type: Literal["all", "exact_matches", "visual_matches"] = Form(default="all"),
+        engine: Literal["auto", "serpapi_lens", "google_vision"] = Form(default="auto"),
+        serpapi_api_key: str | None = Form(default=None),
+        google_vision_api_key: str | None = Form(default=None),
+    ) -> GoogleLensSearchResponse:
+        """
+        100% user-triggered on-demand Google Lens / Google Cloud Vision reverse image search.
+        Works at ANY time: before Cycle 1 (with an uploaded image), during a cycle, between cycles,
+        or after Final Result. Never invoked automatically by any agent.
+        """
+        session = store.get(investigation_id) if investigation_id else None
+        raw_bytes: bytes | None = None
+        max_bytes = cfg.max_upload_mb * 1024 * 1024
+
+        if image is not None:
+            raw_bytes = await image.read()
+            if not raw_bytes:
+                raw_bytes = None
+            elif len(raw_bytes) > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Image too large (max {cfg.max_upload_mb} MB).",
+                )
+
+        if raw_bytes is None and session is not None:
+            if session.original_image_path.is_file():
+                raw_bytes = session.original_image_path.read_bytes()
+            elif session.gemini_image_path.is_file():
+                raw_bytes = session.gemini_image_path.read_bytes()
+
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide an image file or an active investigation_id to run Google Lens.",
+            )
+
+        parsed_bbox: list[int] | None = None
+        if crop_bbox and crop_bbox.strip():
+            try:
+                raw_box = json.loads(crop_bbox)
+                if isinstance(raw_box, list) and len(raw_box) == 4:
+                    parsed_bbox = [int(round(float(v))) for v in raw_box]
+            except Exception:
+                parsed_bbox = None
+
+        eff_serpapi = (serpapi_api_key or "").strip() or cfg.serpapi_api_key.strip()
+        eff_vision = (google_vision_api_key or "").strip() or cfg.google_vision_api_key.strip()
+
+        try:
+            response, new_samples = await run_google_lens_search(
+                image_bytes=raw_bytes,
+                crop_bbox_0_1000=parsed_bbox,
+                search_type=search_type,
+                engine_preference=engine,
+                serpapi_api_key=eff_serpapi,
+                google_vision_api_key=eff_vision,
+                investigation_id=session.state.investigation_id if session is not None else None,
+                current_cycle=session.state.current_cycle if session is not None else 1,
+                session_store=store if session is not None else None,
+                user_agent=cfg.http_user_agent,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        if session is not None and new_samples:
+            existing_by_url = {s.page_url: s for s in session.state.reverse_image_samples}
+            merged = list(session.state.reverse_image_samples)
+            for s in new_samples:
+                if s.page_url not in existing_by_url:
+                    merged.append(s)
+                    existing_by_url[s.page_url] = s
+            merged.sort(
+                key=lambda s: (
+                    2 if s.user_decision == "confirmed" else (0 if s.user_decision == "rejected" else 1),
+                    1 if s.match_type == "exact_match" else 0,
+                    s.similarity_score,
+                ),
+                reverse=True,
+            )
+            session.state.reverse_image_samples = merged[:15]
+            if not session.event_bus.is_closed:
+                session.event_bus.emit(
+                    "reverse_samples_ready",
+                    {"samples": [s.model_dump(mode="json") for s in session.state.reverse_image_samples]},
+                    agent="UserAnalyst",
+                    cycle=session.state.current_cycle,
+                )
+
+        return response
 
     @router.post("/investigations/{investigation_id}/reverse-samples/{sample_id}")
     async def update_reverse_sample_decision(

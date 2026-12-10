@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { AgentGraphModal } from "./components/agents/AgentGraphModal";
 import { DossierPanel } from "./components/left-panel/DossierPanel";
 import { TacticalGlobeMap } from "./components/map/TacticalGlobeMap";
+import { GoogleLensModal } from "./components/modals/GoogleLensModal";
 import { PhotoCropModal } from "./components/modals/PhotoCropModal";
 import { FeedAndComparePanel } from "./components/right-panel/FeedAndComparePanel";
 import { TopBar } from "./components/topbar/TopBar";
@@ -42,6 +43,7 @@ export function App() {
     stepBackCycle,
     retryCycle,
     dismissWorkflowError,
+    mergeReverseSamples,
     setReverseSampleDecision,
     lockFinalResult,
     cancel,
@@ -56,6 +58,11 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [agentGraphOpen, setAgentGraphOpen] = useState(false);
   const [cropQueue, setCropQueue] = useState<CropQueueState | null>(null);
+  const [googleLensTarget, setGoogleLensTarget] = useState<{
+    imageUrl: string;
+    filename: string | null;
+    isPrimary: boolean;
+  } | null>(null);
   const originalPrimaryFileRef = useRef<File | null>(null);
   const lastPrimaryProximityRef = useRef<PhotoProximityRelation>("exact_spot");
 
@@ -136,6 +143,7 @@ export function App() {
             onRecropPrimary={
               state.imageUrl && state.status === "idle" ? handleRequestRecropPrimary : undefined
             }
+            onOpenGoogleLens={(target) => setGoogleLensTarget(target)}
           />
         </div>
 
@@ -186,6 +194,16 @@ export function App() {
           onDismissError={dismissWorkflowError}
           onLockFinal={(candId) => void lockFinalResult(candId)}
           onCancel={() => void cancel()}
+          onOpenGoogleLens={
+            state.imageUrl
+              ? () =>
+                  setGoogleLensTarget({
+                    imageUrl: state.imageUrl!,
+                    filename: state.filename,
+                    isPrimary: true,
+                  })
+              : undefined
+          }
         />
 
         {drawerOpen && (
@@ -242,6 +260,21 @@ export function App() {
           onCancel={() => setCropQueue(null)}
         />
       )}
+
+      <GoogleLensModal
+        open={googleLensTarget !== null}
+        imageUrl={googleLensTarget?.imageUrl ?? null}
+        imageFile={googleLensTarget?.isPrimary && !state.investigationId ? pendingFile : null}
+        filename={googleLensTarget?.filename ?? state.filename}
+        investigationId={googleLensTarget?.isPrimary ? state.investigationId : null}
+        sessionSamples={state.reverseSamples}
+        serpapiApiKey={config.serpapi_api_key}
+        googleVisionApiKey={config.google_vision_api_key}
+        onSaveSerpapiKey={(key) => updateConfig({ serpapi_api_key: key })}
+        onSamplesReceived={(samples) => mergeReverseSamples(samples)}
+        onDecideReverseSample={(id, dec) => void setReverseSampleDecision(id, dec)}
+        onClose={() => setGoogleLensTarget(null)}
+      />
     </div>
   );
 }

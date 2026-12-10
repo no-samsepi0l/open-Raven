@@ -220,7 +220,6 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
         "run_overpass_ql",
         "osm_proximity_search",
         "wikidata_spatial_search",
-        "reverse_image_search",
         "osm_village_topology_search",
         "osm_road_geometry_search",
         "dem_horizon_search",
@@ -237,7 +236,7 @@ def test_tool_bundle_declarations_valid_for_gemini_sdk_and_provider_status() -> 
 
     # Verify strict validity in google-genai SDK types.Tool
     tool_obj = types.Tool(function_declarations=bundle.declarations)
-    assert len(tool_obj.function_declarations or []) == 19
+    assert len(tool_obj.function_declarations or []) == 18
 
     app = create_app(settings=settings)
     with TestClient(app) as client:

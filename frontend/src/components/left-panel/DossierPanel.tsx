@@ -11,6 +11,7 @@ import {
   Layers,
   MapPin,
   RefreshCw,
+  ScanSearch,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -46,6 +47,7 @@ interface DossierPanelProps {
   onUpdateAdditionalPhotoProximity: (photoId: string, proximity: PhotoProximityRelation) => void;
   onRemoveAdditionalPhoto: (photoId: string) => void;
   onRecropPrimary?: () => void;
+  onOpenGoogleLens?: (target: { imageUrl: string; filename: string | null; isPrimary: boolean }) => void;
 }
 
 function formatPlatformLabel(raw: string): string {
@@ -98,6 +100,7 @@ export function DossierPanel({
   onUpdateAdditionalPhotoProximity,
   onRemoveAdditionalPhoto,
   onRecropPrimary,
+  onOpenGoogleLens,
 }: DossierPanelProps) {
   const [dragActive, setDragActive] = useState(false);
   const [cluesOpen, setCluesOpen] = useState(true);
@@ -170,6 +173,23 @@ export function DossierPanel({
         />
         {imageUrl && (
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenGoogleLens && viewerImageUrl && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenGoogleLens({
+                    imageUrl: viewerImageUrl,
+                    filename: activeExtra ? activeExtra.filename : filename,
+                    isPrimary: activeExtra === null,
+                  })
+                }
+                className="flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200 hover:border-sky-300/60 hover:bg-sky-500/25 hover:text-white transition-colors cursor-pointer"
+                title="Open on-demand Google Lens reverse image search (available at any time)"
+              >
+                <ScanSearch className="h-3 w-3" />
+                <span>Lens</span>
+              </button>
+            )}
             {onRecropPrimary && status === "idle" && (
               <button
                 type="button"

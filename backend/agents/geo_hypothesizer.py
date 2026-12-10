@@ -40,7 +40,6 @@ from backend.tools.cycle3_street_hunter import run_cycle3_local_street_hunt
 from backend.tools.geometa_rag import build_forensic_geometa_brief
 from backend.tools.osm_geospatial import search_brand_across_region_osm
 from backend.tools.overpass_validator import OverpassValidationError, validate_overpass_ql
-from backend.tools.reverse_image import reverse_image_search_and_verify
 from backend.tools.spatial_intersection import (
     build_flora_footprint_element,
     compute_cycle2_grid_intersection,
@@ -126,7 +125,6 @@ _CYCLE1_CORE_TOOLS: frozenset[str] = frozenset(
         "wiki_lookup",
         "geocode_place",
         "osm_regional_brand_search",
-        "reverse_image_search",
         "zoom_inspect_image",
         "geometa_lookup",
     }
@@ -2491,70 +2489,5 @@ class GeoHypothesizerAgent(BaseAgent):
                         }
                     )
 
-        # 2. Automatic generation of AI-triaged reverse image search samples (shown to the user)
-        # Only run automatically when a genuine landmark, business sign, or SerpApi visual-Lens key is available
-        # (skip generic suburban houses / plain roads where text-to-image DuckDuckGo search wastes 22s with ~0% recall).
-        cfg = get_settings()
-        has_landmark_clue = any(c.category == "landmark" for c in forensic.clues)
-        has_business_clue = any(c.category == "business_sign" for c in forensic.clues)
-        should_auto_reverse = bool(cfg.serpapi_api_key) or has_landmark_clue or has_business_clue
-        if should_auto_reverse and not ctx.state.reverse_image_samples and not ctx.is_time_budget_low(reserve_s=18.0):
-            rev_queries = [
-                h.replace("[reverse_query]", "").strip()
-                for h in forensic.initial_region_hints
-                if h.startswith("[reverse_query]")
-            ]
-            best_arch_clue = next(
-                (
-                    c
-                    for c in sorted(forensic.clues, key=lambda x: x.confidence, reverse=True)
-                    if c.category in ("landmark", "business_sign", "architecture") and c.bbox is not None
-                ),
-                None,
-            )
-            primary_vq = rev_queries[0] if rev_queries else ""
-            secondary_vq = rev_queries[1] if len(rev_queries) > 1 else None
-            if not primary_vq and best_arch_clue is not None:
-                region_lbl = (
-                    sec_cities[0]
-                    if sec_cities
-                    else (top_cz.label if top_cz else (forensic.initial_region_hints[0] if forensic.initial_region_hints else ""))
-                )
-                primary_vq = f"{best_arch_clue.label} {region_lbl}".strip()
-
-            if primary_vq:
-                crop_box = best_arch_clue.bbox.as_list() if best_arch_clue and best_arch_clue.bbox else None
-                try:
-                    rev_outcome, rev_ms = await asyncio.wait_for(
-                        reverse_image_search_and_verify(
-                            visual_query=primary_vq,
-                            secondary_query=secondary_vq,
-                            ctx=ctx,
-                            crop_bbox_0_1000=crop_box,
-                            serpapi_api_key=cfg.serpapi_api_key,
-                            user_agent=ctx.http_user_agent,
-                        ),
-                        timeout=15.0,
-                    )
-                    ws_rev = WebSearchRecord(
-                        id=f"rev_{uuid.uuid4().hex[:8]}",
-                        cycle=1,
-                        source="reverse_image",
-                        query=f"[AI Samples] {primary_vq}",
-                        result_count=len(ctx.state.reverse_image_samples),
-                        snippets=[
-                            {
-                                "title": f"[{s.similarity_score}%] {s.extracted_location or s.title}",
-                                "url": s.page_url,
-                                "snippet": s.ai_rationale,
-                            }
-                            for s in ctx.state.reverse_image_samples[:4]
-                        ],
-                        duration_ms=rev_ms,
-                    )
-                    ctx.state.web_searches.append(ws_rev)
-                    ctx.emit("web_search", ws_rev.model_dump(mode="json"), agent=self.name)
-                    # Only pass to the AI as automatic evidence if >= 95%!
-                    tool_traces.append({"tool": "reverse_image_search", "result": rev_outcome})
-                except Exception as rev_exc:
-                    logger.warning("Cycle 1 automatic reverse-image pre-sweep failed: %s", rev_exc)
+        # Note: Google Lens reverse image search is strictly 100% user-triggered on-demand
+        # (via POST /api/reverse-image/google-lens) and NEVER executed automatically during cycles.

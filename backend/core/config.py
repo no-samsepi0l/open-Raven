@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     # Optional geospatial & OSINT providers
     mapillary_access_token: str = Field(default="", alias="MAPILLARY_ACCESS_TOKEN")
     serpapi_api_key: str = Field(default="", alias="SERPAPI_API_KEY")
+    google_vision_api_key: str = Field(default="", alias="GOOGLE_VISION_API_KEY")
     enable_streetlevel_plugin: bool = Field(default=False, alias="ENABLE_STREETLEVEL_PLUGIN")
     chipoint2_gallery_path: str = Field(default="", alias="CHIPOINT2_GALLERY_PATH")
 
@@ -130,6 +131,16 @@ class Settings(BaseSettings):
     @property
     def has_mapillary_token(self) -> bool:
         return bool(self.mapillary_access_token.strip())
+
+    @property
+    def has_serpapi_key(self) -> bool:
+        k = self.serpapi_api_key.strip()
+        return bool(k and k != "your_serpapi_key_here")
+
+    @property
+    def has_google_vision_key(self) -> bool:
+        k = self.google_vision_api_key.strip()
+        return bool(k and k != "your_google_vision_api_key_here")
 
     def resolve_model_config(self, override: ModelConfigOverride | None = None) -> ResolvedModelConfig:
         """Merge .env defaults with per-request dynamic overrides."""

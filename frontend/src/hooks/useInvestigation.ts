@@ -917,6 +917,21 @@ export function useInvestigation() {
     }
   }, [closeStream, predefinedArea, specificSearchMode, state.currentCycle, state.investigationId]);
 
+  const mergeReverseSamples = useCallback((incoming: ReverseImageSample[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setState((prev) => {
+      const byUrl = new Map(prev.reverseSamples.map((s) => [s.page_url, s]));
+      const merged = [...prev.reverseSamples];
+      for (const sample of incoming) {
+        if (!byUrl.has(sample.page_url)) {
+          merged.push(sample);
+          byUrl.set(sample.page_url, sample);
+        }
+      }
+      return { ...prev, reverseSamples: merged.slice(0, 15) };
+    });
+  }, []);
+
   const setReverseSampleDecision = useCallback(
     async (sampleId: string, decision: "pending" | "confirmed" | "rejected") => {
       const invId = state.investigationId;
@@ -929,10 +944,15 @@ export function useInvestigation() {
       if (!invId) return;
       try {
         const updated = await decideReverseSample(invId, sampleId, decision);
-        setState((prev) => ({
-          ...prev,
-          reverseSamples: prev.reverseSamples.map((s) => (s.id === sampleId ? updated : s)),
-        }));
+        setState((prev) => {
+          const exists = prev.reverseSamples.some((s) => s.id === sampleId);
+          return {
+            ...prev,
+            reverseSamples: exists
+              ? prev.reverseSamples.map((s) => (s.id === sampleId ? updated : s))
+              : [updated, ...prev.reverseSamples],
+          };
+        });
       } catch {
         // keep optimistic UI decision
       }
@@ -956,6 +976,7 @@ export function useInvestigation() {
     stepBackCycle,
     retryCycle,
     dismissWorkflowError,
+    mergeReverseSamples,
     setReverseSampleDecision,
     lockFinalResult,
     cancel,

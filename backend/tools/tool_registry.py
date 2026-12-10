@@ -30,7 +30,6 @@ from backend.tools.osm_geospatial import (
 )
 from backend.tools.overture_places import search_overture_places
 from backend.tools.qlever_osm import search_qlever_osm_spatial
-from backend.tools.reverse_image import reverse_image_search_and_verify
 from backend.tools.solar_calc import compute_solar_position, parse_exif_datetime
 from backend.tools.weather_archive import evaluate_shadow_ratio_band, verify_historical_weather_batch
 from backend.tools.web_search import (
@@ -221,32 +220,6 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "radius_km": types.Schema(type=types.Type.NUMBER, description="Radius in km (0.2 to 10.0)."),
                 },
                 required=["lat", "lng"],
-            ),
-        ),
-        types.FunctionDeclaration(
-            name="reverse_image_search",
-            description=(
-                "Critical reverse image search (Google Images/Lens if a SerpApi key is set + Wikimedia Commons + DuckDuckGo Images) "
-                "with strict multimodal visual verification: ONLY ACCEPTS A RESULT IF THE EXACT PHYSICAL IDENTITY OF THE BUILDING "
-                "OR PLACE IS >= 95%. Below 95%, the tool automatically rejects lookalikes."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "visual_query": types.Schema(
-                        type=types.Type.STRING,
-                        description=(
-                            "Precise visual/OCR description of the distinctive building, church, castle, monument, storefront, or terrain feature "
-                            "to search by image match."
-                        ),
-                    ),
-                    "crop_bbox": types.Schema(
-                        type=types.Type.ARRAY,
-                        items=types.Schema(type=types.Type.INTEGER),
-                        description="Optional: bounding box [ymin, xmin, ymax, xmax] on [0, 1000] isolating the target building/landmark.",
-                    ),
-                },
-                required=["visual_query"],
             ),
         ),
         types.FunctionDeclaration(
@@ -834,53 +807,6 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "timezone_source": "exif_offset" if dt.tzinfo is not None else "estimated_local_longitude",
                 }
         return {"count": len(items), "places": items, "solar_check": solar_info}
-
-    async def _handle_reverse_image(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
-        visual_query = str(args.get("visual_query") or "").strip()
-        raw_bbox = args.get("crop_bbox")
-        crop_bbox = (
-            [int(x) for x in raw_bbox[:4]]
-            if isinstance(raw_bbox, list) and len(raw_bbox) == 4
-            else None
-        )
-        outcome, duration_ms = await reverse_image_search_and_verify(
-            visual_query=visual_query,
-            ctx=ctx,
-            crop_bbox_0_1000=crop_bbox,
-            serpapi_api_key=cfg.serpapi_api_key,
-            user_agent=cfg.http_user_agent,
-        )
-        verified_list = outcome.get("verified_matches") or []
-        snippets = (
-            [
-                {
-                    "title": f"[VERIFIED {m['identity_score']}%] {m['title']}",
-                    "url": str(m.get("url") or ""),
-                    "snippet": str(m.get("justification") or ""),
-                }
-                for m in verified_list
-            ]
-            if outcome.get("accepted")
-            else [
-                {
-                    "title": f"[REJECTED < 95% (max {outcome.get('best_rejected_score', 0)}%)] Lookalikes discarded",
-                    "url": "",
-                    "snippet": str(outcome.get("message") or ""),
-                }
-            ]
-        )
-        record = WebSearchRecord(
-            id=f"rev_{uuid.uuid4().hex[:8]}",
-            cycle=ctx.state.current_cycle,
-            source="reverse_image",
-            query=f"[Reverse >=95%] {visual_query}",
-            result_count=len(verified_list),
-            snippets=snippets,
-            duration_ms=duration_ms,
-        )
-        ctx.state.web_searches.append(record)
-        ctx.emit("web_search", record.model_dump(mode="json"), agent="GeoHypothesizerAgent")
-        return outcome
 
     async def _handle_village_topology(args: dict[str, Any], ctx: AgentContext) -> dict[str, Any]:
         purpose = str(args.get("purpose") or "OSM village/road topology").strip()
@@ -1653,7 +1579,6 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             "run_overpass_ql": _handle_overpass_ql,
             "osm_proximity_search": _handle_osm_proximity,
             "wikidata_spatial_search": _handle_wikidata_spatial,
-            "reverse_image_search": _handle_reverse_image,
             "osm_village_topology_search": _handle_village_topology,
             "osm_road_geometry_search": _handle_road_geometry,
             "dem_horizon_search": _handle_dem_horizon,

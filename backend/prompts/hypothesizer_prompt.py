@@ -84,9 +84,9 @@ def _format_causal_scene_block(forensic: ForensicReport) -> str:
 
 def build_hypothesizer_system_instruction(has_live_tools: bool) -> str:
     tools_guidance = (
-        "HIGH-PRECISION METHODOLOGY WITH LIVE TOOLS (MULTI-ZONE INTERSECTION -> REVERSE SEARCH >=95% -> EXACT VILLAGE/STREET):\n"
+        "HIGH-PRECISION METHODOLOGY WITH LIVE TOOLS (MULTI-ZONE INTERSECTION -> OSINT TRIANGULATION -> EXACT VILLAGE/STREET):\n"
         "You have access to `zoom_inspect_image`, `geometa_lookup`, `qlever_osm_spatial_search`, `overture_places_search`, "
-        "`flora_biogeography_search`, `historical_weather_verify`, `osm_regional_brand_search`, `reverse_image_search`, "
+        "`flora_biogeography_search`, `historical_weather_verify`, `osm_regional_brand_search`, "
         "`osm_road_geometry_search`, `dem_horizon_search`, `osm_village_topology_search`, `osm_proximity_search`, "
         "`mapillary_vtp_features_search`, `crossview_osm_match`, `web_search`, `wiki_lookup`, `wikidata_spatial_search`, "
         "`geocode_place`, and `run_overpass_ql`.\n"
@@ -129,12 +129,10 @@ def build_hypothesizer_system_instruction(has_live_tools: bool) -> str:
         "     to compare the skyline profile against real DEM elevation tiles and rule out mismatched slopes/plains.\n"
         "   - In Cycle 2/3, combine `mapillary_vtp_features_search` and `crossview_osm_match` with Overpass/proximity queries to "
         "     pinpoint exact intersections and validate road/building geometry before proposing street-level coordinates.\n"
-        "3. CRITICAL REVERSE IMAGE SEARCH (`reverse_image_search` — STRICT >= 95% THRESHOLD):\n"
-        "   - If a notable building, bell tower, landmark, distinctive facade, or rare sign is visible, call "
-        "     `reverse_image_search` (with `crop_bbox` when helpful).\n"
-        "   - MANDATORY SKEPTICISM: if the tool returns `accepted: false` (< 95% exact physical identity), "
-        "     100% IGNORE its leads so you are never trapped by a lookalike building in another city!\n"
-        "   - Conversely, if `accepted: true` (>= 95%), immediately lock onto that exact spot via `geocode_place`.\n"
+        "3. USER-CONFIRMED GOOGLE LENS ANCHORS (ON-DEMAND ONLY):\n"
+        "   - Reverse image search is strictly triggered manually by the analyst via Google Lens.\n"
+        "   - If the user has explicitly confirmed a Google Lens match in the prompt context, prioritize verifying and "
+        "     locking its exact coordinates via `geocode_place` and Overpass. Ignore any match marked rejected.\n"
         "4. OCR / SIGN / ROAD CROSS-CHECKING (`web_search` + `geocode_place` + `osm_proximity_search`):\n"
         "   - Batch multiple tool calls in parallel in the SAME turn (up to 3 tool rounds per cycle).\n"
         "   - Cross-reference adjacent business signs, phone area codes, road numbers, transit lines, and house numbers.\n"

@@ -9,6 +9,7 @@ import {
   Cpu,
   Crosshair,
   ExternalLink,
+  Hand,
   Images,
   Layers,
   Loader2,
@@ -16,7 +17,9 @@ import {
   Map as MapIcon,
   MapPin,
   Play,
+  Radar,
   RotateCcw,
+  ScanSearch,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -36,9 +39,18 @@ import type {
   NeuralGeoCluster,
   PredefinedSearchArea,
   ReverseImageSample,
+  TacticalCircleAoi,
   ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
+import {
+  TACTICAL_CIRCLE_MAX_KM,
+  TACTICAL_CIRCLE_MIN_KM,
+  formatCoordPair,
+  formatTacticalRadius,
+} from "./mapStyles";
+
+const SECTOR_RADIUS_PRESETS_KM = [1, 5, 10, 25] as const;
 
 interface CenterWorkflowOverlayProps {
   hasPendingFile: boolean;
@@ -67,6 +79,14 @@ interface CenterWorkflowOverlayProps {
   defaultThinking: ThinkingLevel;
   defaultTimeBudget: number | null;
   baseOverride: ModelConfigOverride;
+  canDrawBetweenCycles: boolean;
+  betweenCycleCircleMode: boolean;
+  betweenCycleCircle: TacticalCircleAoi | null;
+  isCircleDrawArmed: boolean;
+  onToggleBetweenCycleCircleMode: (enabled: boolean) => void;
+  onSetCircleDrawArmed: (armed: boolean) => void;
+  onUpdateBetweenCycleRadiusKm: (radiusKm: number) => void;
+  onClearBetweenCycleCircle: () => void;
   onToggleSpecificSearchMode: (enabled: boolean) => void;
   onSelectCandidate: (id: string) => void;
   onDecideReverseSample: (sampleId: string, decision: "pending" | "confirmed" | "rejected") => void;
@@ -77,6 +97,7 @@ interface CenterWorkflowOverlayProps {
   onDismissError: () => void;
   onLockFinal: (candidateId?: string | null) => void;
   onCancel: () => void;
+  onOpenGoogleLens?: () => void;
 }
 
 const TIME_CHOICES: Array<{ value: number | null; label: string }> = [
@@ -168,6 +189,14 @@ export function CenterWorkflowOverlay({
   defaultThinking,
   defaultTimeBudget,
   baseOverride,
+  canDrawBetweenCycles,
+  betweenCycleCircleMode,
+  betweenCycleCircle,
+  isCircleDrawArmed,
+  onToggleBetweenCycleCircleMode,
+  onSetCircleDrawArmed,
+  onUpdateBetweenCycleRadiusKm,
+  onClearBetweenCycleCircle,
   onToggleSpecificSearchMode,
   onSelectCandidate,
   onDecideReverseSample,
@@ -178,6 +207,7 @@ export function CenterWorkflowOverlay({
   onDismissError,
   onLockFinal,
   onCancel,
+  onOpenGoogleLens,
 }: CenterWorkflowOverlayProps) {
   const [chosenBudget, setChosenBudget] = useState<number | null>(defaultTimeBudget);
   const [chosenThinking, setChosenThinking] = useState<ThinkingLevel>(defaultThinking);
@@ -240,8 +270,10 @@ export function CenterWorkflowOverlay({
     const canLaunchSpecific = !specificSearchMode || predefinedArea !== null;
     const launchLabel = specificSearchMode
       ? predefinedArea
-        ? `Launch Cycle 2 · District / Zone in ${predefinedArea.short_name}`
-        : "Select a region or city on the map"
+        ? predefinedArea.area_type === "circle"
+          ? `Launch Cycle 2 · Scan Sector (${predefinedArea.short_name})`
+          : `Launch Cycle 2 · District / Zone in ${predefinedArea.short_name}`
+        : "Select a region, city or draw a ≤ 25 km sector on the map"
       : "Launch Cycle 1 · Region / City";
 
     if (specificSearchMode) {
@@ -249,8 +281,16 @@ export function CenterWorkflowOverlay({
         <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl raven-glass border border-sky-400/25 p-3.5 text-zinc-100 shadow-2xl">
           <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-2.5">
             <div className="flex items-center gap-2 min-w-0">
-              <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-sky-400/35 bg-sky-500/15 text-sky-200 shrink-0">
-                {predefinedArea?.area_type === "city" ? (
+              <div
+                className={`flex h-7 w-7 items-center justify-center rounded-lg border shrink-0 ${
+                  predefinedArea?.area_type === "circle"
+                    ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-300"
+                    : "border-sky-400/35 bg-sky-500/15 text-sky-200"
+                }`}
+              >
+                {predefinedArea?.area_type === "circle" ? (
+                  <Radar className="h-3.5 w-3.5" />
+                ) : predefinedArea?.area_type === "city" ? (
                   <MapPin className="h-3.5 w-3.5" />
                 ) : (
                   <MapIcon className="h-3.5 w-3.5" />
@@ -271,12 +311,17 @@ export function CenterWorkflowOverlay({
                 <div className="mt-0.5 text-[10px] truncate">
                   {predefinedArea ? (
                     <span className="text-emerald-300 font-medium">
-                      Locked area: {predefinedArea.label} (
-                      {predefinedArea.area_type === "city" ? "City" : "Region"})
+                      Locked{" "}
+                      {predefinedArea.area_type === "circle"
+                        ? "tactical sector"
+                        : predefinedArea.area_type === "city"
+                          ? "city"
+                          : "region"}
+                      : {predefinedArea.label}
                     </span>
                   ) : (
                     <span className="text-sky-200/85">
-                      Hover and click a region or city on the map, or use the search bar at the top.
+                      Select a region/city or switch to Sector ≤25km at the top to draw a tactical circle.
                     </span>
                   )}
                 </div>
@@ -804,6 +849,189 @@ export function CenterWorkflowOverlay({
       });
     };
 
+    const triggerLaunchInSector = () => {
+      if (!betweenCycleCircle || !canDrawBetweenCycles) return;
+      const clampedKm = Math.max(
+        TACTICAL_CIRCLE_MIN_KM,
+        Math.min(TACTICAL_CIRCLE_MAX_KM, betweenCycleCircle.radius_km)
+      );
+      const radLabel = formatTacticalRadius(clampedKm);
+      onRunNextCycle({
+        mode: "continue_zone",
+        target_stage: nextStage,
+        focus_label: `Tactical Sector · ${radLabel} (${formatCoordPair(betweenCycleCircle.lat, betweenCycleCircle.lng)})`,
+        focus_lat: betweenCycleCircle.lat,
+        focus_lng: betweenCycleCircle.lng,
+        focus_radius_m: Math.round(clampedKm * 1000),
+        custom_circle_aoi: true,
+        thinking_level: chosenThinking,
+        time_budget_seconds: chosenBudget,
+        model_config_override: baseOverride,
+      });
+      onToggleBetweenCycleCircleMode(false);
+    };
+
+    // Compact GeoSpy-style Tactical AOI Draw Bar between Cycles 1->2 and 2->3
+    if (canDrawBetweenCycles && betweenCycleCircleMode) {
+      const radKm = betweenCycleCircle
+        ? Math.max(TACTICAL_CIRCLE_MIN_KM, Math.min(TACTICAL_CIRCLE_MAX_KM, betweenCycleCircle.radius_km))
+        : null;
+      const areaKm2 = radKm !== null ? Math.PI * radKm * radKm : null;
+
+      return (
+        <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[560px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl raven-glass border border-emerald-400/40 p-3.5 text-zinc-100 shadow-[0_0_32px_rgba(16,185,129,0.18)]">
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-400/45 bg-emerald-500/15 text-emerald-300 shrink-0">
+                <Radar className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 font-mono">
+                <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-[0.16em] text-emerald-300 font-semibold">
+                  <span>TACTICAL SECTOR AOI · CYCLE {currentCycle} → {nextCycleNum}</span>
+                  <span className="rounded border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-200">
+                    MAX 25 KM
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[10px] text-zinc-300 truncate">
+                  {betweenCycleCircle
+                    ? `CTR ${formatCoordPair(betweenCycleCircle.lat, betweenCycleCircle.lng)} · AREA ${areaKm2 && areaKm2 >= 100 ? Math.round(areaKm2) : areaKm2?.toFixed(1)} KM²`
+                    : isCircleDrawArmed
+                      ? "CLICK & DRAG ON GLOBE TO DRAW SEARCH SECTOR · SHIFT+DRAG TO PAN"
+                      : "NAVIGATE MODE · CLICK 'DRAW ARMED' TO PULL SECTOR"}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => onSetCircleDrawArmed(!isCircleDrawArmed)}
+                className={`flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10px] uppercase tracking-wider transition-all cursor-pointer ${
+                  isCircleDrawArmed
+                    ? "border-emerald-400/55 bg-emerald-500/20 text-emerald-200"
+                    : "border-white/15 bg-black/50 text-zinc-300 hover:border-emerald-400/40 hover:text-emerald-200"
+                }`}
+              >
+                {isCircleDrawArmed ? (
+                  <>
+                    <Crosshair className="h-3 w-3 animate-pulse" />
+                    <span>Draw</span>
+                  </>
+                ) : (
+                  <>
+                    <Hand className="h-3 w-3" />
+                    <span>Pan</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearBetweenCycleCircle();
+                  onToggleBetweenCycleCircleMode(false);
+                }}
+                className="rounded-lg border border-white/12 bg-white/[0.04] p-1 text-zinc-400 hover:bg-white/12 hover:text-white cursor-pointer"
+                title="Cancel sector drawing and return to cycle summary"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {betweenCycleCircle && radKm !== null ? (
+            <div className="mt-2.5 space-y-2.5 font-mono">
+              <div className="flex items-center gap-2.5">
+                <span className="text-[10px] uppercase tracking-wider text-zinc-400 shrink-0">
+                  RADIUS
+                </span>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={TACTICAL_CIRCLE_MAX_KM}
+                  step={0.1}
+                  value={Number(radKm.toFixed(2))}
+                  onChange={(e) => onUpdateBetweenCycleRadiusKm(parseFloat(e.target.value))}
+                  className="h-1 flex-1 accent-emerald-400 cursor-pointer"
+                />
+                <span className="w-[70px] text-right text-xs font-semibold text-emerald-200 shrink-0">
+                  {formatTacticalRadius(radKm)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1">
+                  {SECTOR_RADIUS_PRESETS_KM.map((preset) => {
+                    const active = Math.abs(radKm - preset) < 0.15;
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => onUpdateBetweenCycleRadiusKm(preset)}
+                        className={`rounded border px-2 py-0.5 text-[10px] uppercase transition-colors cursor-pointer ${
+                          active
+                            ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 font-semibold"
+                            : "border-white/10 bg-black/45 text-zinc-400 hover:border-emerald-400/40 hover:text-emerald-200"
+                        }`}
+                      >
+                        {preset} km
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onSetCircleDrawArmed(true)}
+                    className="flex items-center gap-1 rounded border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] uppercase text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    <span>Redraw</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearBetweenCycleCircle();
+                      onSetCircleDrawArmed(true);
+                    }}
+                    className="rounded border border-white/12 bg-white/[0.04] px-2 py-0.5 text-[10px] uppercase text-zinc-300 hover:bg-white/12 hover:text-white cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={triggerLaunchInSector}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-300/60 bg-emerald-500/90 px-4 py-2 font-sans text-xs font-semibold text-zinc-950 shadow-[0_0_20px_rgba(16,185,129,0.35)] hover:bg-emerald-400 transition-all cursor-pointer"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                <span>
+                  Launch Cycle {nextCycleNum} in Sector ({formatTacticalRadius(radKm)})
+                </span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-emerald-400/20 bg-black/55 px-3 py-2 font-mono text-[10px] text-emerald-200/90">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                <span>Press &amp; drag anywhere on the globe to lock a tactical search circle (≤ 25 km).</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onToggleBetweenCycleCircleMode(false)}
+                className="rounded border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[9px] uppercase text-zinc-300 hover:bg-white/15 hover:text-white cursor-pointer shrink-0"
+              >
+                Back
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     return (
       <div className="pointer-events-auto absolute bottom-4 left-1/2 z-30 w-[590px] max-w-[calc(100%-24px)] -translate-x-1/2 rounded-2xl raven-glass p-4 text-zinc-100">
         {/* 3-cycle progress bar: 1. Region/City -> 2. District -> 3. Exact Road/Street */}
@@ -875,6 +1103,17 @@ export function CenterWorkflowOverlay({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenGoogleLens && (
+              <button
+                type="button"
+                onClick={onOpenGoogleLens}
+                className="flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 py-1 font-mono text-[10px] text-sky-200 hover:border-sky-300/60 hover:bg-sky-500/22 transition-all cursor-pointer mr-1"
+                title="Run on-demand Google Lens reverse image search"
+              >
+                <ScanSearch className="h-3 w-3" />
+                <span>Lens</span>
+              </button>
+            )}
             {currentCycle > minCycle && (
               <button
                 type="button"
@@ -945,15 +1184,15 @@ export function CenterWorkflowOverlay({
           </div>
         </div>
 
-        {/* AI-ranked reverse image search samples (confirmable / rejectable by user) */}
+        {/* User-triggered Google Lens results (confirmable / rejectable by user) */}
         {reverseSamples.length > 0 && (
-          <div className="mt-3 rounded-xl border border-white/10 bg-black/50 p-2.5">
+          <div className="mt-3 rounded-xl border border-sky-400/20 bg-black/50 p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[10px]">
-              <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-zinc-300">
-                <Images className="h-3 w-3 text-zinc-400" />
-                <span>Reverse Search · AI-Ranked Samples ({reverseSamples.length})</span>
+              <span className="flex items-center gap-1.5 font-mono uppercase tracking-wider text-sky-200">
+                <Images className="h-3 w-3 text-sky-300" />
+                <span>Google Lens · On-Demand Results ({reverseSamples.length})</span>
               </span>
-              <span className="font-mono text-[9px] text-zinc-500">Auto AI threshold &ge; 95%</span>
+              <span className="font-mono text-[9px] text-zinc-400">Manual Match Confirmation</span>
             </div>
 
             <div className="flex gap-2 overflow-x-auto pb-1">
@@ -1044,8 +1283,12 @@ export function CenterWorkflowOverlay({
           </div>
         )}
 
-        {/* 3 Actions: Continue in this zone / Exclude & Retry / Lock Final Result */}
-        <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
+        {/* Actions: Continue in this zone / Tactical Sector <=25km (Cycles 1->2 & 2->3 only) / Exclude & Retry / Lock Final */}
+        <div
+          className={`mt-3 grid grid-cols-1 gap-2 ${
+            canDrawBetweenCycles ? "sm:grid-cols-2 lg:grid-cols-4" : "sm:grid-cols-3"
+          }`}
+        >
           <button
             type="button"
             onClick={triggerContinue}
@@ -1058,6 +1301,18 @@ export function CenterWorkflowOverlay({
             </span>
             <ArrowRight className="h-3.5 w-3.5 shrink-0" />
           </button>
+
+          {canDrawBetweenCycles && (
+            <button
+              type="button"
+              onClick={() => onToggleBetweenCycleCircleMode(true)}
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 hover:border-emerald-300/65 shadow-[0_0_16px_rgba(16,185,129,0.16)] transition-all cursor-pointer"
+              title="Draw a tactical circle (max 25 km) on the globe to lock the next cycle strictly inside it"
+            >
+              <Radar className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
+              <span className="truncate">Draw Sector ≤25km</span>
+            </button>
+          )}
 
           <button
             type="button"

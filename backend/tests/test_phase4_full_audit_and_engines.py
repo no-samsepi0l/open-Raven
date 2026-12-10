@@ -1058,16 +1058,7 @@ async def test_danville_suburban_overpass_presweep_and_timeout_cooldown(
     with pytest.raises(OverpassValidationError):
         validate_overpass_ql('[out:json][timeout:15];nwr["addr:housenumber"="113"](around:25000,41.52,-88.08);out center 25;')
 
-    # 2. Presweep skips reverse-image on generic suburban house with no landmark/business_sign and no SerpApi key
-    rev_called: list[str] = []
-
-    async def _fail_if_reverse(**kwargs):
-        rev_called.append(str(kwargs.get("visual_query") or ""))
-        return ({}, 1)
-
-    monkeypatch.setattr("backend.agents.geo_hypothesizer.reverse_image_search_and_verify", _fail_if_reverse)
-    monkeypatch.setattr("backend.agents.geo_hypothesizer.get_settings", lambda: Settings(GEMINI_API_KEY="test-key", SERPAPI_API_KEY=""))
-
+    # 2. Presweep NEVER triggers reverse-image automatically (strictly user-triggered Google Lens on-demand)
     forensic = ForensicReport(
         summary="Flat US Midwest suburban street with vinyl-sided houses.",
         initial_region_hints=["Illinois, United States", "[reverse_query] beige vinyl house Illinois"],
@@ -1111,7 +1102,7 @@ async def test_danville_suburban_overpass_presweep_and_timeout_cooldown(
         gemini_image_bytes=_make_road_scene_jpeg(),
     )
     await GeoHypothesizerAgent()._run_cycle1_presweep(ctx, [])  # noqa: SLF001
-    assert rev_called == [], f"Auto reverse-image should skip generic suburban houses, called: {rev_called}"
+    assert state.reverse_image_samples == []
 
     # 3. GeminiGateway timeout-strike soft cooldown clears on success
     gw = GeminiGateway(settings=Settings(GEMINI_API_KEY="test-key"))
@@ -1120,3 +1111,415 @@ async def test_danville_suburban_overpass_presweep_and_timeout_cooldown(
     assert gw._is_model_overloaded("gemini-3.8-flash") is True  # noqa: SLF001
     gw._clear_model_overload("gemini-3.8-flash")  # noqa: SLF001
     assert gw._model_timeout_strikes.get("gemini-3.8-flash") is None  # noqa: SLF001
+
+
+def test_tactical_circle_aoi_25km_cap_and_drilldown_validation() -> None:
+    """
+    Verify military tactical circle AOI constraints:
+    1) PredefinedSearchArea(area_type='circle') allows tight 150 m radii and deterministically caps radius_m <= 25,000 m.
+    2) PredefinedSearchArea(area_type='region') is NOT capped at 25 km.
+    3) DrilldownRequest accepts custom_circle_aoi=True cleanly alongside focus coordinates and radius.
+    """
+    from backend.schemas.investigation import PredefinedSearchArea
+    from backend.schemas.models import DrilldownRequest
+
+    # Tight tactical circle (150 m) allowed
+    tight_circle = PredefinedSearchArea(
+        id="circle_tight",
+        label="Tactical Sector · 150 m",
+        short_name="AOI · 150 m",
+        area_type="circle",
+        lat=43.5475,
+        lng=7.0523,
+        radius_m=150.0,
+    )
+    assert tight_circle.radius_m == 150.0
+
+    # Oversized tactical circle (> 25 km) must be deterministically capped at 25,000 m
+    oversized_circle = PredefinedSearchArea(
+        id="circle_over",
+        label="Tactical Sector · 42 km",
+        short_name="AOI · 42 km",
+        area_type="circle",
+        lat=43.5475,
+        lng=7.0523,
+        radius_m=42_000.0,
+    )
+    assert oversized_circle.radius_m == 25_000.0
+
+    # Normal region is NOT capped at 25 km
+    region_area = PredefinedSearchArea(
+        id="region_paca",
+        label="Provence-Alpes-Côte d'Azur, France",
+        short_name="PACA",
+        area_type="region",
+        lat=43.9,
+        lng=6.0,
+        radius_m=120_000.0,
+    )
+    assert region_area.radius_m == 120_000.0
+
+    # DrilldownRequest accepts custom_circle_aoi=True
+    dd = DrilldownRequest.model_validate(
+        {
+            "mode": "continue_zone",
+            "target_stage": "district",
+            "focus_label": "Tactical Sector · 12.5 km (43.5475°N, 7.0523°E)",
+            "focus_lat": 43.5475,
+            "focus_lng": 7.0523,
+            "focus_radius_m": 12_500.0,
+            "custom_circle_aoi": True,
+            "thinking_level": "medium",
+            "time_budget_seconds": 60,
+        }
+    )
+    assert dd.custom_circle_aoi is True
+    assert dd.focus_radius_m == 12_500.0
+
+
+def test_google_lens_on_demand_serpapi_vision_and_zero_auto_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify the on-demand Google Lens overhaul:
+    1) _prepare_lens_jpeg crops accurately on [0..1000] and respects the <= 480 KB SerpApi limit.
+    2) POST /api/reverse-image/google-lens returns needs_configuration=True when no API key is configured.
+    3) POST /api/reverse-image/google-lens executes the exact SerpApi POST /image (image_id) -> engine=google_lens
+       pipeline and parses knowledge_graph, exact_matches, and visual_matches (zero Gemini quota used).
+    4) Official Google Cloud Vision WEB_DETECTION fallback works with direct Base64 upload.
+    """
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from backend.main import create_app
+    from backend.tools.reverse_image import SERPAPI_MAX_IMAGE_BYTES, _prepare_lens_jpeg
+
+    # 1. Crop & compression check
+    raw_jpg = _make_road_scene_jpeg()
+    cropped_jpg = _prepare_lens_jpeg(raw_jpg, [200, 200, 800, 800])
+    assert 0 < len(cropped_jpg) <= SERPAPI_MAX_IMAGE_BYTES
+
+    settings = Settings(GEMINI_API_KEY="test-key", SERPAPI_API_KEY="", GOOGLE_VISION_API_KEY="")
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        # 2. Unconfigured mode returns clean needs_configuration=True
+        r_unconf = client.post(
+            "/api/reverse-image/google-lens",
+            files={"image": ("target.jpg", raw_jpg, "image/jpeg")},
+        )
+        assert r_unconf.status_code == 200
+        body_unconf = r_unconf.json()
+        assert body_unconf["engine_used"] == "unconfigured"
+        assert body_unconf["needs_configuration"] is True
+        assert body_unconf["samples"] == []
+
+        # 3. Mocked exact SerpApi Google Lens (POST /image -> image_id -> GET /search.json?engine=google_lens)
+        seen_calls: list[tuple[str, str, dict[str, str]]] = []
+
+        async def _fake_post(self, url, *args, **kwargs):  # noqa: ANN001
+            url_s = str(url)
+            seen_calls.append(("POST", url_s, {}))
+            if "serpapi.com/image" in url_s:
+                return httpx.Response(200, json={"image_id": "img_lens_999"})
+            if "vision.googleapis.com" in url_s:
+                return httpx.Response(
+                    200,
+                    json={
+                        "responses": [
+                            {
+                                "webDetection": {
+                                    "bestGuessLabels": [{"label": "Via Michele Amari Rome"}],
+                                    "pagesWithMatchingImages": [
+                                        {
+                                            "url": "https://example.it/via-michele-amari",
+                                            "pageTitle": "<b>GYD Sport</b> — Via Michele Amari 45, Roma",
+                                            "fullMatchingImages": [{"url": "https://example.it/gyd.jpg"}],
+                                        }
+                                    ],
+                                    "visuallySimilarImages": [
+                                        {"url": "https://example.it/similar-rome.jpg"}
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+        async def _fake_get(self, url, *args, **kwargs):  # noqa: ANN001
+            url_s = str(url)
+            params = {str(k): str(v) for k, v in (kwargs.get("params") or {}).items()}
+            seen_calls.append(("GET", url_s, params))
+            if "serpapi.com/search.json" in url_s:
+                assert params.get("engine") == "google_lens"
+                assert params.get("image_id") == "img_lens_999"
+                return httpx.Response(
+                    200,
+                    json={
+                        "knowledge_graph": [
+                            {
+                                "title": "Appio-Latino, Rome",
+                                "subtitle": "Quarter in Rome, Italy",
+                                "link": "https://en.wikipedia.org/wiki/Appio-Latino",
+                            }
+                        ],
+                        "exact_matches": [
+                            {
+                                "title": "GYD Sport — Via Michele Amari 45, Roma",
+                                "link": "https://maps.example.it/gyd-sport",
+                                "source": "Google Maps",
+                                "thumbnail": "https://encrypted-tbn0.gstatic.com/thumb1.jpg",
+                            }
+                        ],
+                        "visual_matches": [
+                            {
+                                "title": "Cortina brick residential street Rome",
+                                "link": "https://example.it/street-rome",
+                                "source": "example.it",
+                                "thumbnail": "https://encrypted-tbn0.gstatic.com/thumb2.jpg",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(404)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+        monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
+
+        r_lens = client.post(
+            "/api/reverse-image/google-lens",
+            files={"image": ("rome.jpg", raw_jpg, "image/jpeg")},
+            data={
+                "crop_bbox": "[100, 150, 850, 900]",
+                "search_type": "all",
+                "serpapi_api_key": "fake-serpapi-key-test",
+            },
+        )
+        assert r_lens.status_code == 200
+        body_lens = r_lens.json()
+        assert body_lens["engine_used"] == "google_lens_serpapi"
+        assert body_lens["needs_configuration"] is False
+        assert body_lens["exact_matches_count"] == 1
+        assert body_lens["visual_matches_count"] == 1
+        assert body_lens["knowledge_graph"][0]["title"] == "Appio-Latino, Rome"
+        assert body_lens["samples"][0]["match_type"] == "exact_match"
+        assert body_lens["samples"][0]["user_decision"] == "pending"
+        assert body_lens["samples"][0]["is_exact_match_95"] is False
+
+        # 4. Official Google Cloud Vision Web Detection fallback
+        r_vis = client.post(
+            "/api/reverse-image/google-lens",
+            files={"image": ("rome.jpg", raw_jpg, "image/jpeg")},
+            data={
+                "search_type": "all",
+                "engine": "google_vision",
+                "google_vision_api_key": "fake-vision-key-test",
+            },
+        )
+        assert r_vis.status_code == 200
+        body_vis = r_vis.json()
+        assert body_vis["engine_used"] == "google_cloud_vision"
+        assert body_vis["exact_matches_count"] == 1
+        assert body_vis["visual_matches_count"] == 1
+        assert body_vis["knowledge_graph"][0]["title"] == "Via Michele Amari Rome"
+        assert "<b>" not in body_vis["samples"][0]["title"]
+
+
+@pytest.mark.asyncio
+async def test_forensic_flash_lite_lean_prompt_clues_first_noise_filter_and_pass2_60s() -> None:
+    """
+    Verify Flash-Lite forensic scan recall & signal-over-noise upgrades:
+    1) System prompt is lean (< 8,000 chars — no 17 KB playbook bloat diluting Flash-Lite attention).
+    2) _RawForensicOutput places `clues` as the FIRST JSON schema field.
+    3) _is_useless_or_noise_clue drops UI artifacts, plain sky/clouds, generic grass, and generic cars,
+       while preserving real signs, poles, cast-shadow azimuths, and diagnostic vehicles.
+    4) _sanitize_misleading_clue_zones strips misleading zones from potted plants & global brands.
+    5) Pass 2 HD micro-sweep runs even when only ~32s remain on a 60s budget if Pass 1 returned < 12 clues.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from backend.agents.forensic_extractor import (
+        ForensicExtractorAgent,
+        _RawForensicOutput,
+        _is_useless_or_noise_clue,
+        _sanitize_misleading_clue_zones,
+    )
+    from backend.prompts.forensic_prompt import build_forensic_system_instruction
+    from backend.schemas.investigation import ClueFootprintZone
+    from backend.tools.image_utils import prepare_investigation_image
+
+    # 1. Lean prompt (< 8 KB) & clues-first schema
+    sys_prompt = build_forensic_system_instruction()
+    assert len(sys_prompt) < 8000, f"Forensic system prompt too bloated for Flash-Lite: {len(sys_prompt)} chars"
+    assert list(_RawForensicOutput.model_fields.keys())[0] == "clues"
+
+    # 2. Noise & UI artifact filter checks
+    noise_clues = [
+        VisualClue(
+            id="n1",
+            category="road_marking",
+            label="Google Street View navigation arrow on road",
+            description="Grey chevron oval painted by Google Street View overlay",
+            geo_implication="Capture artifact",
+            confidence=0.8,
+        ),
+        VisualClue(
+            id="n2",
+            category="atmosphere_camera",
+            label="Blue sky with white clouds",
+            description="Partly cloudy daylight sky",
+            geo_implication="Sunny weather",
+            confidence=0.9,
+        ),
+        VisualClue(
+            id="n3",
+            category="vehicle",
+            label="Parked silver hatchback car",
+            description="Modern silver hatchback parked along curb",
+            geo_implication="Urban street",
+            confidence=0.85,
+        ),
+        VisualClue(
+            id="n4",
+            category="vegetation",
+            label="Green grass",
+            description="Mowed lawn along curb",
+            geo_implication="Suburban yard",
+            confidence=0.65,
+        ),
+    ]
+    for nc in noise_clues:
+        assert _is_useless_or_noise_clue(nc) is True, f"Should drop useless noise clue: {nc.label}"
+
+    # High-signal clues must NEVER be dropped
+    good_clues = [
+        VisualClue(
+            id="g1",
+            category="sun_shadow",
+            label="Crisp pole shadow pointing NNW",
+            description="Long shadow azimuth ~335 deg indicates Northern Hemisphere afternoon sun",
+            geo_implication="Northern Hemisphere solar geometry",
+            confidence=0.82,
+        ),
+        VisualClue(
+            id="g2",
+            category="vehicle",
+            label="Yellow La Poste delivery van with wide EU blue-strip plate",
+            description="French postal van showing wide rectangular EU license plate",
+            geo_implication="France",
+            confidence=0.94,
+        ),
+        VisualClue(
+            id="g3",
+            category="utility_pole",
+            label="Slotted French concrete utility pole",
+            description="Perforated grey concrete pole with porcelain insulators",
+            geo_implication="France",
+            confidence=0.9,
+        ),
+    ]
+    for gc in good_clues:
+        assert _is_useless_or_noise_clue(gc) is False, f"Must preserve high-signal clue: {gc.label}"
+
+    # 3. Misleading zone sanitizer
+    potted = VisualClue(
+        id="p1",
+        category="vegetation",
+        label="Potted palm tree on cafe patio",
+        description="Ornamental palm in a pot outside a storefront",
+        geo_implication="Mediterranean or tropical",
+        confidence=0.7,
+        regional_zones=[
+            ClueFootprintZone(label="Florida", center_lat=27.5, center_lng=-81.5, radius_km=300, specificity_weight=0.8)
+        ],
+    )
+    _sanitize_misleading_clue_zones(potted)
+    assert potted.regional_zones == []
+
+    global_brand = VisualClue(
+        id="b1",
+        category="business_sign",
+        label="Coca-Cola red awning",
+        description="Global soft drink umbrella logo",
+        ocr_text="Coca-Cola",
+        geo_implication="Worldwide beverage brand",
+        confidence=0.8,
+        regional_zones=[
+            ClueFootprintZone(label="Atlanta, USA", center_lat=33.75, center_lng=-84.39, radius_km=100, specificity_weight=0.7)
+        ],
+    )
+    _sanitize_misleading_clue_zones(global_brand)
+    assert global_brand.regional_zones == []
+
+    # 4. Pass 2 HD micro-sweep MUST run on a 60s budget with ~32s remaining when Pass 1 had < 12 clues
+    hd_jpg = _make_road_scene_jpeg(1280, 720)
+    prep = prepare_investigation_image(hd_jpg)
+    schemas_called: list[str] = []
+
+    class _FakeTwoPass:
+        async def generate_content(self, *, model: str, contents, config):
+            sname = config.response_schema.__name__
+            schemas_called.append(sname)
+            if sname == "_RawForensicOutput":
+                data = {
+                    "clues": [
+                        {
+                            "category": "road_sign",
+                            "label": "French A2b triangular warning sign",
+                            "description": "Red-bordered white triangle",
+                            "geo_implication": "France / Europe",
+                            "confidence": 0.92,
+                            "bbox_2d": [120, 410, 260, 520],
+                        },
+                        {
+                            "category": "atmosphere_camera",
+                            "label": "Blue sky with clouds",
+                            "description": "Sunny daylight sky",
+                            "geo_implication": "Clear weather",
+                            "confidence": 0.85,
+                        },
+                    ],
+                    "summary": "European road with warning sign.",
+                    "environment_type": "urban",
+                }
+            else:
+                data = {
+                    "additional_clues": [
+                        {
+                            "category": "bollard",
+                            "label": "White reflective French J1 delineator",
+                            "description": "Roadside bollard with red ring",
+                            "geo_implication": "France",
+                            "confidence": 0.9,
+                            "bbox_2d": [520, 780, 690, 830],
+                        }
+                    ]
+                }
+            return SimpleNamespace(text=json.dumps(data), parsed=None, candidates=[], function_calls=[])
+
+    settings = Settings(GEMINI_API_KEY="test-key")
+    state = InvestigationState(
+        investigation_id="inv_flash_lite_pass2",
+        created_at=datetime.now(timezone.utc),
+        filename="street.jpg",
+        image_url="/api/investigations/inv_flash_lite_pass2/image",
+        config=settings.resolve_model_config(),
+        active_reasoning_model="gemini-4-hydrogen",
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=settings, client=SimpleNamespace(aio=SimpleNamespace(models=_FakeTwoPass()))),
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+        full_res_image_bytes=prep.original_bytes,
+        # Simulate 32s left on a 60s budget (previously skipped because reserve_s was 42s!)
+        deadline_monotonic=time.monotonic() + 32.0,
+    )
+    report = await ForensicExtractorAgent().run(ctx, prep.exif)
+    assert schemas_called == ["_RawForensicOutput", "_RawMicroSweepOutput"]
+    labels = [c.label for c in report.clues]
+    assert "French A2b triangular warning sign" in labels
+    assert "White reflective French J1 delineator" in labels
+    assert "Blue sky with clouds" not in labels

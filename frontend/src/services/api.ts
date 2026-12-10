@@ -7,6 +7,9 @@ import type {
   FinalVerdict,
   GeoCandidate,
   GlobalPlaceResult,
+  GoogleLensEnginePreference,
+  GoogleLensSearchResponse,
+  GoogleLensSearchType,
   IntersectionOverlay,
   InvestigationStartResponse,
   InvestigationState,
@@ -18,7 +21,6 @@ import type {
   ProvidersStatusResponse,
   ReverseImageSample,
   SearchAreaScope,
-  SearchAreaType,
   VisualVerificationResult,
   WebSearchRecord,
 } from "../types/geoint";
@@ -145,7 +147,7 @@ export async function searchGeoAreas(
 export async function resolveGeoAreaAt(
   lat: number,
   lng: number,
-  scope: SearchAreaType = "region",
+  scope: "region" | "city" = "region",
   zoom = 5,
   signal?: AbortSignal
 ): Promise<PredefinedSearchArea | null> {
@@ -276,6 +278,42 @@ export async function rollbackInvestigationCycle(
     { method: "POST" }
   );
   return handleJson<RollbackCycleResponse>(resp);
+}
+
+export async function runGoogleLensSearch(options: {
+  image?: File | Blob | null;
+  investigationId?: string | null;
+  cropBbox?: [number, number, number, number] | null;
+  searchType?: GoogleLensSearchType;
+  engine?: GoogleLensEnginePreference;
+  serpapiApiKey?: string;
+  googleVisionApiKey?: string;
+}): Promise<GoogleLensSearchResponse> {
+  const form = new FormData();
+  if (options.image) {
+    const filename = options.image instanceof File ? options.image.name : "lens-crop.jpg";
+    form.append("image", options.image, filename);
+  }
+  if (options.investigationId) {
+    form.append("investigation_id", options.investigationId);
+  }
+  if (options.cropBbox && options.cropBbox.length === 4) {
+    form.append("crop_bbox", JSON.stringify(options.cropBbox));
+  }
+  form.append("search_type", options.searchType ?? "all");
+  form.append("engine", options.engine ?? "auto");
+  if (options.serpapiApiKey?.trim()) {
+    form.append("serpapi_api_key", options.serpapiApiKey.trim());
+  }
+  if (options.googleVisionApiKey?.trim()) {
+    form.append("google_vision_api_key", options.googleVisionApiKey.trim());
+  }
+
+  const resp = await fetch(resolveApiUrl("/api/reverse-image/google-lens"), {
+    method: "POST",
+    body: form,
+  });
+  return handleJson<GoogleLensSearchResponse>(resp);
 }
 
 export async function decideReverseSample(

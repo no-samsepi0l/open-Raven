@@ -14,6 +14,8 @@ export interface StoredAiSettings extends ResolvedModelConfig {
   api_keys: string[];
   paid_api_key: string;
   openrouter_api_keys: string[];
+  serpapi_api_key: string;
+  google_vision_api_key: string;
 }
 
 const FALLBACK_CONFIG: StoredAiSettings = {
@@ -29,6 +31,8 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   api_keys: [],
   paid_api_key: "",
   openrouter_api_keys: [],
+  serpapi_api_key: "",
+  google_vision_api_key: "",
 };
 
 function splitApiKeys(raw: string | string[] | undefined): string[] {
@@ -81,6 +85,9 @@ export function useModelSettings() {
       openrouter_api_keys: splitApiKeys(
         Array.isArray(stored.openrouter_api_keys) ? stored.openrouter_api_keys : []
       ),
+      serpapi_api_key: typeof stored.serpapi_api_key === "string" ? stored.serpapi_api_key : "",
+      google_vision_api_key:
+        typeof stored.google_vision_api_key === "string" ? stored.google_vision_api_key : "",
     };
   });
 
@@ -99,6 +106,8 @@ export function useModelSettings() {
           api_keys: [],
           paid_api_key: "",
           openrouter_api_keys: [],
+          serpapi_api_key: "",
+          google_vision_api_key: "",
         };
         setConfig(merged);
         saveStoredConfig(merged);
@@ -133,7 +142,20 @@ export function useModelSettings() {
     const uiGeminiCount = splitApiKeys(config.api_keys).length;
     const hasUiPaidGemini = config.paid_api_key.trim().length > 0;
     const uiOrCount = splitApiKeys(config.openrouter_api_keys).length;
+    const hasUiSerpapi = config.serpapi_api_key.trim().length > 0;
+    const hasUiVision = config.google_vision_api_key.trim().length > 0;
     return rawProviders.map((item) => {
+      if (item.id === "google_lens" && (hasUiSerpapi || hasUiVision)) {
+        const sources: string[] = [];
+        if (hasUiSerpapi) sources.push("SerpApi Google Lens (UI)");
+        if (hasUiVision) sources.push("Google Cloud Vision (UI)");
+        return {
+          ...item,
+          status: "ready",
+          configured: true,
+          detail: `Ready on-demand (${sources.join(" + ")})`,
+        };
+      }
       if (item.id === "openrouter" && uiOrCount > 0) {
         if (!item.configured) {
           return {
@@ -172,7 +194,14 @@ export function useModelSettings() {
       }
       return item;
     });
-  }, [rawProviders, config.api_keys, config.paid_api_key, config.openrouter_api_keys]);
+  }, [
+    rawProviders,
+    config.api_keys,
+    config.paid_api_key,
+    config.openrouter_api_keys,
+    config.serpapi_api_key,
+    config.google_vision_api_key,
+  ]);
 
   const updateConfig = useCallback((patch: Partial<StoredAiSettings>) => {
     setConfig((prev) => {
@@ -188,6 +217,12 @@ export function useModelSettings() {
           patch.openrouter_api_keys !== undefined
             ? splitApiKeys(patch.openrouter_api_keys)
             : prev.openrouter_api_keys,
+        serpapi_api_key:
+          patch.serpapi_api_key !== undefined ? patch.serpapi_api_key : prev.serpapi_api_key,
+        google_vision_api_key:
+          patch.google_vision_api_key !== undefined
+            ? patch.google_vision_api_key
+            : prev.google_vision_api_key,
       };
       saveStoredConfig(next);
       return next;

@@ -16,6 +16,7 @@ import type {
   PredefinedSearchArea,
   ReverseImageSample,
   SearchAreaType,
+  TacticalCircleAoi,
   ThinkingLevel,
   VisualVerificationResult,
 } from "../../types/geoint";
@@ -24,8 +25,17 @@ import { MapHudOverlay } from "./MapHudOverlay";
 import { RavenStarfieldCanvas } from "./RavenStarfieldCanvas";
 import { SpecificSearchOverlay } from "./SpecificSearchOverlay";
 import {
+  TACTICAL_CIRCLE_MAX_KM,
+  TACTICAL_CIRCLE_MIN_KM,
   buildAreaFeatureCollection,
+  buildCircleAreaObject,
   buildGeodesicCircleGeoJson,
+  buildTacticalCircleGeoJson,
+  computeBearingDeg,
+  formatCardinal,
+  formatCoordPair,
+  formatTacticalRadius,
+  haversineKm,
   loadRavenMapStyle,
   pointInGeoJsonGeometry,
   type MapBaseMode,
@@ -72,6 +82,7 @@ interface TacticalGlobeMapProps {
   onDismissError: () => void;
   onLockFinal: (candidateId?: string | null) => void;
   onCancel: () => void;
+  onOpenGoogleLens?: () => void;
 }
 
 function easeInOutCubic(t: number): number {
@@ -163,6 +174,7 @@ export function TacticalGlobeMap({
   onDismissError,
   onLockFinal,
   onCancel,
+  onOpenGoogleLens,
 }: TacticalGlobeMapProps) {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -189,6 +201,90 @@ export function TacticalGlobeMap({
   const [isResolvingHover, setIsResolvingHover] = useState(false);
   const [cursorScreenPos, setCursorScreenPos] = useState<{ x: number; y: number } | null>(null);
   const [cameraHud, setCameraHud] = useState({ lat: 24.0, lng: 18.0, zoom: 1.55, pitch: 8, bearing: 0 });
+  const [betweenCycleCircleMode, setBetweenCycleCircleMode] = useState(false);
+  const [betweenCycleCircle, setBetweenCycleCircle] = useState<TacticalCircleAoi | null>(null);
+  const [isCircleDrawArmed, setIsCircleDrawArmed] = useState(false);
+  const [liveCircleDragHud, setLiveCircleDragHud] = useState<{
+    x: number;
+    y: number;
+    centerLat: number;
+    centerLng: number;
+    radiusKm: number;
+    bearingDeg: number;
+    areaKm2: number;
+    clampedMax: boolean;
+  } | null>(null);
+  const circleDragStateRef = useRef<{
+    active: boolean;
+    centerLat: number;
+    centerLng: number;
+    lastRadiusKm: number;
+    lastBearingDeg: number;
+    moved: boolean;
+  }>({
+    active: false,
+    centerLat: 0,
+    centerLng: 0,
+    lastRadiusKm: 0,
+    lastBearingDeg: 0,
+    moved: false,
+  });
+
+  // Strict scope rule: tactical circle drawing is ONLY allowed before Cycle 1 (idle)
+  // OR between Cycles 1->2 and 2->3 (status === "completed" && !isFinalLocked && 1 <= currentCycle <= 2).
+  const canDrawBetweenCycles =
+    status === "completed" && !isFinalLocked && currentCycle >= 1 && currentCycle <= 2;
+  const isPreCycleCircleMode = status === "idle" && specificSearchMode && hoverScope === "circle";
+  const isBetweenCycleCircleMode = canDrawBetweenCycles && betweenCycleCircleMode;
+  const isCircleModeActive = isPreCycleCircleMode || isBetweenCycleCircleMode;
+
+  useEffect(() => {
+    if (!canDrawBetweenCycles) {
+      setBetweenCycleCircleMode(false);
+      setBetweenCycleCircle(null);
+    }
+  }, [canDrawBetweenCycles]);
+
+  const handleToggleBetweenCycleCircleMode = useCallback((enabled: boolean) => {
+    setBetweenCycleCircleMode(enabled);
+    if (enabled) {
+      setIsCircleDrawArmed(true);
+    } else {
+      setIsCircleDrawArmed(false);
+      setLiveCircleDragHud(null);
+    }
+  }, []);
+
+  const handleUpdatePreCycleCircleRadiusKm = useCallback(
+    (nextRadiusKm: number) => {
+      if (!predefinedArea || predefinedArea.area_type !== "circle") return;
+      const clamped = Math.max(TACTICAL_CIRCLE_MIN_KM, Math.min(TACTICAL_CIRCLE_MAX_KM, nextRadiusKm));
+      onSelectPredefinedArea(buildCircleAreaObject(predefinedArea.lat, predefinedArea.lng, clamped));
+    },
+    [onSelectPredefinedArea, predefinedArea]
+  );
+
+  const handleUpdateBetweenCycleRadiusKm = useCallback((nextRadiusKm: number) => {
+    const clamped = Math.max(TACTICAL_CIRCLE_MIN_KM, Math.min(TACTICAL_CIRCLE_MAX_KM, nextRadiusKm));
+    setBetweenCycleCircle((prev) => (prev ? { ...prev, radius_km: clamped } : prev));
+  }, []);
+
+  const handleRunNextCycleWithSector = useCallback(
+    (payload: DrilldownPayload) => {
+      if (
+        payload.custom_circle_aoi &&
+        typeof payload.focus_lat === "number" &&
+        typeof payload.focus_lng === "number" &&
+        typeof payload.focus_radius_m === "number"
+      ) {
+        onSelectPredefinedArea(
+          buildCircleAreaObject(payload.focus_lat, payload.focus_lng, payload.focus_radius_m / 1000)
+        );
+      }
+      onRunNextCycle(payload);
+    },
+    [onRunNextCycle, onSelectPredefinedArea]
+  );
 
   useEffect(() => {
     hoveredAreaRef.current = hoveredArea;
@@ -392,14 +488,16 @@ export function TacticalGlobeMap({
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    if (!specificSearchMode || status !== "idle") {
+    if (!specificSearchMode || status !== "idle" || hoverScope === "circle") {
       setHoveredArea(null);
       setSearchPreviewArea(null);
       setHoverPendingLabel(null);
       setHoverQuickCircle(null);
       setIsResolvingHover(false);
       setCursorScreenPos(null);
-      map.getCanvas().style.cursor = "";
+      if (!isCircleModeActive) {
+        map.getCanvas().style.cursor = "";
+      }
       return;
     }
 
@@ -523,7 +621,8 @@ export function TacticalGlobeMap({
         const ctrl = new AbortController();
         activeAbort = ctrl;
         setIsResolvingHover(true);
-        void resolveGeoAreaAt(targetLat, targetLng, hoverScope, zoom, ctrl.signal)
+        const areaScope: "region" | "city" = hoverScope === "city" ? "city" : "region";
+        void resolveGeoAreaAt(targetLat, targetLng, areaScope, zoom, ctrl.signal)
           .then((area) => {
             if (ctrl.signal.aborted) return;
             setHoverPendingLabel(null);
@@ -585,7 +684,8 @@ export function TacticalGlobeMap({
       const ctrl = new AbortController();
       activeAbort = ctrl;
       setIsResolvingHover(true);
-      void resolveGeoAreaAt(lat, lng, hoverScope, zoom, ctrl.signal)
+      const areaScope: "region" | "city" = hoverScope === "city" ? "city" : "region";
+      void resolveGeoAreaAt(lat, lng, areaScope, zoom, ctrl.signal)
         .then((area) => {
           if (ctrl.signal.aborted || !area) return;
           cacheAreaPolygon(bucket, area);
@@ -626,18 +726,214 @@ export function TacticalGlobeMap({
         }
       }
     };
-  }, [mapReady, specificSearchMode, status, hoverScope, cacheAreaPolygon, handleSelectAreaAndFly]);
+  }, [mapReady, specificSearchMode, status, hoverScope, isCircleModeActive, cacheAreaPolygon, handleSelectAreaAndFly]);
 
-  // 2c. Render highlight polygons (hover + selected area) on the 3D map
+  // 2b-bis. Interactive GeoSpy-style Tactical Circle Draw Engine (<= 25 km, 60 FPS click-and-drag)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const canvas = map.getCanvas();
+    if (!isCircleModeActive || !isCircleDrawArmed) {
+      circleDragStateRef.current.active = false;
+      setLiveCircleDragHud(null);
+      try {
+        map.dragPan.enable();
+      } catch {
+        // ignore if map is unmounting
+      }
+      if (!specificSearchMode || status !== "idle" || hoverScope === "circle") {
+        canvas.style.cursor = "";
+      }
+      return;
+    }
+
+    userInteractedRef.current = true;
+    let shiftHeld = false;
+
+    const syncPanLock = () => {
+      try {
+        if (shiftHeld) {
+          map.dragPan.enable();
+          canvas.style.cursor = "grab";
+        } else {
+          map.dragPan.disable();
+          canvas.style.cursor = "crosshair";
+        }
+      } catch {
+        // ignore
+      }
+    };
+    syncPanLock();
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Shift" && !circleDragStateRef.current.active) {
+        shiftHeld = true;
+        syncPanLock();
+      } else if (ev.key === "Escape") {
+        if (circleDragStateRef.current.active) {
+          circleDragStateRef.current.active = false;
+          setLiveCircleDragHud(null);
+        } else {
+          setIsCircleDrawArmed(false);
+        }
+      }
+    };
+
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key === "Shift") {
+        shiftHeld = false;
+        if (!circleDragStateRef.current.active) {
+          syncPanLock();
+        }
+      }
+    };
+
+    const pushLiveCircleToMap = (
+      centerLng: number,
+      centerLat: number,
+      radiusKm: number,
+      bearingDeg: number,
+      clampedMax: boolean
+    ) => {
+      const circleSrc = map.getSource("tactical-circle-aoi") as maplibregl.GeoJSONSource | undefined;
+      if (!circleSrc) return;
+      circleSrc.setData(
+        buildTacticalCircleGeoJson(centerLng, centerLat, radiusKm, {
+          cursorBearingDeg: bearingDeg,
+          clampedMax,
+        })
+      );
+    };
+
+    const onMouseDown = (e: maplibregl.MapMouseEvent) => {
+      if (e.originalEvent.button !== 0 || shiftHeld || e.originalEvent.shiftKey || e.originalEvent.ctrlKey || e.originalEvent.metaKey) {
+        return;
+      }
+      e.preventDefault();
+      userInteractedRef.current = true;
+      const lat = e.lngLat.lat;
+      const lng = ((e.lngLat.lng + 180) % 360 + 360) % 360 - 180;
+      circleDragStateRef.current = {
+        active: true,
+        centerLat: lat,
+        centerLng: lng,
+        lastRadiusKm: TACTICAL_CIRCLE_MIN_KM,
+        lastBearingDeg: 45,
+        moved: false,
+      };
+      pushLiveCircleToMap(lng, lat, TACTICAL_CIRCLE_MIN_KM, 45, false);
+      setLiveCircleDragHud({
+        x: e.point.x,
+        y: e.point.y,
+        centerLat: lat,
+        centerLng: lng,
+        radiusKm: TACTICAL_CIRCLE_MIN_KM,
+        bearingDeg: 45,
+        areaKm2: Math.PI * TACTICAL_CIRCLE_MIN_KM * TACTICAL_CIRCLE_MIN_KM,
+        clampedMax: false,
+      });
+    };
+
+    const onMouseMove = (e: maplibregl.MapMouseEvent) => {
+      const drag = circleDragStateRef.current;
+      if (!drag.active) return;
+
+      const curLat = e.lngLat.lat;
+      const curLng = ((e.lngLat.lng + 180) % 360 + 360) % 360 - 180;
+      const rawKm = haversineKm(drag.centerLat, drag.centerLng, curLat, curLng);
+      const clampedMax = rawKm > TACTICAL_CIRCLE_MAX_KM;
+      const clampedKm = Math.max(TACTICAL_CIRCLE_MIN_KM, Math.min(TACTICAL_CIRCLE_MAX_KM, rawKm));
+      const brg = computeBearingDeg(drag.centerLat, drag.centerLng, curLat, curLng);
+
+      drag.lastRadiusKm = clampedKm;
+      drag.lastBearingDeg = brg;
+      if (rawKm >= 0.08) drag.moved = true;
+
+      pushLiveCircleToMap(drag.centerLng, drag.centerLat, clampedKm, brg, clampedMax);
+      setLiveCircleDragHud({
+        x: e.point.x,
+        y: e.point.y,
+        centerLat: drag.centerLat,
+        centerLng: drag.centerLng,
+        radiusKm: clampedKm,
+        bearingDeg: brg,
+        areaKm2: Math.PI * clampedKm * clampedKm,
+        clampedMax,
+      });
+    };
+
+    const finalizeCircleDrag = () => {
+      const drag = circleDragStateRef.current;
+      if (!drag.active) return;
+      drag.active = false;
+      setLiveCircleDragHud(null);
+
+      // Single click without drag: drop a clean zoom-proportional default sector (adjustable immediately)
+      const zoom = map.getZoom();
+      const clickDefaultKm = Math.max(0.5, Math.min(8.0, 260 / Math.pow(2, zoom)));
+      const finalRadiusKm = drag.moved
+        ? Math.max(TACTICAL_CIRCLE_MIN_KM, Math.min(TACTICAL_CIRCLE_MAX_KM, drag.lastRadiusKm))
+        : Number(clickDefaultKm.toFixed(1));
+
+      if (isPreCycleCircleMode) {
+        onSelectPredefinedArea(buildCircleAreaObject(drag.centerLat, drag.centerLng, finalRadiusKm));
+      } else if (isBetweenCycleCircleMode) {
+        setBetweenCycleCircle({
+          lat: drag.centerLat,
+          lng: drag.centerLng,
+          radius_km: finalRadiusKm,
+          bearing_deg: drag.lastBearingDeg,
+        });
+      }
+      // Restore globe navigation immediately after locking the drawn circle
+      setIsCircleDrawArmed(false);
+    };
+
+    map.on("mousedown", onMouseDown);
+    map.on("mousemove", onMouseMove);
+    window.addEventListener("mouseup", finalizeCircleDrag);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+
+    return () => {
+      circleDragStateRef.current.active = false;
+      setLiveCircleDragHud(null);
+      map.off("mousedown", onMouseDown);
+      map.off("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", finalizeCircleDrag);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      try {
+        map.dragPan.enable();
+      } catch {
+        // ignore
+      }
+      canvas.style.cursor = "";
+    };
+  }, [
+    mapReady,
+    isCircleModeActive,
+    isCircleDrawArmed,
+    isPreCycleCircleMode,
+    isBetweenCycleCircleMode,
+    specificSearchMode,
+    status,
+    hoverScope,
+    onSelectPredefinedArea,
+  ]);
+
+  // 2c. Render highlight polygons (hover + selected area) & Military Tactical Circle AOI on the 3D globe
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
     const hoverSrc = map.getSource("predefined-area-hover") as maplibregl.GeoJSONSource | undefined;
     const selectedSrc = map.getSource("predefined-area-selected") as maplibregl.GeoJSONSource | undefined;
+    const circleSrc = map.getSource("tactical-circle-aoi") as maplibregl.GeoJSONSource | undefined;
 
     if (hoverSrc) {
-      if (!specificSearchMode || status !== "idle") {
+      if (!specificSearchMode || status !== "idle" || hoverScope === "circle") {
         hoverSrc.setData({ type: "FeatureCollection", features: [] });
       } else {
         const preview = searchPreviewArea ?? hoveredArea;
@@ -654,7 +950,12 @@ export function TacticalGlobeMap({
     }
 
     if (selectedSrc) {
-      if (predefinedArea && !isFinalLocked && (specificSearchMode || status !== "idle")) {
+      if (
+        predefinedArea &&
+        predefinedArea.area_type !== "circle" &&
+        !isFinalLocked &&
+        (specificSearchMode || status !== "idle")
+      ) {
         selectedSrc.setData(
           buildAreaFeatureCollection(predefinedArea.geojson, { label: predefinedArea.short_name })
         );
@@ -662,15 +963,46 @@ export function TacticalGlobeMap({
         selectedSrc.setData({ type: "FeatureCollection", features: [] });
       }
     }
+
+    if (circleSrc && !circleDragStateRef.current.active) {
+      if (isFinalLocked) {
+        circleSrc.setData({ type: "FeatureCollection", features: [] });
+      } else if (isBetweenCycleCircleMode && betweenCycleCircle) {
+        circleSrc.setData(
+          buildTacticalCircleGeoJson(
+            betweenCycleCircle.lng,
+            betweenCycleCircle.lat,
+            betweenCycleCircle.radius_km
+          )
+        );
+      } else if (
+        predefinedArea &&
+        predefinedArea.area_type === "circle" &&
+        (specificSearchMode || status !== "idle")
+      ) {
+        circleSrc.setData(
+          buildTacticalCircleGeoJson(
+            predefinedArea.lng,
+            predefinedArea.lat,
+            predefinedArea.radius_m / 1000
+          )
+        );
+      } else {
+        circleSrc.setData({ type: "FeatureCollection", features: [] });
+      }
+    }
   }, [
     mapReady,
     specificSearchMode,
+    hoverScope,
     status,
     isFinalLocked,
     searchPreviewArea,
     hoveredArea,
     hoverQuickCircle,
     predefinedArea,
+    isBetweenCycleCircleMode,
+    betweenCycleCircle,
   ]);
 
   // 3. Toggle Tactical Dark <-> Esri Satellite + Dark Mountain Relief (Hillshade & 3D Terrain)
@@ -822,12 +1154,15 @@ export function TacticalGlobeMap({
       const isSelected = cand.id === focusedCandidate?.id;
       const confirmed = (verif?.visual_match_score ?? 0) >= 80;
 
+      const drawingOverMarkers = isBetweenCycleCircleMode && isCircleDrawArmed;
       const anchorWrapper = document.createElement("div");
-      anchorWrapper.className = "flex items-center justify-center";
+      anchorWrapper.className = `flex items-center justify-center ${drawingOverMarkers ? "pointer-events-none opacity-60" : ""}`;
 
       const innerBtn = document.createElement("button");
       innerBtn.type = "button";
-      innerBtn.className = `flex h-7 w-7 items-center justify-center rounded-full font-mono text-[11px] font-semibold shadow-xl transition-transform duration-150 hover:scale-110 cursor-pointer ${
+      innerBtn.className = `flex h-7 w-7 items-center justify-center rounded-full font-mono text-[11px] font-semibold shadow-xl transition-transform duration-150 ${
+        drawingOverMarkers ? "pointer-events-none" : "hover:scale-110 cursor-pointer"
+      } ${
         isSelected
           ? "bg-white text-black ring-4 ring-white/25"
           : "bg-zinc-900/90 text-zinc-200 border border-white/25"
@@ -851,7 +1186,17 @@ export function TacticalGlobeMap({
 
       markersRef.current.push(marker);
     }
-  }, [status, isFinalLocked, latestCycleCandidates, verifByCandidate, focusedCandidate, onSelectCandidate, mapReady]);
+  }, [
+    status,
+    isFinalLocked,
+    latestCycleCandidates,
+    verifByCandidate,
+    focusedCandidate,
+    onSelectCandidate,
+    mapReady,
+    isBetweenCycleCircleMode,
+    isCircleDrawArmed,
+  ]);
 
   // 7. End of cycle: smooth zoom to top cycle candidate (or clicked candidate)
   useEffect(() => {
@@ -937,9 +1282,71 @@ export function TacticalGlobeMap({
       />
       <div ref={mapContainerRef} className="relative z-10 h-full w-full" />
 
-      {/* Floating tooltip following the cursor during Specific Search hover */}
+      {/* Floating GeoSpy-style Military Tactical Telemetry HUD during live circle drag */}
+      {liveCircleDragHud && (
+        <div
+          className={`pointer-events-none absolute z-40 min-w-[218px] rounded-xl raven-glass px-3 py-2 font-mono shadow-2xl border ${
+            liveCircleDragHud.clampedMax
+              ? "border-amber-400/65 shadow-[0_0_24px_rgba(245,158,11,0.28)]"
+              : "border-emerald-400/55 shadow-[0_0_24px_rgba(16,185,129,0.28)]"
+          }`}
+          style={{
+            left: Math.max(12, liveCircleDragHud.x + 20),
+            top: Math.max(12, liveCircleDragHud.y - 24),
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 text-[9px] uppercase tracking-[0.18em]">
+            <span className="flex items-center gap-1.5 text-zinc-300">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  liveCircleDragHud.clampedMax
+                    ? "bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.95)]"
+                    : "bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.95)]"
+                }`}
+              />
+              <span>AOI SECTOR</span>
+            </span>
+            {liveCircleDragHud.clampedMax ? (
+              <span className="rounded bg-amber-500/25 border border-amber-400/50 px-1.5 py-0.2 text-amber-200 font-semibold">
+                MAX 25.0 KM
+              </span>
+            ) : (
+              <span className="text-emerald-300/90">TRACKING</span>
+            )}
+          </div>
+
+          <div
+            className={`mt-1 text-base font-bold tracking-tight ${
+              liveCircleDragHud.clampedMax ? "text-amber-300" : "text-emerald-300"
+            }`}
+          >
+            RAD {formatTacticalRadius(liveCircleDragHud.radiusKm).toUpperCase()}
+          </div>
+
+          <div className="mt-1 flex items-center justify-between gap-2 border-t border-white/10 pt-1 text-[9px] text-zinc-300">
+            <span>
+              BRG {String(Math.round(liveCircleDragHud.bearingDeg)).padStart(3, "0")}°{" "}
+              {formatCardinal(liveCircleDragHud.bearingDeg)}
+            </span>
+            <span>
+              AREA{" "}
+              {liveCircleDragHud.areaKm2 >= 100
+                ? Math.round(liveCircleDragHud.areaKm2)
+                : liveCircleDragHud.areaKm2.toFixed(1)}{" "}
+              KM²
+            </span>
+          </div>
+
+          <div className="mt-0.5 text-[9px] text-zinc-400">
+            CTR {formatCoordPair(liveCircleDragHud.centerLat, liveCircleDragHud.centerLng)}
+          </div>
+        </div>
+      )}
+
+      {/* Floating tooltip following the cursor during Specific Search hover (Region / City) */}
       {specificSearchMode &&
         status === "idle" &&
+        hoverScope !== "circle" &&
         cursorScreenPos &&
         (hoveredArea || hoverPendingLabel) && (
           <div
@@ -971,15 +1378,30 @@ export function TacticalGlobeMap({
         hoveredArea={hoveredArea}
         hoverPendingLabel={hoverPendingLabel}
         isResolvingHover={isResolvingHover}
-        onToggleSpecificMode={onToggleSpecificSearchMode}
+        isCircleDrawArmed={isCircleDrawArmed}
+        onToggleSpecificMode={(enabled) => {
+          onToggleSpecificSearchMode(enabled);
+          if (!enabled) {
+            setIsCircleDrawArmed(false);
+          } else if (hoverScope === "circle") {
+            setIsCircleDrawArmed(!predefinedArea || predefinedArea.area_type !== "circle");
+          }
+        }}
         onChangeHoverScope={(nextScope) => {
           setHoverScope(nextScope);
           setHoveredArea(null);
           setHoverPendingLabel(null);
           setHoverQuickCircle(null);
+          if (nextScope === "circle") {
+            setIsCircleDrawArmed(!predefinedArea || predefinedArea.area_type !== "circle");
+          } else {
+            setIsCircleDrawArmed(false);
+          }
         }}
         onSelectArea={handleSelectAreaAndFly}
         onPreviewArea={handlePreviewAreaFromSearch}
+        onSetCircleDrawArmed={setIsCircleDrawArmed}
+        onUpdateCircleRadiusKm={handleUpdatePreCycleCircleRadiusKm}
       />
 
       <CenterWorkflowOverlay
@@ -1009,16 +1431,25 @@ export function TacticalGlobeMap({
         defaultThinking={defaultThinking}
         defaultTimeBudget={defaultTimeBudget}
         baseOverride={baseOverride}
+        canDrawBetweenCycles={canDrawBetweenCycles}
+        betweenCycleCircleMode={betweenCycleCircleMode}
+        betweenCycleCircle={betweenCycleCircle}
+        isCircleDrawArmed={isCircleDrawArmed}
+        onToggleBetweenCycleCircleMode={handleToggleBetweenCycleCircleMode}
+        onSetCircleDrawArmed={setIsCircleDrawArmed}
+        onUpdateBetweenCycleRadiusKm={handleUpdateBetweenCycleRadiusKm}
+        onClearBetweenCycleCircle={() => setBetweenCycleCircle(null)}
         onToggleSpecificSearchMode={onToggleSpecificSearchMode}
         onSelectCandidate={onSelectCandidate}
         onDecideReverseSample={onDecideReverseSample}
         onStartCycle1={onStartCycle1}
-        onRunNextCycle={onRunNextCycle}
+        onRunNextCycle={handleRunNextCycleWithSector}
         onStepBackCycle={onStepBackCycle}
         onRetryCycle={onRetryCycle}
         onDismissError={onDismissError}
         onLockFinal={onLockFinal}
         onCancel={onCancel}
+        onOpenGoogleLens={onOpenGoogleLens}
       />
 
       <MapHudOverlay

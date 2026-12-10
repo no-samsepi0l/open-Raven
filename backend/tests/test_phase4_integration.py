@@ -430,23 +430,23 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
     assert fc_parts[0].thought_signature == b"signed-bytes-xyz"
     assert resp.candidates[0].grounding_metadata.grounding_chunks[0].web.uri == "https://example.org/clue"
 
-    # 2. Per-stage tool filtering (Cycle 1 = 7 core macro/zoom/meta tools, Cycles 2 & 3 = all 19 tools)
+    # 2. Per-stage tool filtering (Cycle 1 = 6 core macro/zoom/meta tools, Cycles 2 & 3 = all 18 autonomous tools;
+    # Google Lens reverse search is strictly user-triggered on-demand and NEVER exposed as an autonomous LLM tool)
     bundle = build_default_tool_bundle(settings)
     c1_tools = _select_declarations_for_stage(bundle.declarations, "region_city")
     c2_tools = _select_declarations_for_stage(bundle.declarations, "district")
     c3_tools = _select_declarations_for_stage(bundle.declarations, "street")
-    assert len(c1_tools) == 7
+    assert len(c1_tools) == 6
     assert {t.name for t in c1_tools} == {
         "web_search",
         "wiki_lookup",
         "geocode_place",
         "osm_regional_brand_search",
-        "reverse_image_search",
         "zoom_inspect_image",
         "geometa_lookup",
     }
-    assert len(c2_tools) == len(bundle.declarations) == 19
-    assert len(c3_tools) == len(bundle.declarations) == 19
+    assert len(c2_tools) == len(bundle.declarations) == 18
+    assert len(c3_tools) == len(bundle.declarations) == 18
 
     # 3. Downsizing <= 1536 px for the multi-turn tool loop
     big_jpg = _make_jpeg(2048, 1536)
@@ -2699,7 +2699,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         r_prov = await client.get("/api/providers/status")
         assert r_prov.status_code == 200
         provs = r_prov.json()["providers"]
-        assert len(provs) == 11
+        assert len(provs) == 12
         gem_prov = next(p for p in provs if p["id"] == "gemini")
         assert gem_prov["status"] == "ready"
         assert "Tier 1" in gem_prov["detail"]

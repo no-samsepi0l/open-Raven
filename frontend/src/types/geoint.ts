@@ -52,6 +52,7 @@ export interface DrilldownPayload {
   focus_lat?: number;
   focus_lng?: number;
   focus_radius_m?: number;
+  custom_circle_aoi?: boolean;
   exclude_current_candidates?: boolean;
   thinking_level: ThinkingLevel;
   time_budget_seconds: number | null;
@@ -85,6 +86,7 @@ export interface ProviderStatusItem {
     | "mapillary"
     | "wikimedia"
     | "geograph"
+    | "google_lens"
     | "streetlevel_plugin"
     | "local_pytorch_vpr";
   name: string;
@@ -150,8 +152,16 @@ export interface ExifMetadata {
 }
 
 export type PhotoProximityRelation = "exact_spot" | "within_500m";
-export type SearchAreaType = "region" | "city";
+export type SearchAreaType = "region" | "city" | "circle";
 export type SearchAreaScope = "all" | "region" | "city";
+
+export interface TacticalCircleAoi {
+  lat: number;
+  lng: number;
+  radius_km: number;
+  bearing_deg?: number;
+  label?: string;
+}
 
 export interface PredefinedSearchArea {
   id: string;
@@ -420,18 +430,43 @@ export interface ReverseImageSample {
   id: string;
   cycle: number;
   source: string;
+  match_type?: "exact_match" | "visual_match" | "knowledge_graph" | "web_entity";
+  source_domain?: string | null;
   title: string;
   page_url: string;
   image_url: string;
   proxy_url: string | null;
   crop_proxy_url: string | null;
   extracted_location: string | null;
+  snippet?: string | null;
   lat: number | null;
   lng: number | null;
   similarity_score: number;
   is_exact_match_95: boolean;
   ai_rationale: string;
   user_decision: "pending" | "confirmed" | "rejected";
+}
+
+export type GoogleLensSearchType = "all" | "exact_matches" | "visual_matches";
+export type GoogleLensEnginePreference = "auto" | "serpapi_lens" | "google_vision";
+
+export interface GoogleLensKnowledgeGraph {
+  title: string;
+  subtitle?: string | null;
+  link?: string | null;
+  thumbnail?: string | null;
+}
+
+export interface GoogleLensSearchResponse {
+  engine_used: "google_lens_serpapi" | "google_cloud_vision" | "unconfigured";
+  search_type: GoogleLensSearchType;
+  duration_ms: number;
+  knowledge_graph: GoogleLensKnowledgeGraph[];
+  exact_matches_count: number;
+  visual_matches_count: number;
+  samples: ReverseImageSample[];
+  needs_configuration: boolean;
+  message?: string | null;
 }
 
 export interface VisualVerificationResult {

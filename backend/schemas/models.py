@@ -128,6 +128,10 @@ class DrilldownRequest(BaseModel):
     focus_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     focus_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
     focus_radius_m: float = Field(default=2500.0, ge=50.0, le=500000.0)
+    custom_circle_aoi: bool = Field(
+        default=False,
+        description="True when the user drew a tactical <=25 km circle AOI between cycles.",
+    )
     exclude_current_candidates: bool = Field(
         default=False,
         description="If True, adds candidates from the last cycle to the exclusion blacklist.",
@@ -220,6 +224,29 @@ class ReverseSampleDecisionRequest(BaseModel):
     decision: Literal["pending", "confirmed", "rejected"]
 
 
+class GoogleLensKnowledgeGraph(BaseModel):
+    """Structured entity card returned by Google Lens Knowledge Graph or Cloud Vision best guess."""
+
+    title: str
+    subtitle: str | None = None
+    link: str | None = None
+    thumbnail: str | None = None
+
+
+class GoogleLensSearchResponse(BaseModel):
+    """On-demand Google Lens / Google Cloud Vision Web Detection response."""
+
+    engine_used: Literal["google_lens_serpapi", "google_cloud_vision", "unconfigured"]
+    search_type: Literal["all", "exact_matches", "visual_matches"] = "all"
+    duration_ms: int = 0
+    knowledge_graph: list[GoogleLensKnowledgeGraph] = Field(default_factory=list)
+    exact_matches_count: int = 0
+    visual_matches_count: int = 0
+    samples: list[dict[str, Any]] = Field(default_factory=list)
+    needs_configuration: bool = False
+    message: str | None = None
+
+
 class ExtraPhotoProximityRequest(BaseModel):
     """Update the distance constraint for an additional photo."""
 
@@ -278,6 +305,7 @@ class ProviderStatusItem(BaseModel):
         "mapillary",
         "wikimedia",
         "geograph",
+        "google_lens",
         "streetlevel_plugin",
         "local_pytorch_vpr",
     ]
