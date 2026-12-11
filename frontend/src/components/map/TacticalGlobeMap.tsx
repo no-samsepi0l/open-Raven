@@ -41,6 +41,11 @@ import {
   type MapBaseMode,
 } from "./mapStyles";
 import { createRavenAtmosphereLayer, type RavenAtmosphereLayer } from "./ravenAtmosphereLayer";
+import {
+  getCandidateBadgeId,
+  registerRavenPoiBadges,
+  registerSingleRavenPoiBadge,
+} from "./poiBadges";
 
 interface TacticalGlobeMapProps {
   hasPendingFile: boolean;
@@ -101,39 +106,6 @@ function zoomFromErrorMeters(errorM: number): number {
   return 6.2;
 }
 
-function createFinalLockReticle(verdict: FinalVerdict): HTMLDivElement {
-  const wrapper = document.createElement("div");
-  wrapper.className = "relative pointer-events-none select-none";
-  wrapper.style.width = "0px";
-  wrapper.style.height = "0px";
-
-  wrapper.innerHTML = `
-    <div class="raven-target-pulse absolute left-0 top-0 h-16 w-16 rounded-full border border-white/55"></div>
-    <div class="raven-target-spin absolute left-0 top-0 h-11 w-11 rounded-full border border-dashed border-zinc-300/80"></div>
-    <div class="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 h-3 w-3 rounded-full bg-emerald-400 shadow-[0_0_14px_rgba(16,185,129,0.9)] ring-4 ring-white/20"></div>
-    <div class="absolute left-0 top-8 -translate-x-1/2 whitespace-nowrap rounded-lg raven-glass px-2.5 py-1 font-mono text-[10px] text-zinc-100">
-      LOCKED · ${verdict.lat.toFixed(5)}, ${verdict.lng.toFixed(5)}
-    </div>
-  `;
-  return wrapper;
-}
-
-function createExplorePinMarker(label: string, lat: number, lng: number): HTMLDivElement {
-  const wrapper = document.createElement("div");
-  wrapper.className = "relative pointer-events-none select-none";
-  wrapper.style.width = "0px";
-  wrapper.style.height = "0px";
-  const safeLabel = label.replace(/[<>&"]/g, "");
-  wrapper.innerHTML = `
-    <div class="raven-target-pulse absolute left-0 top-0 h-11 w-11 rounded-full border border-white/45"></div>
-    <div class="absolute left-0 top-0 -translate-x-1/2 -translate-y-1/2 h-2.5 w-2.5 rounded-full bg-white shadow-[0_0_12px_rgba(255,255,255,0.9)] ring-4 ring-white/20"></div>
-    <div class="absolute left-0 top-6 -translate-x-1/2 whitespace-nowrap rounded-lg raven-glass px-2 py-0.5 font-mono text-[10px] text-zinc-100 max-w-[220px] truncate">
-      ${safeLabel} · ${lat.toFixed(4)}, ${lng.toFixed(4)}
-    </div>
-  `;
-  return wrapper;
-}
-
 export function TacticalGlobeMap({
   hasPendingFile,
   filename,
@@ -179,13 +151,20 @@ export function TacticalGlobeMap({
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const atmosphereLayerRef = useRef<RavenAtmosphereLayer | null>(null);
-  const markersRef = useRef<maplibregl.Marker[]>([]);
-  const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
-  const exploreMarkerRef = useRef<maplibregl.Marker | null>(null);
   const userInteractedRef = useRef<boolean>(false);
   const lastZoomedCycleRef = useRef<string | null>(null);
   const areaSpatialCacheRef = useRef<Map<string, PredefinedSearchArea[]>>(new Map());
   const hoveredAreaRef = useRef<PredefinedSearchArea | null>(null);
+  const [hoveredCandidateTip, setHoveredCandidateTip] = useState<{
+    x: number;
+    y: number;
+    rank: number;
+    name: string;
+    streetHint: string | null;
+    lat: number;
+    lng: number;
+    radiusM: number;
+  } | null>(null);
 
   const [mapReady, setMapReady] = useState(false);
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
@@ -425,13 +404,21 @@ export function TacticalGlobeMap({
         });
       });
 
+      map.on("styleimagemissing", (e) => {
+        if (e.id && (e.id.startsWith("raven-poi-") || e.id.startsWith("raven-cand-") || e.id === "raven-target-lock" || e.id === "raven-explore-pin")) {
+          registerSingleRavenPoiBadge(map, e.id);
+        }
+      });
+
       map.on("style.load", () => {
         map.setProjection({ type: "globe" });
+        registerRavenPoiBadges(map);
         mountRavenAtmosphere();
       });
 
       map.on("load", () => {
         map.setProjection({ type: "globe" });
+        registerRavenPoiBadges(map);
         mountRavenAtmosphere();
         setMapReady(true);
       });
@@ -447,9 +434,6 @@ export function TacticalGlobeMap({
     return () => {
       cancelled = true;
       ro?.disconnect();
-      markersRef.current.forEach((m) => m.remove());
-      targetMarkerRef.current?.remove();
-      exploreMarkerRef.current?.remove();
       atmosphereLayerRef.current = null;
       mapRef.current?.remove();
       mapRef.current = null;
@@ -1005,7 +989,9 @@ export function TacticalGlobeMap({
     betweenCycleCircle,
   ]);
 
-  // 3. Toggle Tactical Dark <-> Esri Satellite + Dark Mountain Relief (Hillshade & 3D Terrain)
+  // 3. Toggle Tactical Dark <-> Esri Satellite + True 3D Mountain Relief (Hillshade + 3D DEM Terrain)
+  // Candidate pastilles, target reticle, and explore pins are now 100% native GPU WebGL symbol layers,
+  // so 3D terrain elevation works with ZERO DOM marker jumping, drifting, or occlusion glitches!
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -1034,20 +1020,12 @@ export function TacticalGlobeMap({
     atmosphereLayerRef.current?.setSatelliteMode(isSat);
   }, [baseMode, showRelief, mapReady]);
 
-  // 3b. Global Globe Search: fly to any place or coordinates + drop a temporary exploration pin
+  // 3b. Global Globe Search: fly to any place or coordinates + drop a GPU terrain-locked exploration pin
   const handleSelectGlobalPlace = useCallback((place: GlobalPlaceResult) => {
     const map = mapRef.current;
     if (!map) return;
     userInteractedRef.current = true;
     setExplorePin({ label: place.name, lat: place.lat, lng: place.lng });
-
-    exploreMarkerRef.current?.remove();
-    exploreMarkerRef.current = new maplibregl.Marker({
-      element: createExplorePinMarker(place.name, place.lat, place.lng),
-      anchor: "center",
-    })
-      .setLngLat([place.lng, place.lat])
-      .addTo(map);
 
     if (place.bbox && place.bbox.length === 4) {
       const [minLng, minLat, maxLng, maxLat] = place.bbox;
@@ -1093,10 +1071,32 @@ export function TacticalGlobeMap({
   }, []);
 
   const handleClearExplorePin = useCallback(() => {
-    exploreMarkerRef.current?.remove();
-    exploreMarkerRef.current = null;
     setExplorePin(null);
   }, []);
+
+  // 3c. Sync GPU terrain-locked explore pin layer
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const src = map.getSource("explore-pin-marker") as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
+    if (!explorePin) {
+      src.setData({ type: "FeatureCollection", features: [] });
+      return;
+    }
+    src.setData({
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            label: `${explorePin.label} · ${explorePin.lat.toFixed(4)}, ${explorePin.lng.toFixed(4)}`,
+          },
+          geometry: { type: "Point", coordinates: [explorePin.lng, explorePin.lat] },
+        },
+      ],
+    });
+  }, [explorePin, mapReady]);
 
   // 4. Toggle 3D Globe <-> 2D Flat Map
   useEffect(() => {
@@ -1139,63 +1139,120 @@ export function TacticalGlobeMap({
     vennSrc.setData(intersectionOverlay.geojson);
   }, [intersectionOverlay, showVennZones, isFinalLocked, mapReady]);
 
-  // 6. Subtle silver candidate markers (neutral MapLibre wrapper with no hover jump)
+  // 6. Native GPU WebGL Candidate Pastilles (100% terrain-locked on 3D mountains — ZERO DOM jump/glitch!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
+    const src = map.getSource("candidate-markers") as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
 
-    markersRef.current.forEach((m) => m.remove());
-    markersRef.current = [];
+    if (status !== "completed" || isFinalLocked || latestCycleCandidates.length === 0) {
+      src.setData({ type: "FeatureCollection", features: [] });
+      setHoveredCandidateTip(null);
+      return;
+    }
 
-    if (status !== "completed" || isFinalLocked) return;
-
-    for (const cand of latestCycleCandidates) {
+    const drawingOverMarkers = isBetweenCycleCircleMode && isCircleDrawArmed;
+    const features: GeoJSON.Feature[] = latestCycleCandidates.map((cand) => {
       const verif = verifByCandidate.get(cand.id);
       const isSelected = cand.id === focusedCandidate?.id;
       const confirmed = (verif?.visual_match_score ?? 0) >= 80;
+      const iconId = getCandidateBadgeId(cand.rank, isSelected, confirmed);
+      registerSingleRavenPoiBadge(map, iconId);
+      return {
+        type: "Feature",
+        properties: {
+          id: cand.id,
+          rank: cand.rank,
+          name: cand.name,
+          street_hint: cand.street_hint ?? "",
+          lat: cand.lat,
+          lng: cand.lng,
+          uncertainty_radius_m: cand.uncertainty_radius_m,
+          icon: iconId,
+          sortKey: isSelected ? 100 : Math.max(1, 50 - cand.rank),
+          opacity: drawingOverMarkers ? 0.55 : 1.0,
+        },
+        geometry: {
+          type: "Point",
+          coordinates: [cand.lng, cand.lat],
+        },
+      };
+    });
 
-      const drawingOverMarkers = isBetweenCycleCircleMode && isCircleDrawArmed;
-      const anchorWrapper = document.createElement("div");
-      anchorWrapper.className = `flex items-center justify-center ${drawingOverMarkers ? "pointer-events-none opacity-60" : ""}`;
-
-      const innerBtn = document.createElement("button");
-      innerBtn.type = "button";
-      innerBtn.className = `flex h-7 w-7 items-center justify-center rounded-full font-mono text-[11px] font-semibold shadow-xl transition-transform duration-150 ${
-        drawingOverMarkers ? "pointer-events-none" : "hover:scale-110 cursor-pointer"
-      } ${
-        isSelected
-          ? "bg-white text-black ring-4 ring-white/25"
-          : "bg-zinc-900/90 text-zinc-200 border border-white/25"
-      } ${confirmed ? "ring-emerald-400/50" : ""}`;
-      innerBtn.textContent = `${cand.rank}`;
-      innerBtn.onclick = () => onSelectCandidate(cand.id);
-      anchorWrapper.appendChild(innerBtn);
-
-      const popupHtml = `
-        <div class="min-w-[190px] text-xs space-y-1">
-          <div class="font-semibold text-zinc-100">#${cand.rank} · ${cand.name}</div>
-          ${cand.street_hint ? `<div class="text-[11px] text-zinc-300">${cand.street_hint}</div>` : ""}
-          <div class="font-mono text-[10px] text-zinc-400">${cand.lat.toFixed(5)}, ${cand.lng.toFixed(5)} · ±${Math.round(cand.uncertainty_radius_m)}m</div>
-        </div>
-      `;
-
-      const marker = new maplibregl.Marker({ element: anchorWrapper, anchor: "center" })
-        .setLngLat([cand.lng, cand.lat])
-        .setPopup(new maplibregl.Popup({ offset: 16, closeButton: false }).setHTML(popupHtml))
-        .addTo(map);
-
-      markersRef.current.push(marker);
-    }
+    src.setData({ type: "FeatureCollection", features });
   }, [
     status,
     isFinalLocked,
     latestCycleCandidates,
     verifByCandidate,
     focusedCandidate,
-    onSelectCandidate,
     mapReady,
     isBetweenCycleCircleMode,
     isCircleDrawArmed,
+  ]);
+
+  // 6b. Interactive click & hover tooltip for GPU candidate pastilles (disabled while drawing a tactical circle)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    if (!map.getLayer("candidate-markers-badge")) return;
+
+    const canvas = map.getCanvas();
+    const drawingOverMarkers = isBetweenCycleCircleMode && isCircleDrawArmed;
+
+    const onClickCandidate = (e: maplibregl.MapLayerMouseEvent) => {
+      if (drawingOverMarkers) return;
+      const feat = e.features?.[0];
+      const candId = feat?.properties?.id;
+      if (typeof candId === "string" && candId) {
+        onSelectCandidate(candId);
+      }
+    };
+
+    const onMoveCandidate = (e: maplibregl.MapLayerMouseEvent) => {
+      if (drawingOverMarkers) {
+        setHoveredCandidateTip(null);
+        return;
+      }
+      const feat = e.features?.[0];
+      if (!feat || !feat.properties) return;
+      canvas.style.cursor = "pointer";
+      setHoveredCandidateTip({
+        x: e.point.x,
+        y: e.point.y,
+        rank: Number(feat.properties.rank ?? 1),
+        name: String(feat.properties.name ?? ""),
+        streetHint: String(feat.properties.street_hint ?? "").trim() || null,
+        lat: Number(feat.properties.lat ?? 0),
+        lng: Number(feat.properties.lng ?? 0),
+        radiusM: Number(feat.properties.uncertainty_radius_m ?? 0),
+      });
+    };
+
+    const onLeaveCandidate = () => {
+      setHoveredCandidateTip(null);
+      if (!isCircleDrawArmed && (!specificSearchMode || status !== "idle")) {
+        canvas.style.cursor = "";
+      }
+    };
+
+    map.on("click", "candidate-markers-badge", onClickCandidate);
+    map.on("mousemove", "candidate-markers-badge", onMoveCandidate);
+    map.on("mouseleave", "candidate-markers-badge", onLeaveCandidate);
+
+    return () => {
+      map.off("click", "candidate-markers-badge", onClickCandidate);
+      map.off("mousemove", "candidate-markers-badge", onMoveCandidate);
+      map.off("mouseleave", "candidate-markers-badge", onLeaveCandidate);
+    };
+  }, [
+    mapReady,
+    onSelectCandidate,
+    isBetweenCycleCircleMode,
+    isCircleDrawArmed,
+    specificSearchMode,
+    status,
   ]);
 
   // 7. End of cycle: smooth zoom to top cycle candidate (or clicked candidate)
@@ -1254,18 +1311,26 @@ export function TacticalGlobeMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
+    const src = map.getSource("final-lock-marker") as maplibregl.GeoJSONSource | undefined;
+    if (!src) return;
 
-    targetMarkerRef.current?.remove();
-    targetMarkerRef.current = null;
+    if (!isFinalLocked || !verdict) {
+      src.setData({ type: "FeatureCollection", features: [] });
+      return;
+    }
 
-    if (!isFinalLocked || !verdict) return;
-
-    targetMarkerRef.current = new maplibregl.Marker({
-      element: createFinalLockReticle(verdict),
-      anchor: "center",
-    })
-      .setLngLat([verdict.lng, verdict.lat])
-      .addTo(map);
+    src.setData({
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            label: `LOCKED · ${verdict.lat.toFixed(5)}, ${verdict.lng.toFixed(5)}`,
+          },
+          geometry: { type: "Point", coordinates: [verdict.lng, verdict.lat] },
+        },
+      ],
+    });
 
     triggerFinalCinematicZoom(verdict, false);
   }, [isFinalLocked, verdict, mapReady, triggerFinalCinematicZoom]);
@@ -1281,6 +1346,28 @@ export function TacticalGlobeMap({
         isGlobe={isGlobe}
       />
       <div ref={mapContainerRef} className="relative z-10 h-full w-full" />
+
+      {/* Hover tooltip for GPU WebGL candidate pastilles */}
+      {hoveredCandidateTip && !liveCircleDragHud && (
+        <div
+          className="pointer-events-none absolute z-30 min-w-[190px] max-w-[260px] rounded-xl raven-glass border border-white/20 px-2.5 py-1.5 text-xs text-zinc-100 shadow-2xl"
+          style={{
+            left: Math.max(12, hoveredCandidateTip.x + 16),
+            top: Math.max(12, hoveredCandidateTip.y - 20),
+          }}
+        >
+          <div className="font-semibold text-white truncate">
+            #{hoveredCandidateTip.rank} · {hoveredCandidateTip.name}
+          </div>
+          {hoveredCandidateTip.streetHint && (
+            <div className="text-[11px] text-zinc-300 truncate">{hoveredCandidateTip.streetHint}</div>
+          )}
+          <div className="font-mono text-[10px] text-zinc-400">
+            {hoveredCandidateTip.lat.toFixed(5)}, {hoveredCandidateTip.lng.toFixed(5)} · ±
+            {Math.round(hoveredCandidateTip.radiusM)}m
+          </div>
+        </div>
+      )}
 
       {/* Floating GeoSpy-style Military Tactical Telemetry HUD during live circle drag */}
       {liveCircleDragHud && (

@@ -1,6 +1,7 @@
 import type { LayerSpecification, StyleSpecification } from "maplibre-gl";
 import { MAP_TILE_SOURCES } from "../../config";
 import type { PredefinedSearchArea } from "../../types/geoint";
+import { buildPoiIconMatchExpression } from "./poiBadges";
 
 export type MapBaseMode = "dark" | "satellite";
 
@@ -23,24 +24,21 @@ const RAVEN_TRANSPARENT_SKY: StyleSpecification["sky"] = {
 };
 
 /**
- * Top-left directional lighting (315° NW) aligned with the Raven globe shader
- * to consistently illuminate extruded 3D buildings and dark mountain relief.
+ * Crisp top-left directional lighting (315° NW) aligned with the Raven globe shader
+ * so 3D extruded buildings stand out cleanly against the deep obsidian ground.
  */
 const RAVEN_DIRECTIONAL_LIGHT: StyleSpecification["light"] = {
   anchor: "viewport",
-  color: "#e4e4e7",
-  intensity: 0.48,
-  position: [1.35, 315, 38],
+  color: "#f4f4f6",
+  intensity: 0.68,
+  position: [1.45, 315, 42],
 };
 
 const HIDDEN_CLUTTER_LAYERS = new Set([
   "place_other",
-  "place_village",
-  "place_suburb",
   "place_state",
   "road_oneway",
   "road_oneway_opposite",
-  "highway_name_motorway",
 ]);
 
 function buildRavenMacroLabelsGeoJson(): GeoJSON.FeatureCollection {
@@ -817,6 +815,84 @@ function buildOverlayLayers(labelFont?: string[]): LayerSpecification[] {
     });
   }
 
+  // --- GPU WebGL Terrain-Locked Markers (ZERO DOM drift/glitch on 3D mountains!) ---
+  layers.push(
+    {
+      id: "explore-pin-badge",
+      type: "symbol",
+      source: "explore-pin-marker",
+      layout: {
+        "icon-image": "raven-explore-pin",
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
+        "icon-pitch-alignment": "viewport",
+        "icon-rotation-alignment": "viewport",
+        ...(labelFont && labelFont.length > 0
+          ? {
+              "text-field": ["get", "label"],
+              "text-font": labelFont,
+              "text-size": 10.5,
+              "text-anchor": "top",
+              "text-offset": [0, 1.55],
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            }
+          : {}),
+      },
+      paint: {
+        "text-color": "#f4f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.8,
+      },
+    },
+    {
+      id: "candidate-markers-badge",
+      type: "symbol",
+      source: "candidate-markers",
+      layout: {
+        "icon-image": ["get", "icon"],
+        "icon-size": 0.95,
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
+        "icon-pitch-alignment": "viewport",
+        "icon-rotation-alignment": "viewport",
+        "symbol-sort-key": ["coalesce", ["get", "sortKey"], 0],
+      },
+      paint: {
+        "icon-opacity": ["coalesce", ["get", "opacity"], 1],
+      },
+    },
+    {
+      id: "final-lock-badge",
+      type: "symbol",
+      source: "final-lock-marker",
+      layout: {
+        "icon-image": "raven-target-lock",
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
+        "icon-pitch-alignment": "viewport",
+        "icon-rotation-alignment": "viewport",
+        ...(labelFont && labelFont.length > 0
+          ? {
+              "text-field": ["get", "label"],
+              "text-font": labelFont,
+              "text-size": 10.5,
+              "text-letter-spacing": 0.08,
+              "text-anchor": "top",
+              "text-offset": [0, 2.3],
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            }
+          : {}),
+      },
+      paint: {
+        "text-color": "#ecfdf5",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 2.0,
+      },
+    }
+  );
+
   return layers;
 }
 
@@ -871,56 +947,62 @@ function buildMacroLabelLayers(regularFont: string[], italicFont: string[]): Lay
 }
 
 /**
- * Open-Raven monochrome tactical palette:
- * - Matte continents #1e1e1e, deep water #090909, crisp solid borders #686868,
- * - Silver-gray country labels #a3a3a3, ZERO orange lines or stray maritime borders.
+ * Open-Raven deep obsidian tactical palette:
+ * - Deep obsidian continents #101012, pitch-black water #060608, crisp borders #82828e,
+ * - High-contrast road arteries visible from high altitude, bright silver city/country labels,
+ * - Replaced default POIs & road names with custom monochrome circular pastilles and uppercase street labels.
  */
 function restyleLayerToRavenSilver(layer: LayerSpecification): LayerSpecification | null {
   const id = layer.id;
   if (
     HIDDEN_CLUTTER_LAYERS.has(id) ||
     id.startsWith("place_continent") ||
-    id.includes("maritime")
+    id.includes("maritime") ||
+    id.startsWith("poi") ||
+    id.startsWith("highway_name") ||
+    id.startsWith("road_label") ||
+    id.startsWith("road_name")
   ) {
     return null;
   }
 
   // Strip any native semi-transparent 3D extrusion layer from the base style:
-  // our 100% opaque `build3DBuildingsLayer()` replaces it cleanly.
+  // our high-contrast opaque `build3DBuildingsLayer()` replaces it cleanly.
   if (layer.type === "fill-extrusion") {
     return null;
   }
 
   if (layer.type === "background") {
-    return { ...layer, paint: { ...layer.paint, "background-color": "#1e1e1e" } };
+    return { ...layer, paint: { ...layer.paint, "background-color": "#101012" } };
   }
 
   if (layer.type === "fill") {
     if (id === "water") {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#090909" } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#060608" } };
     }
     if (id.startsWith("landcover_") || id.startsWith("landuse_") || id.startsWith("park")) {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#212121", "fill-opacity": 0.25 } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#151816", "fill-opacity": 0.48 } };
     }
     if (id === "building" || id.startsWith("building")) {
       return {
         ...layer,
+        minzoom: Math.min(layer.minzoom ?? 12.2, 12.2),
         paint: {
           ...layer.paint,
-          "fill-color": "#161616",
-          "fill-outline-color": "#242424",
-          "fill-opacity": 1,
+          "fill-color": "#1c1c21",
+          "fill-outline-color": "#2a2a32",
+          "fill-opacity": 0.96,
         },
       };
     }
     if (id.startsWith("aeroway") || id.startsWith("road_area")) {
-      return { ...layer, paint: { ...layer.paint, "fill-color": "#232323" } };
+      return { ...layer, paint: { ...layer.paint, "fill-color": "#1a1a1f" } };
     }
   }
 
   if (layer.type === "line") {
     if (id === "waterway") {
-      return { ...layer, paint: { ...layer.paint, "line-color": "#0d0d0d" } };
+      return { ...layer, paint: { ...layer.paint, "line-color": "#09090c" } };
     }
     if (id.startsWith("boundary_country")) {
       const restPaint = { ...(layer.paint ?? {}) };
@@ -930,44 +1012,101 @@ function restyleLayerToRavenSilver(layer: LayerSpecification): LayerSpecificatio
         minzoom: Math.min(layer.minzoom ?? 0.5, 0.5),
         paint: {
           ...restPaint,
-          "line-color": "#686868",
-          "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.75, 4, 1.0, 8, 1.4],
-          "line-opacity": ["interpolate", ["linear"], ["zoom"], 0.8, 0.78, 2, 0.9, 8, 0.92],
+          "line-color": "#82828e",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.8, 4, 1.15, 8, 1.55],
+          "line-opacity": ["interpolate", ["linear"], ["zoom"], 0.8, 0.82, 2, 0.92, 8, 0.95],
         },
       };
     }
     if (id.startsWith("boundary_state")) {
       return {
         ...layer,
-        minzoom: Math.max(layer.minzoom ?? 4.5, 4.5),
-        paint: { ...layer.paint, "line-color": "#303030", "line-opacity": 0.45 },
+        minzoom: Math.max(layer.minzoom ?? 4.2, 4.2),
+        paint: { ...layer.paint, "line-color": "#34343c", "line-opacity": 0.55 },
       };
     }
-    // Motorways & major roads: subtle neutral gray (no orange!)
-    if (id.includes("motorway")) {
+    // Motorways & trunk highways: clearly visible from high altitude (Z 4+) against dark obsidian earth
+    if (id.includes("motorway") || id.includes("trunk")) {
       const isCasing = id.includes("casing");
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": isCasing ? "#141414" : "#363636" },
+        minzoom: Math.min(layer.minzoom ?? 4.0, 4.0),
+        paint: {
+          ...layer.paint,
+          "line-color": isCasing ? "#08080a" : "#5e5e6a",
+          "line-opacity": isCasing ? 0.92 : 0.96,
+          ...(isCasing
+            ? {}
+            : {
+                "line-width": [
+                  "interpolate",
+                  ["exponential", 1.4],
+                  ["zoom"],
+                  4,
+                  0.85,
+                  7,
+                  1.45,
+                  10,
+                  2.2,
+                  13,
+                  3.8,
+                  16,
+                  7.5,
+                ],
+              }),
+        },
       };
     }
-    if (id.includes("highway_major")) {
+    if (id.includes("highway_major") || id.includes("primary") || id.includes("secondary")) {
       const isCasing = id.includes("casing");
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": isCasing ? "#141414" : "#2c2c2c" },
+        minzoom: Math.min(layer.minzoom ?? 5.8, 5.8),
+        paint: {
+          ...layer.paint,
+          "line-color": isCasing ? "#09090c" : "#4a4a55",
+          "line-opacity": isCasing ? 0.88 : 0.94,
+          ...(isCasing
+            ? {}
+            : {
+                "line-width": [
+                  "interpolate",
+                  ["exponential", 1.4],
+                  ["zoom"],
+                  6,
+                  0.65,
+                  9,
+                  1.25,
+                  12,
+                  2.1,
+                  15,
+                  4.8,
+                ],
+              }),
+        },
       };
     }
-    if (id.includes("highway_minor") || id.includes("highway_path") || id.includes("aeroway")) {
+    if (id.includes("highway_minor") || id.includes("tertiary") || id.includes("minor") || id.includes("residential")) {
+      const isCasing = id.includes("casing");
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#252525" },
+        paint: {
+          ...layer.paint,
+          "line-color": isCasing ? "#0a0a0d" : "#2f2f37",
+          "line-opacity": 0.9,
+        },
+      };
+    }
+    if (id.includes("highway_path") || id.includes("service") || id.includes("aeroway")) {
+      return {
+        ...layer,
+        paint: { ...layer.paint, "line-color": "#25252c", "line-opacity": 0.82 },
       };
     }
     if (id.startsWith("railway")) {
       return {
         ...layer,
-        paint: { ...layer.paint, "line-color": "#2a2a2a" },
+        paint: { ...layer.paint, "line-color": "#383842", "line-opacity": 0.85 },
       };
     }
   }
@@ -979,38 +1118,58 @@ function restyleLayerToRavenSilver(layer: LayerSpecification): LayerSpecificatio
         minzoom: Math.max(layer.minzoom ?? 5, 5),
         paint: {
           ...layer.paint,
-          "text-color": "#808080",
-          "text-halo-color": "#090909",
-          "text-halo-width": 1.2,
+          "text-color": "#8a8a96",
+          "text-halo-color": "#060608",
+          "text-halo-width": 1.4,
         },
       };
     }
 
     let minzoom = layer.minzoom;
-    if (id === "place_country_major" || id === "place_country_1" || id === "place_country") minzoom = 1.3;
-    else if (id === "place_country_minor" || id === "place_country_other" || id === "place_country_2") minzoom = 2.6;
-    else if (id === "place_city_large" || id === "place_capital") minzoom = 4.8;
-    else if (id === "place_city") minzoom = 7.2;
-    else if (id === "place_town") minzoom = 11.2;
-    else if (id === "highway_name_other") minzoom = 15.5;
+    if (id === "place_country_major" || id === "place_country_1" || id === "place_country") minzoom = 1.1;
+    else if (id === "place_country_minor" || id === "place_country_other" || id === "place_country_2") minzoom = 2.1;
+    else if (id === "place_city_large" || id === "place_capital") minzoom = 2.4;
+    else if (id === "place_city") minzoom = 4.0;
+    else if (id === "place_town") minzoom = 6.5;
+    else if (id === "place_village") minzoom = 9.8;
+    else if (id === "place_suburb") minzoom = 11.2;
 
-    const textColor =
-      id.startsWith("place_country")
-        ? "#a3a3a3"
-        : id === "place_city_large" || id === "place_capital"
-          ? "#969696"
-          : id.startsWith("place_")
-            ? "#7d7d7d"
-            : "#666666";
+    const isCapitalOrLarge = id === "place_capital" || id === "place_city_large";
+    const isCity = id === "place_city";
+    const isTown = id === "place_town";
+    const isCountry = id.startsWith("place_country");
+
+    const textColor = isCapitalOrLarge
+      ? "#f4f4f6"
+      : isCity
+        ? "#e8e8f0"
+        : isCountry
+          ? "#d8d8e2"
+          : isTown
+            ? "#cacad4"
+            : id.startsWith("place_")
+              ? "#a8a8b4"
+              : "#9a9aa6";
+
+    const layoutPatch: Record<string, unknown> = { ...(layer.layout ?? {}) };
+    if (isCapitalOrLarge) {
+      layoutPatch["text-size"] = ["interpolate", ["linear"], ["zoom"], 2.4, 10.5, 6, 13.5, 11, 16.5];
+    } else if (isCity) {
+      layoutPatch["text-size"] = ["interpolate", ["linear"], ["zoom"], 4.0, 10.0, 8, 12.5, 12, 15.0];
+    } else if (isTown) {
+      layoutPatch["text-size"] = ["interpolate", ["linear"], ["zoom"], 6.5, 9.5, 11, 12.0];
+    }
 
     return {
       ...layer,
       minzoom,
+      layout: layoutPatch as typeof layer.layout,
       paint: {
         ...layer.paint,
         "text-color": textColor,
-        "text-halo-color": "#141414",
-        "text-halo-width": 1.3,
+        "text-halo-color": "#08080a",
+        "text-halo-width": isCapitalOrLarge || isCity || isCountry ? 1.85 : 1.55,
+        "text-opacity": 0.96,
       },
     };
   }
@@ -1024,7 +1183,7 @@ function build3DBuildingsLayer(): LayerSpecification {
     source: "openmaptiles",
     "source-layer": "building",
     type: "fill-extrusion",
-    minzoom: 13.5,
+    minzoom: 12.6,
     filter: ["!=", ["get", "hide_3d"], true],
     paint: {
       "fill-extrusion-color": [
@@ -1032,26 +1191,196 @@ function build3DBuildingsLayer(): LayerSpecification {
         ["linear"],
         ["coalesce", ["get", "render_height"], ["get", "height"], 12],
         0,
-        "#121212",
-        25,
-        "#222222",
-        90,
-        "#363636",
+        "#25252b",
+        18,
+        "#32323a",
+        45,
+        "#40404a",
+        95,
+        "#545460",
       ],
       "fill-extrusion-height": [
         "interpolate",
         ["linear"],
         ["zoom"],
-        13.5,
+        12.6,
         0,
-        14.2,
+        13.5,
         ["coalesce", ["get", "render_height"], ["get", "height"], 12],
       ],
       "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0],
       "fill-extrusion-vertical-gradient": true,
-      "fill-extrusion-opacity": 1,
+      "fill-extrusion-opacity": 0.98,
     },
   };
+}
+
+function buildPoiAndRoadLabelLayers(regularFont: string[]): LayerSpecification[] {
+  const poiIconExpr = buildPoiIconMatchExpression();
+
+  return [
+    // Major highway & arterial street names (uppercase crisp silver, readable from Z 12+)
+    {
+      id: "raven-road-names-major",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      minzoom: 11.8,
+      filter: ["in", ["get", "class"], ["literal", ["motorway", "trunk", "primary", "secondary", "tertiary"]]],
+      layout: {
+        "symbol-placement": "line",
+        "symbol-spacing": 280,
+        "text-field": ["coalesce", ["get", "name:latin"], ["get", "name:en"], ["get", "name"]],
+        "text-font": regularFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 12, 9.5, 15, 11, 17, 12.5],
+        "text-transform": "uppercase",
+        "text-letter-spacing": 0.08,
+        "text-max-angle": 35,
+      },
+      paint: {
+        "text-color": "#b8b8c4",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.65,
+        "text-opacity": 0.95,
+      },
+    },
+    // Local & residential street names (crisp uppercase silver along road ribbons)
+    {
+      id: "raven-road-names-minor",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      minzoom: 13.6,
+      filter: ["in", ["get", "class"], ["literal", ["minor", "service", "street", "track", "path"]]],
+      layout: {
+        "symbol-placement": "line",
+        "symbol-spacing": 240,
+        "text-field": ["coalesce", ["get", "name:latin"], ["get", "name:en"], ["get", "name"]],
+        "text-font": regularFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 13.6, 8.8, 16, 10.5],
+        "text-transform": "uppercase",
+        "text-letter-spacing": 0.07,
+        "text-max-angle": 35,
+      },
+      paint: {
+        "text-color": "#9c9ca8",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5,
+        "text-opacity": 0.9,
+      },
+    },
+    // Highway route numbers (e.g., P39, E50, A7) visible from regional altitude (Z 8.5+)
+    {
+      id: "raven-road-shields",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      minzoom: 8.2,
+      filter: [
+        "all",
+        ["has", "ref"],
+        ["in", ["get", "class"], ["literal", ["motorway", "trunk", "primary", "secondary"]]],
+      ],
+      layout: {
+        "symbol-placement": "line",
+        "symbol-spacing": 380,
+        "text-field": ["get", "ref"],
+        "text-font": regularFont,
+        "text-size": 9.5,
+        "text-rotation-alignment": "viewport",
+        "text-padding": 6,
+      },
+      paint: {
+        "text-color": "#d4d4dc",
+        "text-halo-color": "#18181c",
+        "text-halo-width": 2.4,
+        "text-opacity": 0.92,
+      },
+    },
+    // Local building & neighborhood POI pastilles (placed below major POIs so major landmarks win collisions)
+    {
+      id: "raven-poi-local",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "poi",
+      minzoom: 13.8,
+      filter: [
+        "all",
+        ["has", "name"],
+        [
+          "!",
+          [
+            "any",
+            ["<=", ["coalesce", ["get", "rank"], 999], 12],
+            [
+              "in",
+              ["get", "class"],
+              ["literal", ["hospital", "railway", "museum", "college", "stadium", "town_hall", "park", "theatre", "castle"]],
+            ],
+          ],
+        ],
+      ],
+      layout: {
+        "icon-image": poiIconExpr,
+        "icon-size": ["interpolate", ["linear"], ["zoom"], 13.8, 0.74, 15.5, 0.88, 17, 0.96],
+        "icon-anchor": "center",
+        "icon-padding": 3,
+        "text-field": ["coalesce", ["get", "name"], ["get", "name:latin"], ["get", "name:en"]],
+        "text-font": regularFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 13.8, 9.2, 16, 10.4],
+        "text-anchor": "top",
+        "text-offset": [0, 0.92],
+        "text-max-width": 10,
+        "text-padding": 3,
+      },
+      paint: {
+        "text-color": "#b8b8c4",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5,
+        "text-opacity": 0.94,
+      },
+    },
+    // Major building & place circular pastilles (higher priority in MapLibre collision order)
+    {
+      id: "raven-poi-major",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "poi",
+      minzoom: 12.6,
+      filter: [
+        "all",
+        ["has", "name"],
+        [
+          "any",
+          ["<=", ["coalesce", ["get", "rank"], 999], 12],
+          [
+            "in",
+            ["get", "class"],
+            ["literal", ["hospital", "railway", "museum", "college", "stadium", "town_hall", "park", "theatre", "castle"]],
+          ],
+        ],
+      ],
+      layout: {
+        "icon-image": poiIconExpr,
+        "icon-size": ["interpolate", ["linear"], ["zoom"], 12.6, 0.72, 15, 0.92, 17, 1.02],
+        "icon-anchor": "center",
+        "icon-padding": 3,
+        "text-field": ["coalesce", ["get", "name"], ["get", "name:latin"], ["get", "name:en"]],
+        "text-font": regularFont,
+        "text-size": ["interpolate", ["linear"], ["zoom"], 12.6, 9.5, 15, 10.8],
+        "text-anchor": "top",
+        "text-offset": [0, 0.95],
+        "text-max-width": 10,
+        "text-padding": 3,
+      },
+      paint: {
+        "text-color": "#d8d8e0",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.6,
+        "text-opacity": 0.96,
+      },
+    },
+  ];
 }
 
 function buildDarkMountainHillshadeLayer(): LayerSpecification {
@@ -1062,9 +1391,21 @@ function buildDarkMountainHillshadeLayer(): LayerSpecification {
     layout: { visibility: "visible" },
     paint: {
       "hillshade-shadow-color": "#000000",
-      "hillshade-highlight-color": "#525866",
-      "hillshade-accent-color": "#111318",
-      "hillshade-exaggeration": 0.82,
+      "hillshade-highlight-color": "#383e48",
+      "hillshade-accent-color": "#0b0c0f",
+      "hillshade-exaggeration": [
+        "interpolate",
+        ["linear"],
+        ["zoom"],
+        2.5,
+        0.86,
+        9.5,
+        0.72,
+        13.0,
+        0.30,
+        14.8,
+        0.08,
+      ],
       "hillshade-illumination-direction": 315,
       "hillshade-illumination-anchor": "viewport",
     },
@@ -1131,9 +1472,21 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
       },
+      "candidate-markers": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
+      "final-lock-marker": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
+      "explore-pin-marker": {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      },
     },
     layers: [
-      { id: "obsidian-bg", type: "background", paint: { "background-color": "#1e1e1e" } },
+      { id: "obsidian-bg", type: "background", paint: { "background-color": "#101012" } },
       {
         id: "esri-dark-base-layer",
         type: "raster",
@@ -1141,8 +1494,8 @@ export function buildFallbackDarkMapStyle(): StyleSpecification {
         layout: { visibility: "visible" },
         paint: {
           "raster-brightness-min": 0.0,
-          "raster-brightness-max": 0.44,
-          "raster-contrast": 0.28,
+          "raster-brightness-max": 0.34,
+          "raster-contrast": 0.36,
           "raster-saturation": -1.0,
         },
       },
@@ -1219,6 +1572,7 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
       ...groundLayers,
       satelliteLayer,
       ...(hasOpenMapTiles ? [buildings3D] : []),
+      ...(hasOpenMapTiles && baseStyle.glyphs ? buildPoiAndRoadLabelLayers(regular) : []),
       ...symbolLayers,
       ...(baseStyle.glyphs ? buildMacroLabelLayers(regular, italic) : []),
       ...buildOverlayLayers(baseStyle.glyphs ? regular : undefined),
@@ -1278,6 +1632,18 @@ export async function loadRavenMapStyle(): Promise<StyleSpecification> {
           data: { type: "FeatureCollection", features: [] },
         },
         "tactical-circle-aoi": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "candidate-markers": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "final-lock-marker": {
+          type: "geojson",
+          data: { type: "FeatureCollection", features: [] },
+        },
+        "explore-pin-marker": {
           type: "geojson",
           data: { type: "FeatureCollection", features: [] },
         },
