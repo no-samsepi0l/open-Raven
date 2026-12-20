@@ -36,6 +36,11 @@ _GENERIC_STOP_TOKENS: frozenset[str] = frozenset(
         "metal", "steel", "plastic", "wood", "wooden", "concrete", "stone", "brick",
         "street", "road", "building", "wall", "sign", "pole", "post", "balcony", "window",
         "car", "vehicle", "curb", "asphalt", "urban", "residential", "city", "town",
+        "rural", "village", "countryside", "suburban", "house", "houses", "roof", "roofs",
+        "tree", "trees", "grass", "sidewalk", "pavement", "junction", "lane",
+        "block", "median", "highway", "expressway", "overhead", "verge", "shoulder",
+        "hill", "hills", "compound", "perimeter", "divided", "dual", "carriageway",
+        "track", "path", "dirt", "plain", "roadside", "elevated", "long", "line",
         "europe", "european", "southern", "northern", "western", "eastern", "central",
         "small", "large", "tall", "narrow", "wide", "dark", "light", "curved", "flat",
     }
@@ -75,6 +80,10 @@ _META_CLUE_CATEGORIES: frozenset[str] = frozenset(
         "license_plate",
         "road_sign",
         "road_marking",
+        "street_furniture",
+        "drainage_curb",
+        "soil_geology",
+        "architecture",
         "language_script",
     }
 )
@@ -179,11 +188,18 @@ def search_geometa_kb(
             if tok in base_tokens and tok not in _GENERIC_STOP_TOKENS:
                 distinctive_hits += 1
 
-        # NEVER boost an entry with zero lexical match solely because its category matched!
-        if bm25 <= 0.15:
+        # NEVER boost an entry with zero lexical match or purely generic stop-word overlap!
+        if bm25 <= 0.15 or distinctive_hits == 0:
             continue
 
-        if cat_norm and str(entry.get("category") or "").lower() == cat_norm:
+        entry_cat = str(entry.get("category") or "").lower()
+        cat_matches = bool(cat_norm and entry_cat == cat_norm)
+        # Guard against stray 1-word collisions on long multi-word queries across unrelated categories
+        query_distinctive_count = sum(1 for t in set(base_tokens) if t not in _GENERIC_STOP_TOKENS)
+        if not cat_matches and query_distinctive_count >= 5 and distinctive_hits == 1 and bm25 < 3.0:
+            continue
+
+        if cat_matches:
             bm25 = bm25 * 1.25 + 0.45
 
         spec = float(entry.get("specificity") or 0.85)
@@ -265,7 +281,11 @@ def build_forensic_geometa_brief(
         for m in res.get("matches") or []:
             dist_hits = int(m.get("distinctive_hits") or 0)
             sc = float(m.get("score") or 0.0) * max(0.45, float(clue.confidence))
-            if dist_hits < 2 or sc < 3.2:
+            if clue.category == "architecture":
+                # Architecture clues are noisy unless they hit a same-category regional vernacular signature
+                if str(m.get("category") or "").lower() != "architecture" or dist_hits < 3 or sc < 14.0:
+                    continue
+            elif dist_hits < 2 or sc < 3.2:
                 continue
             card_countries = {str(c).strip().lower() for c in (m.get("countries") or [])}
             if lang_countries and card_countries and not (lang_countries & card_countries):

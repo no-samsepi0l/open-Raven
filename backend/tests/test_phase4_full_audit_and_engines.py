@@ -1523,3 +1523,171 @@ async def test_forensic_flash_lite_lean_prompt_clues_first_noise_filter_and_pass
     assert "French A2b triangular warning sign" in labels
     assert "White reflective French J1 delineator" in labels
     assert "Blue sky with clouds" not in labels
+
+
+def test_alentejo_portugal_geometa_and_zero_quota_instant_skip() -> None:
+    """
+    Regression test from the Baixo Alentejo (38.0700, -7.1558) benchmark photo:
+    1) Calçada portuguesa sidewalks & Alentejo whitewashed ochre-stripe architecture rank Portugal #1
+       with zero UK/Spain pollution in build_forensic_geometa_brief().
+    2) _is_daily_quota_error() immediately detects Google's newer `quota_limit_value: '0'` format
+       without misclassifying normal RPM limits (`quota_limit_value: '5'`).
+    """
+    from backend.core.gemini_client import _is_daily_quota_error
+    from backend.tools.geometa_rag import build_forensic_geometa_brief, search_geometa_kb
+
+    res_curb = search_geometa_kb(
+        "calcada portuguesa white limestone mosaic cobblestone sidewalk",
+        category="drainage_curb",
+    )
+    assert res_curb["match_count"] >= 1
+    assert res_curb["country_rankings"][0]["country"] == "Portugal"
+
+    res_arch = search_geometa_kb(
+        "whitewashed Alentejo house ochre yellow skirting stripe terracotta barrel roof weathervane olive grove",
+        category="architecture",
+    )
+    assert res_arch["match_count"] >= 1
+    assert res_arch["country_rankings"][0]["country"] == "Portugal"
+
+    clues = [
+        VisualClue(
+            id="c1",
+            category="drainage_curb",
+            label="Calçada portuguesa white limestone cobblestone sidewalk",
+            description="Irregular white limestone mosaic cobbles along both sidewalks",
+            geo_implication="Portugal",
+            confidence=0.95,
+        ),
+        VisualClue(
+            id="c2",
+            category="architecture",
+            label="Alentejo whitewashed house with ochre yellow base stripe",
+            description="Low whitewashed house with terracotta barrel tiles and weathervane chimney",
+            geo_implication="Alentejo, Southern Portugal",
+            confidence=0.93,
+        ),
+    ]
+    brief = build_forensic_geometa_brief(clues)
+    assert "Portugal" in brief
+    assert "Alentejo" in brief
+    assert "United Kingdom" not in brief
+
+    # Google ErrorInfo `quota_limit_value: '0'` must be treated as permanent zero-quota (instant skip)
+    assert _is_daily_quota_error(
+        RuntimeError("429 RESOURCE_EXHAUSTED {'quota_limit_value': '0', 'quota_limit': 'GenerateContentRequestsPerMinutePerProjectPerRegion'}")
+    ) is True
+    assert _is_daily_quota_error(
+        RuntimeError("429 RESOURCE_EXHAUSTED {'quota_limit_value': '5', 'quota_limit': 'GenerateContentRequestsPerMinutePerProjectPerRegion'}")
+    ) is False
+
+
+def test_germany_altglas_geometa_and_neural_multi_model_consensus_boost() -> None:
+    """
+    Regression test from the Northern Germany / Altmark (52.7338, 10.9133) benchmark photo:
+    1) German Altglascontainer + Altkleidercontainer & Satteldach/Thuja architecture rank Germany #1
+       with zero Portugal/Spain/France false-positive pollution.
+    2) Generic stop words ('rural village grass') alone no longer trigger unrelated country cards.
+    3) cluster_geo_samples() prioritizes dual-model consensus (PLONK + GeoCLIP) ahead of a comparable
+       single-model guess.
+    """
+    from backend.tools.geometa_rag import build_forensic_geometa_brief, search_geometa_kb
+
+    res_bins = search_geometa_kb(
+        "row of three trapezoidal glass recycling containers Altglascontainer and clothing donation bin Altkleidercontainer",
+        category="street_furniture",
+    )
+    assert res_bins["match_count"] >= 1
+    assert res_bins["country_rankings"][0]["country"] == "Germany"
+
+    res_arch = search_geometa_kb(
+        "steep red clay tile Satteldach roof behind trimmed Thuja hedge flat Dorfanger village green",
+        category="architecture",
+    )
+    assert res_arch["match_count"] >= 1
+    assert res_arch["country_rankings"][0]["country"] == "Germany"
+
+    # Purely generic filler tokens must not pollute with unrelated countries
+    res_generic = search_geometa_kb("rural village road grass trees")
+    assert res_generic["match_count"] == 0
+
+    clues = [
+        VisualClue(
+            id="c1",
+            category="street_furniture",
+            label="German Altglascontainer and Altkleidercontainer",
+            description="Three grey glass recycling igloos beside a beige clothing donation bin",
+            geo_implication="Germany",
+            confidence=0.95,
+        ),
+    ]
+    brief = build_forensic_geometa_brief(clues)
+    assert "Germany" in brief
+    assert "Portugal" not in brief
+
+    # Dual-model consensus cluster (0.28 mass -> 0.42 boosted) must outrank single-model cluster (0.34 mass)
+    samples = [
+        *[_WeightedGeoSample(lat=54.90, lng=25.18, weight=0.034, source="PLONK_OSV_5M") for _ in range(10)],
+        *[_WeightedGeoSample(lat=52.73, lng=10.91, weight=0.035, source="PLONK_OSV_5M") for _ in range(4)],
+        *[_WeightedGeoSample(lat=52.72, lng=10.92, weight=0.035, source="GeoCLIP") for _ in range(4)],
+    ]
+    clusters = cluster_geo_samples(samples, total_mass_floor=1.0)
+    assert len(clusters) >= 2
+    assert set(clusters[0].consensus_models) == {"GeoCLIP", "PLONK_OSV_5M"}
+    assert abs(clusters[0].lat - 52.73) < 0.2
+
+
+def test_nigeria_west_africa_geometa_and_zero_cross_category_pollution() -> None:
+    """
+    Regression test from the Southwest Nigeria / Ogun State (7.0223, 3.2279) benchmark photo:
+    1) West African orange-red laterite expressway shoulders & concrete-block compounds with overhead
+       water tanks rank Nigeria #1 in GeoMeta KB (previously 0 African cards existed in geometa_kb.json).
+    2) Generic road/wall words ('block', 'median', 'highway', 'compound', 'perimeter') no longer cause
+       cross-category false positives (e.g., Japan vertical block street signs or France C20a signs).
+    3) build_forensic_geometa_brief() surfaces both West African soil_geology and architecture cards
+       while suppressing generic architecture noise and zero Japan/France/Monaco/Italy pollution.
+    """
+    from backend.tools.geometa_rag import build_forensic_geometa_brief, search_geometa_kb
+
+    res_laterite = search_geometa_kb(
+        "red orange laterite soil road shoulder divided dual carriageway concrete median curb",
+        category="soil_geology",
+    )
+    assert res_laterite["match_count"] >= 1
+    assert res_laterite["country_rankings"][0]["country"] == "Nigeria"
+
+    res_compound = search_geometa_kb(
+        "concrete block compound perimeter wall elevated overhead water tank telecom lattice tower tropical hills",
+        category="architecture",
+    )
+    assert res_compound["match_count"] >= 1
+    assert res_compound["country_rankings"][0]["country"] == "Nigeria"
+
+    # Generic wall/road filler tokens must NOT trigger Japanese block signs or French median signs
+    res_noise = search_geometa_kb("concrete block compound perimeter wall", category="architecture")
+    assert res_noise["match_count"] == 0
+
+    clues = [
+        VisualClue(
+            id="ng1",
+            category="soil_geology",
+            label="Orange-red laterite road shoulder beside divided expressway",
+            description="Wide dual carriageway with concrete median curb and orange-red tropical laterite soil verge",
+            geo_implication="West Africa",
+            confidence=0.92,
+        ),
+        VisualClue(
+            id="ng2",
+            category="architecture",
+            label="Pale yellow concrete block institutional compound with overhead water tank",
+            description="Long cream/yellow institutional concrete block buildings behind a concrete pillar perimeter wall with elevated overhead water tank and steel lattice telecom mast",
+            geo_implication="Nigeria / West Africa",
+            confidence=0.90,
+        ),
+    ]
+    brief = build_forensic_geometa_brief(clues)
+    assert "Nigeria" in brief
+    assert "[soil_geology]" in brief
+    assert "[architecture]" in brief
+    for forbidden in ("Japan", "France", "Monaco", "Italy"):
+        assert forbidden not in brief, f"Unexpected cross-category pollution ({forbidden}) in Nigeria brief: {brief}"

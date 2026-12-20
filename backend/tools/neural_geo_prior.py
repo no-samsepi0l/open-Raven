@@ -219,7 +219,12 @@ def cluster_geo_samples(
         radius_km = round(max(min_r, min(max_r, p75 * 1.25)), 1)
         raw_clusters.append((prob_mass, c_lat, c_lng, radius_km, len(members), models))
 
-    raw_clusters.sort(key=lambda item: (item[0], len(item[5]), item[4]), reverse=True)
+    # Prioritize calibrated probability mass with a 1.5x multi-model consensus boost so
+    # regions corroborated by BOTH PLONK and GeoCLIP/Chipoint-2 outrank isolated single-model guesses.
+    raw_clusters.sort(
+        key=lambda item: (item[0] * (1.5 if len(item[5]) >= 2 else 1.0), len(item[5]), item[4]),
+        reverse=True,
+    )
 
     results: list[NeuralGeoCluster] = []
     for prob_mass, c_lat, c_lng, radius_km, count, models in raw_clusters:
@@ -672,10 +677,12 @@ class _NeuralGeoPriorEngine:
                         top_p, top_i = torch.topk(probs, k)
                         p_arr = top_p.numpy().astype(np.float64)
                         raw_mass = float(p_arr.sum())
-                        # Anti-inflation calibration: NEVER renormalize flat top-32 noise to sum to 1.0!
-                        # Preserve true top-32 probability mass scaled gently by min(1.0, top32_mass * 2.5).
-                        top32_mass = max(0.01, min(1.0, raw_mass))
-                        conf_scale = min(1.0, top32_mass * 2.5)
+                        # Anti-inflation calibration over 100,000 gallery points:
+                        # Uniform noise for top-32 is 32/100000 = 0.00032 (scaled to ~0.003 -> suppressed),
+                        # while a genuine rural/regional match (0.02..0.10 top-32 mass) scales cleanly
+                        # to 0.20..1.0 without inflating diffuse single-model noise.
+                        top32_mass = max(0.0003, min(1.0, raw_mass))
+                        conf_scale = min(1.0, top32_mass * 10.0)
                         p_denom = raw_mass if raw_mass > 1e-12 else 1.0
                         idx_arr = top_i.numpy()
                         for prob_val, g_idx in zip(p_arr, idx_arr, strict=True):
@@ -720,7 +727,7 @@ class _NeuralGeoPriorEngine:
         if active_set == {"PLONK_OSV_5M", "Chipoint-2", "GeoCLIP"}:
             backend_weights = {"PLONK_OSV_5M": 0.45, "Chipoint-2": 0.35, "GeoCLIP": 0.20}
         elif active_set == {"PLONK_OSV_5M", "GeoCLIP"}:
-            backend_weights = {"PLONK_OSV_5M": 0.65, "GeoCLIP": 0.35}
+            backend_weights = {"PLONK_OSV_5M": 0.55, "GeoCLIP": 0.45}
         elif active_set == {"PLONK_OSV_5M", "Chipoint-2"}:
             backend_weights = {"PLONK_OSV_5M": 0.55, "Chipoint-2": 0.45}
         elif active_set == {"Chipoint-2", "GeoCLIP"}:

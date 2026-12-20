@@ -658,5 +658,115 @@
     "disambiguation": "Classic infrastructure of the Marseille-Vintimille SNCF coastal railway running parallel to D6098 / Bord de Mer / Avenue de la Croisette / Boulevard du Midi / Avenue de la Californie through Cannes, Golfe-Juan, Juan-les-Pins, Antibes, Cagnes-sur-Mer, Nice, and Menton.",
     "specificity": 0.92,
     "keywords": ["catenary", "railway electrification", "sncf", "overhead rail wire", "bridge parapet", "riviera", "cannes", "antibes", "golfe-juan", "nice"]
+  },
+  {
+    "id": "curb_pt_calcada_portuguesa",
+    "category": "drainage_curb",
+    "title": "Calçada portuguesa — hand-laid white limestone mosaic cobblestone sidewalks (Portugal signature)",
+    "countries": ["Portugal", "Brazil"],
+    "primary_countries": ["Portugal"],
+    "signature": "Sidewalks paved with small hand-laid irregular off-white / cream limestone mosaic cobbles (calçada portuguesa) framed by straight limestone curb edging along residential asphalt streets — virtually universal across Portuguese towns and villages.",
+    "disambiguation": "Distinguish Portugal from Spain (Spain uses poured concrete slabs or square terrazzo tiles, NOT continuous hand-laid irregular white limestone calçada cobbles) and from Brazil (Brazil has tropical soil/poles and Mercosur plates; Portugal has Alentejo/Iberian terracotta barrel roofs, olive groves, and EU plates).",
+    "specificity": 0.97,
+    "keywords": ["calcada", "calçada", "portuguesa", "limestone", "mosaic", "cobblestone", "cobble", "sidewalk", "pavement", "pavers", "portugal", "portuguese"]
+  },
+  {
+    "id": "arch_pt_alentejo_whitewashed_ochre",
+    "category": "architecture",
+    "title": "Alentejo / Southern Portugal whitewashed houses with ochre-yellow or blue skirting stripe & hilltop villages",
+    "countries": ["Portugal"],
+    "primary_countries": ["Portugal"],
+    "signature": "Low whitewashed stucco houses (casas alentejanas) featuring a bold horizontal ochre-yellow or blue painted skirting/base band (barra amarela / azul) along garden walls and facades, low-pitch terracotta barrel roof tiles, cylindrical or tapered whitewashed chimneys often topped with wrought-iron weathervanes (catavento), dry-stone walled olive groves, and whitewashed hilltop towns crowned by a church or medieval castle.",
+    "disambiguation": "Strongly diagnostic of Alentejo (Beja, Évora, Moura, Serpa, Barrancos, Monsaraz, Reguengos de Monsaraz, Vidigueira, Mértola, Estremoz, Elvas, Castelo de Vide, Marvão) and interior Algarve in Southern Portugal — especially when paired with calçada portuguesa white limestone cobblestone sidewalks!",
+    "specificity": 0.96,
+    "keywords": ["alentejo", "whitewashed", "ochre", "yellow stripe", "baseboard", "skirting", "barra", "terracotta", "barrel", "weathervane", "catavento", "olive", "hilltop", "portugal", "portuguese", "chimney"]
+  },
+  {
+    "id": "furniture_de_altglas_altkleider_containers",
+    "category": "street_furniture",
+    "title": "German Altglascontainer (3 glass recycling igloos) & Altkleidercontainer (clothing donation bin)",
+    "countries": ["Germany", "Austria", "Switzerland"],
+    "primary_countries": ["Germany"],
+    "signature": "Row of three trapezoidal grey/silver/white/green/brown metal glass recycling containers (Altglascontainer: Weissglas, Grünglas, Braunglas) with slanted top lids and rectangular front collection decals, paired directly alongside a tall boxy beige or white sheet-metal clothing donation chute bin (Altkleidercontainer — DRK, Malteser, Humana, or municipal) at rural village greens and T-junctions.",
+    "disambiguation": "Hallmark of German towns and villages across Lower Saxony, Saxony-Anhalt (Altmark), Brandenburg, Bavaria, NRW, and Hesse; rare in France (which uses tall rounded plastic/fiberglass colonnes à verre) or the Baltics/Poland.",
+    "specificity": 0.96,
+    "keywords": ["altglascontainer", "altkleidercontainer", "glass recycling", "recycling container", "recycling bin", "clothing bin", "clothing donation", "donation bin", "bottle bank", "igloo", "trapezoidal container", "germany", "german"]
+  },
+  {
+    "id": "arch_de_north_satteldach_thuja_village",
+    "category": "architecture",
+    "title": "North & Central German rural village architecture (steep red-orange Satteldach tile roofs, Thuja hedges & Dorfanger)",
+    "countries": ["Germany", "Denmark", "Netherlands", "Poland"],
+    "primary_countries": ["Germany"],
+    "signature": "Steeply pitched orange-red clay-tiled gable roofs (Satteldach), dense trimmed Thuja / conifer privacy hedges bordering driveways, flat open village green (Dorfanger) with mature oak/linden/spruce trees, and narrow rural asphalt lanes bordered by flush granite or concrete curb blocks.",
+    "disambiguation": "Classic across the North German Plain (Lower Saxony / Niedersachsen, Saxony-Anhalt / Altmark, Brandenburg, Schleswig-Holstein, Mecklenburg-Vorpommern); combine with German Altglascontainer/Altkleidercontainer, black-top Leitpfosten bollards, or German yellow Ortstafel signs.",
+    "specificity": 0.88,
+    "keywords": ["satteldach", "thuja", "cypress hedge", "conifer hedge", "dorfanger", "village green", "steep red tile", "clay tile", "altmark", "niedersachsen", "sachsen-anhalt", "germany", "german"]
+  },
+  {
+    "id": "soil_wa_nigeria_ghana_laterite_expressway",
+    "category": "soil_geology",
+    "title": "West African orange-red laterite road shoulders & divided expressways (Nigeria / Ghana / Benin corridor)",
+    "countries": ["Nigeria", "Ghana", "Benin", "Togo", "Senegal"],
+    "primary_countries": ["Nigeria", "Ghana"],
+    "signature": "Rich orange-red laterite dirt road shoulders along right-hand-traffic asphalt expressways with red-stained precast concrete median curbs, lush humid tropical West African savanna/guinea-forest vegetation, rolling green hills with red-roofed concrete bungalows, and tall steel lattice telecom masts.",
+    "disambiguation": "Distinguish SW Nigeria (Lagos, Ogun/Abeokuta, Oyo/Ibadan, Abuja: wide dual-carriageway concrete-curbed expressways, pale-yellow/cream concrete block institutional compounds with pillar perimeter walls and elevated overhead water tanks, white plates with green/blue state header) from Ghana (narrower roads, yellow commercial plates) and Brazil (Portuguese signage, concrete ladder poles, Mercosur plates).",
+    "specificity": 0.94,
+    "keywords": ["laterite", "red soil", "orange soil", "laterite shoulder", "nigeria", "nigerian", "ogun", "abeokuta", "lagos", "ibadan", "ghana", "west africa", "west african", "guinea forest", "tropical savanna", "telecom mast", "lattice tower"]
+  },
+  {
+    "id": "arch_ng_west_africa_compound_watertank",
+    "category": "architecture",
+    "title": "Nigerian / West African concrete block institutional compounds, pillar perimeter walls & elevated water tanks",
+    "countries": ["Nigeria", "Ghana", "Benin", "Cameroon"],
+    "primary_countries": ["Nigeria"],
+    "signature": "Long 2-to-3-story flat- or low-roofed concrete block institutional, school, university, or housing-estate buildings painted pale yellow, cream, or light green with open concrete stairwells, enclosed by long pillared concrete perimeter compound walls and served by elevated black plastic or steel overhead water tanks (Geepee tank on concrete/steel tower).",
+    "disambiguation": "Signature of Southwest Nigeria (Ogun State / Lagos–Abeokuta–Ibadan belt) and Southern Nigeria / Ghana when combined with orange-red laterite soil shoulders and humid tropical green hills.",
+    "specificity": 0.94,
+    "keywords": ["water tank", "overhead tank", "geepee", "water tower", "pillar wall", "compound wall", "block wall", "institutional building", "nigeria", "nigerian", "ogun", "lagos", "abeokuta", "west africa", "ghana"]
+  },
+  {
+    "id": "plate_west_africa_ng_gh_sn",
+    "category": "license_plate",
+    "title": "West African license plates (Nigeria green/blue-top state plates, Ghana GH year-suffix, Senegal blue/DK)",
+    "countries": ["Nigeria", "Ghana", "Senegal"],
+    "primary_countries": ["Nigeria", "Ghana", "Senegal"],
+    "signature": "Nigeria: US-aspect white plates with green or blue top state name/slogan (e.g. 'LAGOS', 'OGUN', 'FCT ABUJA') and blue/red/green characters; Ghana: white private or yellow commercial plates ending with a 2-digit registration year ('-20', '-21') and 'GH'; Senegal: blue rectangular plates with white text or white plates with 'DK' prefix.",
+    "disambiguation": "All three drive on the right; Nigeria & Ghana use English signage while Senegal uses French signage.",
+    "specificity": 0.97,
+    "keywords": ["nigeria plate", "nigerian plate", "ghana plate", "senegal plate", "west africa plate", "ogun", "lagos", "abuja", "dakar"]
+  },
+  {
+    "id": "infra_east_africa_ke_ug_rw",
+    "category": "soil_geology",
+    "title": "East African red volcanic/laterite highlands & roadside infrastructure (Kenya / Uganda / Rwanda)",
+    "countries": ["Kenya", "Uganda", "Rwanda"],
+    "primary_countries": ["Kenya", "Uganda", "Rwanda"],
+    "signature": "Deep brick-red volcanic/laterite soil, lush acacia/banana/tea highlands, left-hand traffic in Kenya and Uganda (yellow rear plates in Kenya, white/yellow in Uganda) vs right-hand traffic and French/English/Kinyarwanda signage in hilly terraced Rwanda.",
+    "disambiguation": "Check driving side first: left-hand traffic + red soil + English signs = Kenya/Uganda (NOT West Africa Nigeria/Ghana, which drive on the right!).",
+    "specificity": 0.92,
+    "keywords": ["kenya", "uganda", "rwanda", "east africa", "volcanic soil", "red earth", "acacia", "boda boda", "matatu"]
+  },
+  {
+    "id": "infra_southern_africa_za_bw_na",
+    "category": "road_marking",
+    "title": "Southern African left-hand traffic roads with solid yellow outer edge lines (South Africa / Botswana / Namibia)",
+    "countries": ["South Africa", "Botswana", "Namibia", "Eswatini", "Lesotho"],
+    "primary_countries": ["South Africa", "Botswana"],
+    "signature": "Left-hand traffic with continuous solid yellow outer road shoulder lines and dashed white center line, green directional highway signs with yellow route numbers (N1, R21, M1), bilingual English/Afrikaans signage, and dry bushveld/highveld savanna.",
+    "disambiguation": "Yellow outer edge lines + left-hand traffic + English/Afrikaans immediately separates South Africa/Botswana from Australia/New Zealand (white edge lines) and West Africa (right-hand traffic).",
+    "specificity": 0.95,
+    "keywords": ["yellow outer line", "yellow edge line", "south africa", "botswana", "namibia", "eswatini", "lesotho", "afrikaans", "bushveld", "highveld"]
+  },
+  {
+    "id": "infra_north_africa_tn_ma",
+    "category": "language_script",
+    "title": "North African bilingual Arabic + French signage & flat-roof cubic architecture (Tunisia / Morocco)",
+    "countries": ["Tunisia", "Morocco"],
+    "primary_countries": ["Tunisia", "Morocco"],
+    "signature": "Bilingual Arabic and French road signs and storefronts, flat-roof cubic whitewashed/terracotta concrete houses, arid olive/date-palm landscapes; Tunisia uses black license plates with white Arabic text ('تونس'), Morocco uses white segmented plates with Arabic letter in the center.",
+    "disambiguation": "Black plates with white text = Tunisia; white segmented plates + red-ochre ramparts/Atlas mountains = Morocco.",
+    "specificity": 0.95,
+    "keywords": ["tunisia", "tunisian", "morocco", "moroccan", "maghreb", "arabic french", "north africa", "tunis"]
   }
 ]

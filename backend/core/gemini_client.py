@@ -151,7 +151,8 @@ def _extract_http_status(exc: Exception) -> int | None:
 
 def _is_daily_quota_error(exc: Exception) -> bool:
     """
-    Detect ONLY a true daily quota limit (RPD) or `limit: 0`.
+    Detect ONLY a true daily quota limit (RPD) or a permanent zero quota (`limit: 0` /
+    `quota_limit_value: '0'`).
     Must NEVER match `"quota exceeded for metric"`, which appears on ALL Google per-minute
     RPM/TPM errors (otherwise a simple 5 RPM cap would ban the key for 15 minutes!).
     """
@@ -164,7 +165,9 @@ def _is_daily_quota_error(exc: Exception) -> bool:
         "requests_per_day",
         "limit: 0",
     )
-    return any(m in text for m in markers)
+    if any(m in text for m in markers):
+        return True
+    return bool(re.search(r"quota_limit_value['\"\s:=]+0\b", text))
 
 
 def _extract_retry_after(exc: Exception) -> float | None:
