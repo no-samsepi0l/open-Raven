@@ -109,6 +109,7 @@ const TIME_CHOICES: Array<{ value: number | null; label: string }> = [
 ];
 
 const THINKING_CHOICES: Array<{ value: ThinkingLevel; label: string }> = [
+  { value: "minimal", label: "Min" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -478,7 +479,7 @@ export function CenterWorkflowOverlay({
               <Sparkles className="h-3.5 w-3.5 text-zinc-400" />
               <span>Reasoning depth</span>
             </label>
-            <div className="grid grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-5 gap-1">
               {THINKING_CHOICES.map((opt) => {
                 const active = chosenThinking === opt.value;
                 return (

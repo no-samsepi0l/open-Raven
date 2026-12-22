@@ -1,4 +1,4 @@
-export type ThinkingLevel = "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevel = "minimal" | "low" | "medium" | "high" | "xhigh";
 export type ModelTier = "free" | "paid" | "custom";
 export type ModelRole = "reasoning" | "fast" | "fallback";
 export type ModelProvider = "gemini" | "openrouter";

@@ -1691,3 +1691,82 @@ def test_nigeria_west_africa_geometa_and_zero_cross_category_pollution() -> None
     assert "[architecture]" in brief
     for forbidden in ("Japan", "France", "Monaco", "Italy"):
         assert forbidden not in brief, f"Unexpected cross-category pollution ({forbidden}) in Nigeria brief: {brief}"
+
+
+@pytest.mark.asyncio
+async def test_gemini_helium_registry_minimal_thinking_no_sampling_and_relay_chain() -> None:
+    """
+    Verify full Gemini Helium (`gemini-helium`) integration:
+    1) Default Settings uses `gemini-helium` for reasoning and `gemini-4-hydrogen` as #1 fallback relay.
+    2) `gemini-helium` supports `minimal -> xhigh` thinking levels and disallows sampling params (`temperature`/`top_p`).
+    3) `clamp_thinking_level` preserves `minimal` on Helium and safely clamps `minimal -> low` on Hydrogen.
+    4) Production reasoning failover chain spans all 4 Free Tier tiers:
+       `gemini-helium -> gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.6-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite`.
+    5) Empty HTTP 200 on Helium at `medium` immediately retries Helium at `minimal` (never omitting `thinking_config`)
+       and never sends `temperature` or `top_p`.
+    """
+    from types import SimpleNamespace
+
+    from backend.core.model_registry import clamp_thinking_level, get_model_spec
+
+    settings = Settings(GEMINI_API_KEY="test-key", _env_file=None)
+    resolved = settings.resolve_model_config()
+    assert resolved.reasoning_model == "gemini-helium"
+    assert resolved.fallback_model == "gemini-4-hydrogen"
+
+    spec = get_model_spec("gemini-helium")
+    assert spec.tier == "free"
+    assert spec.disallow_sampling_params is True
+    assert spec.allowed_thinking_levels == ["minimal", "low", "medium", "high", "xhigh"]
+    assert clamp_thinking_level("gemini-helium", "minimal") == "minimal"
+    assert clamp_thinking_level("gemini-4-hydrogen", "minimal") == "low"
+
+    # Full production Free Tier reasoning cascade
+    prod_gw = GeminiGateway(settings=settings)
+    chain = prod_gw._build_fallback_chain(  # noqa: SLF001
+        resolved,
+        role="reasoning",
+        has_gemini_keys=True,
+        has_paid_gemini_key=False,
+        has_openrouter_keys=False,
+    )
+    assert chain[:6] == [
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    # Empty response at medium -> retries Helium at minimal without temperature/top_p
+    seen_calls: list[tuple[str, object, object]] = []
+
+    class _HeliumEmptyThenOk:
+        async def generate_content(self, *, model: str, contents, config):
+            tcfg = getattr(config, "thinking_config", None)
+            seen_calls.append((model, getattr(tcfg, "thinking_level", None), getattr(config, "temperature", None)))
+            if len(seen_calls) == 1:
+                return SimpleNamespace(text="", parsed=None, candidates=[], function_calls=[])
+            return SimpleNamespace(text='{"status": "helium_minimal_ok"}', parsed=None, candidates=[], function_calls=[])
+
+    gw = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_HeliumEmptyThenOk())),
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp, used, lvl = await gw._invoke_raw(  # noqa: SLF001
+        contents="test helium minimal retry",
+        config=resolved,
+        role="reasoning",
+        thinking_level="medium",
+        temperature=0.7,  # MUST be stripped on gemini-helium!
+    )
+    assert resp.text == '{"status": "helium_minimal_ok"}'
+    assert used == "gemini-helium"
+    assert lvl == "minimal"
+    assert len(seen_calls) == 2
+    assert seen_calls[0][0] == "gemini-helium" and str(seen_calls[0][1]).lower().endswith("medium")
+    assert seen_calls[1][0] == "gemini-helium" and str(seen_calls[1][1]).lower().endswith("minimal")
+    assert all(temp is None for _, _, temp in seen_calls)

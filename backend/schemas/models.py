@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-ThinkingLevel = Literal["low", "medium", "high", "xhigh"]
+ThinkingLevel = Literal["minimal", "low", "medium", "high", "xhigh"]
 ModelTier = Literal["free", "paid", "custom"]
 ModelRole = Literal["reasoning", "fast", "fallback"]
 ModelProvider = Literal["gemini", "openrouter"]
@@ -72,7 +72,7 @@ class ModelConfigOverride(BaseModel):
         if value is None:
             return None
         cleaned = str(value).strip().lower()
-        return cleaned if cleaned in ("low", "medium", "high", "xhigh") else None
+        return cleaned if cleaned in ("minimal", "low", "medium", "high", "xhigh") else None
 
     @field_validator("max_cycles", mode="before")
     @classmethod
@@ -196,7 +196,7 @@ class DrilldownRequest(BaseModel):
         if value is None:
             return "medium"
         cleaned = str(value).strip().lower()
-        return cleaned if cleaned in ("low", "medium", "high", "xhigh") else "medium"
+        return cleaned if cleaned in ("minimal", "low", "medium", "high", "xhigh") else "medium"
 
     @field_validator("time_budget_seconds", mode="before")
     @classmethod

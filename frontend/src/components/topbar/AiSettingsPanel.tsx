@@ -25,9 +25,10 @@ interface AiSettingsPanelProps {
   onUpdate: (patch: Partial<StoredAiSettings>) => void;
 }
 
-const PAID_ONLY_GEMINI_IDS = new Set(["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]);
+const PAID_ONLY_GEMINI_IDS = new Set(["gemini-4-neon", "gemini-4-carbon"]);
 
 const THINKING_LEVELS: Array<{ value: ThinkingLevel; label: string }> = [
+  { value: "minimal", label: "Minimal" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -121,7 +122,7 @@ export function AiSettingsPanel({
       const nextModel = isPaidOnlyGemini(config.reasoning_model) ? config.reasoning_model : "gemini-4-neon";
       onUpdate({ use_paid_api: true, reasoning_model: nextModel });
     } else {
-      const nextModel = isPaidOnlyGemini(config.reasoning_model) ? "gemini-4-hydrogen" : config.reasoning_model;
+      const nextModel = isPaidOnlyGemini(config.reasoning_model) ? "gemini-helium" : config.reasoning_model;
       onUpdate({ use_paid_api: false, reasoning_model: nextModel });
     }
   };
@@ -354,16 +355,16 @@ export function AiSettingsPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onUpdate({ use_paid_api: true, reasoning_model: "gemini-4-hydrogen" })}
+                  onClick={() => onUpdate({ use_paid_api: true, reasoning_model: "gemini-helium" })}
                   className={`rounded-lg border px-2 py-1.5 text-left transition-colors cursor-pointer ${
-                    config.use_paid_api && config.reasoning_model === "gemini-4-hydrogen"
+                    config.use_paid_api && config.reasoning_model === "gemini-helium"
                       ? "border-amber-300/60 bg-amber-400/18 text-amber-50"
                       : "border-white/10 bg-black/45 text-zinc-300 hover:border-amber-400/35 hover:text-amber-100"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1 text-[11px] font-semibold">
-                    <span>4 Hydrogen Tier 1</span>
-                    {config.use_paid_api && config.reasoning_model === "gemini-4-hydrogen" && (
+                    <span>Helium Tier 1</span>
+                    {config.use_paid_api && config.reasoning_model === "gemini-helium" && (
                       <Check className="h-3 w-3 text-amber-300 shrink-0" />
                     )}
                   </div>
@@ -542,13 +543,13 @@ export function AiSettingsPanel({
               <label className="mb-1.5 block text-[11px] font-medium text-zinc-300">
                 Default Thinking Level
               </label>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div className="grid grid-cols-5 gap-1">
                 {THINKING_LEVELS.map((lvl) => (
                   <button
                     key={lvl.value}
                     type="button"
                     onClick={() => onUpdate({ thinking_level: lvl.value })}
-                    className={`rounded-lg border py-1.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                    className={`rounded-lg border py-1.5 font-mono text-[10px] transition-colors cursor-pointer ${
                       config.thinking_level === lvl.value
                         ? "border-white/45 bg-white/15 text-white font-semibold"
                         : "border-white/10 bg-black/50 text-zinc-400 hover:text-zinc-200"
@@ -725,9 +726,9 @@ export function AiSettingsPanel({
                 type="button"
                 onClick={() =>
                   onUpdate({
-                    reasoning_model: "gemini-4-hydrogen",
+                    reasoning_model: "gemini-helium",
                     fast_model: "gemini-3.5-flash-lite",
-                    fallback_model: "gemini-3.8-flash",
+                    fallback_model: "gemini-4-hydrogen",
                     thinking_level: "medium",
                     max_cycles: 1,
                     time_budget_seconds: 60,

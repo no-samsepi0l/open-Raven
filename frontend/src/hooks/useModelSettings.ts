@@ -16,12 +16,13 @@ export interface StoredAiSettings extends ResolvedModelConfig {
   openrouter_api_keys: string[];
   serpapi_api_key: string;
   google_vision_api_key: string;
+  migrated_helium_v1?: boolean;
 }
 
 const FALLBACK_CONFIG: StoredAiSettings = {
-  reasoning_model: "gemini-4-hydrogen",
+  reasoning_model: "gemini-helium",
   fast_model: "gemini-3.5-flash-lite",
-  fallback_model: "gemini-3.8-flash",
+  fallback_model: "gemini-4-hydrogen",
   thinking_level: "medium",
   max_cycles: 2,
   max_candidates: 3,
@@ -33,6 +34,7 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   openrouter_api_keys: [],
   serpapi_api_key: "",
   google_vision_api_key: "",
+  migrated_helium_v1: true,
 };
 
 function splitApiKeys(raw: string | string[] | undefined): string[] {
@@ -76,9 +78,20 @@ export function useModelSettings() {
   const [refreshingOpenRouter, setRefreshingOpenRouter] = useState<boolean>(false);
   const [config, setConfig] = useState<StoredAiSettings>(() => {
     const stored = readStoredConfig();
-    return {
+    const shouldUpgradeDefaultToHelium =
+      !stored.migrated_helium_v1 &&
+      !stored.use_paid_api &&
+      stored.reasoning_model === "gemini-4-hydrogen" &&
+      (stored.fallback_model === "gemini-3.8-flash" || !stored.fallback_model);
+    const merged: StoredAiSettings = {
       ...FALLBACK_CONFIG,
       ...stored,
+      reasoning_model: shouldUpgradeDefaultToHelium
+        ? "gemini-helium"
+        : stored.reasoning_model || FALLBACK_CONFIG.reasoning_model,
+      fallback_model: shouldUpgradeDefaultToHelium
+        ? "gemini-4-hydrogen"
+        : stored.fallback_model || FALLBACK_CONFIG.fallback_model,
       use_paid_api: Boolean(stored.use_paid_api),
       api_keys: splitApiKeys(Array.isArray(stored.api_keys) ? stored.api_keys : []),
       paid_api_key: typeof stored.paid_api_key === "string" ? stored.paid_api_key : "",
@@ -88,7 +101,12 @@ export function useModelSettings() {
       serpapi_api_key: typeof stored.serpapi_api_key === "string" ? stored.serpapi_api_key : "",
       google_vision_api_key:
         typeof stored.google_vision_api_key === "string" ? stored.google_vision_api_key : "",
+      migrated_helium_v1: true,
     };
+    if (shouldUpgradeDefaultToHelium) {
+      saveStoredConfig(merged);
+    }
+    return merged;
   });
 
   const refreshMetadata = useCallback(async () => {

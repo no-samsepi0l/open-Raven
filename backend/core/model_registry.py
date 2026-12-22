@@ -6,9 +6,20 @@ from backend.core.config import Settings
 from backend.core.openrouter_client import CURATED_OPENROUTER_VISION_MODELS, is_openrouter_model
 from backend.schemas.models import ModelInfo, ModelsResponse, ThinkingLevel
 
-_THINKING_ORDER: list[ThinkingLevel] = ["low", "medium", "high", "xhigh"]
+_THINKING_ORDER: list[ThinkingLevel] = ["minimal", "low", "medium", "high", "xhigh"]
 
 GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
+    ModelInfo(
+        id="gemini-helium",
+        display_name="Gemini Helium",
+        tier="free",
+        badge_label="Free",
+        supports_thinking_level=True,
+        allowed_thinking_levels=["minimal", "low", "medium", "high", "xhigh"],
+        disallow_sampling_params=True,
+        recommended_roles=["reasoning", "fast"],
+        description="Primary multimodal reasoning model — Hydrogen successor (Free Tier $0, 40%+ fewer output tokens, minimal→xhigh thinking, no temperature/top_p).",
+    ),
     ModelInfo(
         id="gemini-4-hydrogen",
         display_name="Gemini 4 Hydrogen",
@@ -17,8 +28,8 @@ GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
         supports_thinking_level=True,
         allowed_thinking_levels=["low", "medium", "high", "xhigh"],
         disallow_sampling_params=True,
-        recommended_roles=["reasoning"],
-        description="Primary multimodal reasoning model (Free Tier $0, no temperature/top_p).",
+        recommended_roles=["fallback", "reasoning"],
+        description="1st automatic reasoning relay with an independent Free Tier quota (no temperature/top_p).",
     ),
     ModelInfo(
         id="gemini-3.8-flash",
@@ -29,7 +40,7 @@ GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
         allowed_thinking_levels=["low", "medium", "high"],
         disallow_sampling_params=False,
         recommended_roles=["fallback", "reasoning"],
-        description="Fast, versatile model (1st automatic relay if Hydrogen quota is reached).",
+        description="Fast, versatile model (2nd automatic relay if Helium & Hydrogen quotas are reached).",
     ),
     ModelInfo(
         id="gemini-3.6-flash",
@@ -86,17 +97,6 @@ GEMINI_PREDEFINED_MODELS: list[ModelInfo] = [
         recommended_roles=["reasoning"],
         description="Deep analytical model (optional with a paid API key).",
     ),
-    ModelInfo(
-        id="gemini-4-argon",
-        display_name="Gemini 4 Argon",
-        tier="paid",
-        badge_label="Paid",
-        supports_thinking_level=True,
-        allowed_thinking_levels=["low", "medium", "high", "xhigh"],
-        disallow_sampling_params=False,
-        recommended_roles=["reasoning"],
-        description="Balanced paid-tier model (optional with a paid API key).",
-    ),
 ]
 
 PREDEFINED_MODELS: list[ModelInfo] = [*GEMINI_PREDEFINED_MODELS, *CURATED_OPENROUTER_VISION_MODELS]
@@ -124,9 +124,11 @@ def get_model_spec(model_id: str) -> ModelInfo:
             description="Dynamically defined OpenRouter Vision model.",
         )
 
-    is_hydrogen_family = "hydrogen" in normalized.lower()
-    is_lite = "lite" in normalized.lower()
-    is_flash = "flash" in normalized.lower() and not is_lite
+    lower = normalized.lower()
+    is_helium_family = "helium" in lower
+    is_no_sampling_family = is_helium_family or "hydrogen" in lower
+    is_lite = "lite" in lower
+    is_flash = "flash" in lower and not is_lite
     return ModelInfo(
         id=normalized,
         display_name=normalized,
@@ -134,8 +136,16 @@ def get_model_spec(model_id: str) -> ModelInfo:
         badge_label="Custom",
         provider="gemini",
         supports_thinking_level=not is_lite,
-        allowed_thinking_levels=[] if is_lite else (["low", "medium", "high"] if is_flash else ["low", "medium", "high", "xhigh"]),
-        disallow_sampling_params=is_hydrogen_family,
+        allowed_thinking_levels=(
+            []
+            if is_lite
+            else (
+                ["minimal", "low", "medium", "high", "xhigh"]
+                if is_helium_family
+                else (["low", "medium", "high"] if is_flash else ["low", "medium", "high", "xhigh"])
+            )
+        ),
+        disallow_sampling_params=is_no_sampling_family,
         recommended_roles=["reasoning"],
         description="Dynamically defined custom model ID.",
     )

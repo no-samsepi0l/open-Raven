@@ -200,14 +200,15 @@ def test_api_models_proxy_security_and_cancel() -> None:
         body = r_models.json()
         ids = {m["id"] for m in body["models"]}
         assert {
+            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
             "gemini-4-neon",
             "gemini-4-carbon",
-            "gemini-4-argon",
             "nvidia/nemotron-3.5-super-vl:free",
         } <= ids
+        assert "gemini-4-argon" not in ids
         assert "google/gemma-4-31b-it:free" not in ids
         assert "qwen/qwen3.8-27b:free" not in ids
         assert "openrouter/free" not in ids

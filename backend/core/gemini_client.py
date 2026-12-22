@@ -115,7 +115,7 @@ class KeyRoutingPlan:
         return summary
 
 
-_THINKING_STEP_ORDER: tuple[ThinkingLevel, ...] = ("low", "medium", "high", "xhigh")
+_THINKING_STEP_ORDER: tuple[ThinkingLevel, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _step_down_thinking_level(
@@ -707,7 +707,7 @@ class GeminiGateway:
             timeout_s: float,
         ) -> tuple[int, str, float, Exception | None]:
             t0 = time.monotonic()
-            clamped = clamp_thinking_level(model_id, "low")
+            clamped = clamp_thinking_level(model_id, "minimal")
             include_thinking = clamped is not None
 
             for attempt_idx in range(2):
@@ -862,7 +862,7 @@ class GeminiGateway:
         else:
             base_gemini_keys = [(k_idx, cli, None) for k_idx, cli in gemini_pool]
 
-        paid_priority_models = {primary_reasoning_model, "gemini-4-hydrogen", "gemini-3.8-flash"}
+        paid_priority_models = {primary_reasoning_model, "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"}
         healthy_models = [
             m
             for m in chain
@@ -1012,14 +1012,14 @@ class GeminiGateway:
         has_paid_gemini_key: bool = False,
         has_openrouter_keys: bool = False,
     ) -> list[str]:
-        # Actively supported Google AI Studio Free Tier models (3.7-flash redirects to 3.8-flash and 3.5-flash was retired from Free Tier)
+        # Actively supported Google AI Studio Free Tier models (Helium -> Hydrogen -> 3.8-flash -> 3.6-flash -> 3.1-flash-lite)
         extra_reasoning_relays = (
-            ["gemini-3.6-flash", "gemini-3.1-flash-lite"]
+            ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
             if (self._injected_clients is None and self._injected_paid_client is None)
             else []
         )
         extra_fast_relays = (
-            ["gemini-3.1-flash-lite", "gemini-3.6-flash"]
+            ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
             if (self._injected_clients is None and self._injected_paid_client is None)
             else []
         )
@@ -1047,17 +1047,17 @@ class GeminiGateway:
             else:
                 ordered = [config.fast_model, *extra_fast_relays, config.fallback_model, config.reasoning_model]
         else:
-            paid_relay_hydrogen = (
-                ["gemini-4-hydrogen"]
+            paid_relay_top = (
+                ["gemini-helium", "gemini-4-hydrogen"]
                 if (_is_paid_only_gemini_model(config.reasoning_model) and has_any_gemini)
                 else []
             )
             if has_openrouter_keys:
                 if is_openrouter_model(config.reasoning_model):
                     # Primary OpenRouter mode (Nemotron only): on timeout / 429 / 503,
-                    # fall back directly to the horizontal Gemini chain (Hydrogen -> 3.8-Flash -> 3.6-Flash -> Lite)
-                    default_gem_top = self._settings.gemini_reasoning_model.strip() or "gemini-4-hydrogen"
-                    gem_top = [default_gem_top] if not is_openrouter_model(default_gem_top) else ["gemini-4-hydrogen"]
+                    # fall back directly to the horizontal Gemini chain (Helium -> Hydrogen -> 3.8-Flash -> 3.6-Flash -> Lite)
+                    default_gem_top = self._settings.gemini_reasoning_model.strip() or "gemini-helium"
+                    gem_top = [default_gem_top] if not is_openrouter_model(default_gem_top) else ["gemini-helium"]
                     gem_fb = [config.fallback_model] if not is_openrouter_model(config.fallback_model) else []
                     ordered = [
                         config.reasoning_model,
@@ -1069,11 +1069,11 @@ class GeminiGateway:
                     ]
                 else:
                     # Hybrid mode (primary Gemini + OpenRouter configured):
-                    # prefer strong Gemini models (e.g. Neon -> Hydrogen -> 3.8-Flash -> 3.6-Flash),
+                    # prefer strong Gemini models (e.g. Neon -> Helium -> Hydrogen -> 3.8-Flash -> 3.6-Flash),
                     # then Nemotron (OpenRouter), BEFORE ever degrading to flash-lite!
                     ordered = [
                         config.reasoning_model,
-                        *paid_relay_hydrogen,
+                        *paid_relay_top,
                         config.fallback_model,
                         *extra_reasoning_relays[:-1],
                         *or_reasoning_relays,
@@ -1083,7 +1083,7 @@ class GeminiGateway:
             else:
                 ordered = [
                     config.reasoning_model,
-                    *paid_relay_hydrogen,
+                    *paid_relay_top,
                     config.fallback_model,
                     *extra_reasoning_relays[:-1],
                     config.fast_model,
@@ -1123,7 +1123,7 @@ class GeminiGateway:
         if system_instruction:
             kwargs["system_instruction"] = system_instruction
 
-        # Hard rule: NEVER pass temperature or top_p to gemini-4-hydrogen
+        # Hard rule: NEVER pass temperature or top_p to gemini-helium / gemini-4-hydrogen
         if not spec.disallow_sampling_params and temperature is not None:
             kwargs["temperature"] = temperature
 
@@ -1619,16 +1619,18 @@ class GeminiGateway:
                             )
                             if not downgraded_for_empty and winning_thinking is not None and winning_model_id == model_id:
                                 downgraded_for_empty = True
-                                if winning_thinking != "low":
-                                    slot_thinking = "low"
+                                lowest_allowed = clamp_thinking_level(model_id, "minimal")
+                                if lowest_allowed is not None and winning_thinking != lowest_allowed:
+                                    slot_thinking = lowest_allowed
                                     logger.info(
-                                        "Immediate retry on %s with thinking_level=low after empty response (%s)",
+                                        "Immediate retry on %s with thinking_level=%s after empty response (%s)",
                                         current_label,
+                                        lowest_allowed,
                                         diag,
                                     )
                                     continue
-                                # On gemini-4-hydrogen (disallow_sampling_params=True), omitting thinking_config
-                                # defaults the model back to HIGH while shrinking max_output_tokens to 8192!
+                                # On gemini-helium / gemini-4-hydrogen (disallow_sampling_params=True), omitting
+                                # thinking_config defaults the model back to HIGH while shrinking max_output_tokens to 8192!
                                 if not get_model_spec(model_id).disallow_sampling_params:
                                     include_thinking = False
                                     logger.info(

@@ -189,9 +189,10 @@ Open-Raven pairs an **ultra-resilient `$0` default mode** (native streaming + mu
 flowchart LR
     CALL["Agent Call"] --> SPLIT{"Role?"}
     SPLIT -- "fast · always $0 when Free key exists\n(Forensics · Zoom · Triage · Verdict)" --> LITE["gemini-3.5-flash-lite\n(Fast Free Tier)"]
-    SPLIT -- "reasoning + Paid Tier 1 ON" --> PAID["Paid Gemini Key (Tier 1)\ngemini-4-neon or 4-hydrogen\n(60 RPM · zero Free Tier 503)"]
-    SPLIT -- "reasoning · $0 Free Tier Mode\n(Hypotheses · Venn · Verifier)" --> H1["gemini-4-hydrogen\nHorizontal Rotation\nKey #1 → #2 → ... → #N"]
-    H1 -- "429 / 503 wave\n(polite retry + short cooldown)" --> F38["gemini-3.8-flash\nKey #1 → #2 → ... → #N"]
+    SPLIT -- "reasoning + Paid Tier 1 ON" --> PAID["Paid Gemini Key (Tier 1)\ngemini-4-neon or gemini-helium\n(60 RPM · zero Free Tier 503)"]
+    SPLIT -- "reasoning · $0 Free Tier Mode\n(Hypotheses · Venn · Verifier)" --> HE["gemini-helium\nHorizontal Rotation\nKey #1 → #2 → ... → #N"]
+    HE -- "429 / 503 wave\n(polite retry + short cooldown)" --> H1["gemini-4-hydrogen\nKey #1 → #2 → ... → #N"]
+    H1 -- "exhausted" --> F38["gemini-3.8-flash\nKey #1 → #2 → ... → #N"]
     F38 -- "exhausted" --> F36["gemini-3.6-flash\nKey #1 → #2 → ... → #N"]
     F36 -- "if OpenRouter key set" --> OR["nvidia/nemotron-3.5-super-vl:free\n(OpenRouter Vision)"]
     OR -- "final safety net" --> LITE2["gemini-3.5-flash-lite\n→ gemini-3.1-flash-lite"]
@@ -199,7 +200,7 @@ flowchart LR
 
 - **Smart Role Split (maximum `$0` efficiency)**: forensic extraction, active zoom inspection, visual triage, reverse-image auditing, and final verdict synthesis run on `gemini-3.5-flash-lite` (Free Tier), reserving **100% of reasoning quota** for critical geospatial deduction (Hypotheses, Venn, high-precision verification).
 - **Multi-Project Horizontal Rotation (Free Tier)**: each key from a separate Google Cloud project carries its own quota. On `429` or `503` after a polite retry, only the current key enters cooldown while the next key on the **same strong model** seamlessly takes over with full context handoff.
-- **Strictly Isolated Paid Tier 1 Option (`gemini-4-neon`)**: toggleable in one click under *AI Settings* (or configured via `GEMINI_PAID_API_KEY` in `.env`). When **OFF**, the paid key is **never called (`$0` guaranteed)**. When **ON**, only reasoning calls route to the Tier 1 key (`gemini-4-neon` or `gemini-4-hydrogen`), while fast tasks stay on your free keys.
+- **Strictly Isolated Paid Tier 1 Option (`gemini-4-neon`)**: toggleable in one click under *AI Settings* (or configured via `GEMINI_PAID_API_KEY` in `.env`). When **OFF**, the paid key is **never called (`$0` guaranteed)**. When **ON**, only reasoning calls route to the Tier 1 key (`gemini-4-neon` or `gemini-helium`), while fast tasks stay on your free keys.
 - **Hybrid OpenRouter Mode**: adding a free `openrouter.ai/keys` key lets you either run `nvidia/nemotron-3.5-super-vl:free` as your primary model (with automatic fallback to the horizontal Gemini chain) or keep it as an overload relay before `flash-lite`.
 
 ---
@@ -208,7 +209,7 @@ flowchart LR
 
 | Layer | Technologies & Sources | API Key Required? |
 | :--- | :--- | :---: |
-| **Multimodal AI** | Google Gemini API (`gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`, `3.5-flash-lite`), optional OpenRouter Vision, **optional Tier 1 `gemini-4-neon`** | Yes (Free · Tier 1 opt.) |
+| **Multimodal AI** | Google Gemini API (`gemini-helium`, `gemini-4-hydrogen`, `3.8-flash`, `3.6-flash`, `3.5-flash-lite`), optional OpenRouter Vision, **optional Tier 1 `gemini-4-neon`** | Yes (Free · Tier 1 opt.) |
 | **Local Neural Geo-Prior** | PyTorch CPU · PLONK_OSV_5M (CVPR 2025) · GeoCLIP (pre-encoded 100k gallery) | No (100% local) |
 | **Local Vision & OCR** | PyTorch CPU · MegaLoc (DINOv2-SALAD) · Kornia XFeat/LighterGlue & ALIKED/LightGlue · OpenCV MAGSAC++ · RapidOCR (PP-OCRv6 ONNX) | No (100% local) |
 | **3D Globe & Mapping** | MapLibre GL JS v5 · OpenFreeMap Vector Dark · Esri World Imagery Satellite | No |

@@ -209,7 +209,7 @@ async def test_timeout_steps_down_thinking_level_on_same_key_without_tripping_qu
                 await asyncio.sleep(5.0)
             return SimpleNamespace(text='{"status": "ok_after_stepdown"}', parsed=None, candidates=[], function_calls=[])
 
-    settings = Settings(GEMINI_API_KEY="key1")
+    settings = Settings(GEMINI_API_KEY="key1", _env_file=None)
     gw = GeminiGateway(
         settings=settings,
         client=SimpleNamespace(aio=SimpleNamespace(models=_SlowHighFastMediumModels())),
@@ -224,11 +224,11 @@ async def test_timeout_steps_down_thinking_level_on_same_key_without_tripping_qu
         timeout_override_s=0.12,
     )
     assert resp.text == '{"status": "ok_after_stepdown"}'
-    assert used_model == "gemini-4-hydrogen"
+    assert used_model == "gemini-helium"
     assert used_thinking == "medium"
     assert seen_thinking == ["high", "medium"]
-    # Hydrogen quota on Key #1 was NOT tripped by the simple timeout!
-    assert gw.circuit_breaker.is_open("gemini-4-hydrogen@key1") is False
+    # Helium quota on Key #1 was NOT tripped by the simple timeout!
+    assert gw.circuit_breaker.is_open("gemini-helium@key1") is False
 
 
 @pytest.mark.asyncio
@@ -269,20 +269,20 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         config=settings1.resolve_model_config(),
     )
     assert resp_rec.text == '{"status": "recovered_key1"}'
-    assert used_rec == "gemini-4-hydrogen (Key #1)"
+    assert used_rec == "gemini-helium (Key #1)"
     assert transient_attempts == 2
-    assert gw1._is_model_overloaded("gemini-4-hydrogen") is False  # noqa: SLF001
+    assert gw1._is_model_overloaded("gemini-helium") is False  # noqa: SLF001
 
-    # Case 2: Key #1 persistent 503, Key #2 healthy -> stays on Hydrogen via Key #2!
+    # Case 2: Key #1 persistent 503, Key #2 healthy -> stays on Helium via Key #2!
     called_case2: list[tuple[int, str]] = []
 
     def _make_case2_cli(key_num: int):
         class _Models:
             async def generate_content(self, *, model: str, contents, config):
                 called_case2.append((key_num, model))
-                if key_num == 1 and model == "gemini-4-hydrogen":
+                if key_num == 1 and model == "gemini-helium":
                     raise _Error503("503 UNAVAILABLE on key 1")
-                return SimpleNamespace(text='{"status": "ok_hydrogen_key2"}', parsed=None, candidates=[], function_calls=[])
+                return SimpleNamespace(text='{"status": "ok_helium_key2"}', parsed=None, candidates=[], function_calls=[])
 
         return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
 
@@ -298,22 +298,22 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         config=settings1.resolve_model_config(),
         on_model_switch=lambda fr, to, reason, _st, _ra: switches2.append((fr, to, reason)),
     )
-    assert resp2.text == '{"status": "ok_hydrogen_key2"}'
-    assert used2 == "gemini-4-hydrogen (Key #2)"
-    assert switches2 == [("gemini-4-hydrogen (Key #1)", "gemini-4-hydrogen (Key #2)", "503_key_rotated")]
-    assert gw2._is_model_overloaded("gemini-4-hydrogen") is False  # noqa: SLF001
+    assert resp2.text == '{"status": "ok_helium_key2"}'
+    assert used2 == "gemini-helium (Key #2)"
+    assert switches2 == [("gemini-helium (Key #1)", "gemini-helium (Key #2)", "503_key_rotated")]
+    assert gw2._is_model_overloaded("gemini-helium") is False  # noqa: SLF001
 
-    # Case 3: 2 distinct keys hit persistent 503 on Hydrogen -> fast exit (no 2nd retry on Key #2,
-    # Keys #3/#4 not wasted) -> soft 60s cooldown and immediate fallback to gemini-3.8-flash (Key #1)
+    # Case 3: 2 distinct keys hit persistent 503 on Helium -> fast exit (no 2nd retry on Key #2,
+    # Keys #3/#4 not wasted) -> soft 60s cooldown and immediate fallback to gemini-4-hydrogen (Key #1)
     called_case3: list[tuple[int, str]] = []
 
     def _make_case3_cli(key_num: int):
         class _Models:
             async def generate_content(self, *, model: str, contents, config):
                 called_case3.append((key_num, model))
-                if model == "gemini-4-hydrogen":
+                if model == "gemini-helium":
                     raise _Error503("503 UNAVAILABLE: overloaded")
-                return SimpleNamespace(text='{"status": "ok_flash"}', parsed=None, candidates=[], function_calls=[])
+                return SimpleNamespace(text='{"status": "ok_hydrogen"}', parsed=None, candidates=[], function_calls=[])
 
         return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
 
@@ -328,16 +328,16 @@ async def test_503_retries_politely_then_rotates_horizontally_across_distinct_ke
         contents="call_all_503",
         config=settings4.resolve_model_config(),
     )
-    assert resp3.text == '{"status": "ok_flash"}'
-    assert used3 == "gemini-3.8-flash (Key #1)"
-    # Key #1 (2 attempts: initial + 1 polite retry) + Key #2 (1 attempt only) -> confirms 503 wave and switches to 3.8-flash!
+    assert resp3.text == '{"status": "ok_hydrogen"}'
+    assert used3 == "gemini-4-hydrogen (Key #1)"
+    # Key #1 (2 attempts: initial + 1 polite retry) + Key #2 (1 attempt only) -> confirms 503 wave and switches to Hydrogen!
     assert called_case3 == [
+        (1, "gemini-helium"),
+        (1, "gemini-helium"),
+        (2, "gemini-helium"),
         (1, "gemini-4-hydrogen"),
-        (1, "gemini-4-hydrogen"),
-        (2, "gemini-4-hydrogen"),
-        (1, "gemini-3.8-flash"),
     ]
-    assert gw3._is_model_overloaded("gemini-4-hydrogen") is True  # noqa: SLF001
+    assert gw3._is_model_overloaded("gemini-helium") is True  # noqa: SLF001
 
 
 @pytest.mark.asyncio
@@ -419,7 +419,7 @@ async def test_gemini_streaming_preserves_thought_signature_stage_tools_and_1536
         config=settings.resolve_model_config(),
         timeout_override_s=45.0,
     )
-    assert used_model == "gemini-4-hydrogen"
+    assert used_model == "gemini-helium"
     assert resp.text == '{"city": "Bled"}'
     assert seen_http_timeouts == [45000]
     assert resp.function_calls is not None and len(resp.function_calls) == 1
@@ -512,7 +512,7 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
     # 4. httpx2 exceptions (TimeoutException & TransportError) cleanly caught
     class _Httpx2FailingPrimary:
         async def generate_content(self, *, model: str, contents, config):
-            if model == "gemini-4-hydrogen":
+            if model == "gemini-helium":
                 raise httpx2.ReadTimeout("Simulated httpx2 read timeout")
             return SimpleNamespace(text='{"ok": true}', parsed=None, candidates=[], function_calls=[])
 
@@ -528,32 +528,32 @@ async def test_gemini_recovery_daily_429_false_positive_httpx2_hydrogen_empty_an
         thinking_level="low",
     )
     assert resp_hx2.text == '{"ok": true}'
-    assert used_hx2 == "gemini-3.8-flash"
+    assert used_hx2 == "gemini-4-hydrogen"
 
-    # 5. Empty response on Hydrogen with thinking='low' must NOT retry Hydrogen without thinking_config
-    hydrogen_configs: list[object] = []
+    # 5. Empty response on Helium with thinking='minimal' must NOT retry Helium without thinking_config
+    helium_configs: list[object] = []
 
-    class _EmptyHydrogenLow:
+    class _EmptyHeliumMinimal:
         async def generate_content(self, *, model: str, contents, config):
-            if model == "gemini-4-hydrogen":
-                hydrogen_configs.append(getattr(config, "thinking_config", None))
+            if model == "gemini-helium":
+                helium_configs.append(getattr(config, "thinking_config", None))
                 return SimpleNamespace(text="", parsed=None, candidates=[], function_calls=[])
             return SimpleNamespace(text='{"fallback_ok": true}', parsed=None, candidates=[], function_calls=[])
 
     gw_empty = GeminiGateway(
         settings=settings,
-        client=SimpleNamespace(aio=SimpleNamespace(models=_EmptyHydrogenLow())),
+        client=SimpleNamespace(aio=SimpleNamespace(models=_EmptyHeliumMinimal())),
         max_retries_per_model=1,
         base_backoff_seconds=0.005,
     )
     resp_emp, used_emp, _ = await gw_empty._invoke_raw(  # noqa: SLF001
-        contents="test empty hydrogen",
+        contents="test empty helium",
         config=settings.resolve_model_config(),
-        thinking_level="low",
+        thinking_level="minimal",
     )
     assert resp_emp.text == '{"fallback_ok": true}'
-    assert used_emp == "gemini-3.8-flash"
-    assert len(hydrogen_configs) == 1 and hydrogen_configs[0] is not None
+    assert used_emp == "gemini-4-hydrogen"
+    assert len(helium_configs) == 1 and helium_configs[0] is not None
 
     # 6. Conversion of types.Schema definitions for OpenRouter (no more empty properties {})
     bundle = build_default_tool_bundle(settings)
@@ -2253,7 +2253,7 @@ async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_fla
     class _FailingStrongGeminiModels:
         async def generate_content(self, *, model: str, contents, config):
             gemini_models_called.append(model)
-            if model in ("gemini-4-hydrogen", "gemini-3.8-flash"):
+            if model in ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"):
                 raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
             return SimpleNamespace(
                 text=json.dumps({"city": "FlashLiteCity", "confidence": 40}),
@@ -2396,10 +2396,10 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
                         for p in (getattr(item, "parts", None) or [])
                     )
                     assert "Lauterbrunnen" in serialized
-                # Key #1 on Hydrogen returns 429 -> horizontal rotation to Key #2 on Hydrogen!
-                if model == "gemini-4-hydrogen" and key_idx == 1:
+                # Key #1 on Helium returns 429 -> horizontal rotation to Key #2 on Helium!
+                if model == "gemini-helium" and key_idx == 1:
                     raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded on key 1")
-                if model == "gemini-4-hydrogen" and key_idx == 2:
+                if model == "gemini-helium" and key_idx == 2:
                     return SimpleNamespace(
                         text=json.dumps({"city": "Lauterbrunnen", "confidence": 94}),
                         parsed=None,
@@ -2452,9 +2452,9 @@ async def test_nemotron_timeout_jumps_to_horizontal_gemini_chain_and_sanitizes_t
 
     # 1. No OpenRouter model other than Nemotron was called!
     assert set(or_models_called) == {"nvidia/nemotron-3.5-super-vl:free"}
-    # 2. Immediate switch to the horizontal Gemini chain starting with Hydrogen Key #1 -> Key #2!
-    assert gemini_attempts == [(1, "gemini-4-hydrogen"), (2, "gemini-4-hydrogen")]
-    assert "gemini-4-hydrogen (Key #2)" == result.model_used
+    # 2. Immediate switch to the horizontal Gemini chain starting with Helium Key #1 -> Key #2!
+    assert gemini_attempts == [(1, "gemini-helium"), (2, "gemini-helium")]
+    assert "gemini-helium (Key #2)" == result.model_used
     assert "Lauterbrunnen" in result.text
 
 
@@ -2929,7 +2929,7 @@ async def test_16_key_pool_round_robin_reaches_all_keys_and_recovers_past_key6_5
     for step in range(17):
         _resp, used_lbl, _ = await gw_rr._invoke_raw(contents=f"req-{step}", config=cfg_16)  # noqa: SLF001
         expected_key = (step % 16) + 1
-        assert used_lbl == f"gemini-4-hydrogen (Key #{expected_key})"
+        assert used_lbl == f"gemini-helium (Key #{expected_key})"
     assert rr_used_keys[:16] == list(range(1, 17))
     assert rr_used_keys[16] == 1
 
@@ -2946,7 +2946,7 @@ async def test_16_key_pool_round_robin_reaches_all_keys_and_recovers_past_key6_5
         class _Models:
             async def generate_content(self, *, model: str, contents, config):
                 attempts_s3.append((k_num, model))
-                if model == "gemini-4-hydrogen":
+                if model == "gemini-helium":
                     if k_num <= 4:
                         raise _Err429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute")
                     if k_num in (5, 6):
@@ -2963,28 +2963,28 @@ async def test_16_key_pool_round_robin_reaches_all_keys_and_recovers_past_key6_5
     )
     resp_s3, used_s3, _ = await gw_s3._invoke_raw(contents="recover-key7", config=cfg_16)  # noqa: SLF001
     assert resp_s3.text == '{"ok_key": 7}'
-    assert used_s3 == "gemini-4-hydrogen (Key #7)"
+    assert used_s3 == "gemini-helium (Key #7)"
     # Next call continues round-robin straight to Key #8!
     resp_s3_next, used_s3_next, _ = await gw_s3._invoke_raw(contents="next-key8", config=cfg_16)  # noqa: SLF001
     assert resp_s3_next.text == '{"ok_key": 8}'
-    assert used_s3_next == "gemini-4-hydrogen (Key #8)"
+    assert used_s3_next == "gemini-helium (Key #8)"
 
-    # 4. Full 503 wave on Hydrogen (#5..#8 after #1..#4 hit 429):
-    #    - Jumps to gemini-3.8-flash SKIPPING 429-hit Keys #1..#4 (lands on fresh Key #5+)
-    #    - Once Hydrogen overload clears, Hydrogen resumes at Key #9 (NOT Key #1)!
+    # 4. Full 503 wave on Helium (#5..#8 after #1..#4 hit 429):
+    #    - Jumps to gemini-4-hydrogen SKIPPING 429-hit Keys #1..#4 (lands on fresh Key #5+)
+    #    - Once Helium overload clears, Helium resumes at Key #9 (NOT Key #1)!
     attempts_s4: list[tuple[int, str]] = []
-    hydrogen_outage = True
+    helium_outage = True
 
     def _make_s4_cli(k_num: int):
         class _Models:
             async def generate_content(self, *, model: str, contents, config):
                 attempts_s4.append((k_num, model))
-                if model == "gemini-4-hydrogen":
+                if model == "gemini-helium":
                     if k_num <= 4:
                         raise _Err429("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay")
-                    if hydrogen_outage:
+                    if helium_outage:
                         raise _Err503("503 UNAVAILABLE: overloaded")
-                if model == "gemini-3.8-flash" and k_num <= 4:
+                if model == "gemini-4-hydrogen" and k_num <= 4:
                     raise _Err429("429 RESOURCE_EXHAUSTED: shared project quota")
                 return SimpleNamespace(text=f'{{"model": "{model}", "key": {k_num}}}', parsed=None, candidates=[], function_calls=[])
 
@@ -2997,17 +2997,17 @@ async def test_16_key_pool_round_robin_reaches_all_keys_and_recovers_past_key6_5
         base_backoff_seconds=0.005,
     )
     resp_s4, used_s4, _ = await gw_s4._invoke_raw(contents="wave-503", config=cfg_16)  # noqa: SLF001
-    assert used_s4 == "gemini-3.8-flash (Key #5)"
-    assert json.loads(resp_s4.text) == {"model": "gemini-3.8-flash", "key": 5}
-    # Keys #1..#4 (already 429 on Hydrogen) were NOT hammered again on 3.8-flash!
-    assert not any(m == "gemini-3.8-flash" and k <= 4 for k, m in attempts_s4)
+    assert used_s4 == "gemini-4-hydrogen (Key #5)"
+    assert json.loads(resp_s4.text) == {"model": "gemini-4-hydrogen", "key": 5}
+    # Keys #1..#4 (already 429 on Helium) were NOT hammered again on Hydrogen!
+    assert not any(m == "gemini-4-hydrogen" and k <= 4 for k, m in attempts_s4)
 
-    # Clear Hydrogen overload cooldown and verify Hydrogen resumes cleanly at Key #9!
-    hydrogen_outage = False
-    gw_s4.circuit_breaker.reset(gw_s4._model_overload_cb_key("gemini-4-hydrogen"))  # noqa: SLF001
+    # Clear Helium overload cooldown and verify Helium resumes cleanly at Key #9!
+    helium_outage = False
+    gw_s4.circuit_breaker.reset(gw_s4._model_overload_cb_key("gemini-helium"))  # noqa: SLF001
     resp_s4_resumed, used_s4_resumed, _ = await gw_s4._invoke_raw(contents="after-pause", config=cfg_16)  # noqa: SLF001
-    assert used_s4_resumed == "gemini-4-hydrogen (Key #9)"
-    assert json.loads(resp_s4_resumed.text) == {"model": "gemini-4-hydrogen", "key": 9}
+    assert used_s4_resumed == "gemini-helium (Key #9)"
+    assert json.loads(resp_s4_resumed.text) == {"model": "gemini-helium", "key": 9}
 
 
 
