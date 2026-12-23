@@ -624,3 +624,36 @@ export interface SSEEvent<T = Record<string, unknown>> {
   agent: string;
   payload: T;
 }
+
+export type KeyTestStatus = "ok" | "limit_zero" | "quota_429" | "overloaded_503" | "invalid_key" | "error";
+export type KeyTestProvider = "gemini_free" | "gemini_paid" | "openrouter";
+
+export interface KeyTestRequest {
+  api_keys?: string[];
+  paid_api_key?: string;
+  openrouter_api_keys?: string[];
+  model?: string;
+  include_env_keys?: boolean;
+}
+
+export interface KeyTestItem {
+  index: number;
+  provider: KeyTestProvider;
+  source: "ui" | "env";
+  key_suffix: string;
+  status: KeyTestStatus;
+  http_status: number | null;
+  latency_ms: number;
+  detail: string;
+  project_number?: string | null;
+  quota_location?: string | null;
+}
+
+export interface KeyTestResponse {
+  model_tested: string;
+  total_tested: number;
+  active_count: number;
+  limit_zero_count: number;
+  shared_projects: Record<string, number[]>;
+  results: KeyTestItem[];
+}

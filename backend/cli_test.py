@@ -36,12 +36,12 @@ def _parse_args() -> argparse.Namespace:
         description="Open-Raven CLI — Accuracy test of the multi-agent GEOINT pipeline on a real image."
     )
     parser.add_argument("image_path", type=Path, help="Path to the image to geolocate (JPEG, PNG, WEBP)")
-    parser.add_argument("--model", type=str, default=None, help="Override reasoning_model (e.g. gemini-4-hydrogen)")
+    parser.add_argument("--model", type=str, default=None, help="Override reasoning_model (e.g. gemini-helium)")
     parser.add_argument("--fast-model", type=str, default=None, help="Override fast_model")
     parser.add_argument("--fallback-model", type=str, default=None, help="Override fallback_model")
     parser.add_argument(
         "--thinking",
-        choices=["low", "medium", "high", "xhigh"],
+        choices=["minimal", "low", "medium", "high", "xhigh"],
         default=None,
         help="Thinking level (.env default: medium, auto-elevated to high for hypotheses/arbitration)",
     )

@@ -38,6 +38,16 @@ _OVERPASS_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any], 
 _OVERPASS_CACHE_TTL_S = 300.0
 _OVERPASS_CACHE_MAX = 96
 
+# Short per-mirror cooldown after 429/502/503/504/empty-body failures so healthy mirrors race first
+_OVERPASS_MIRROR_COOLDOWN: dict[str, float] = {}
+_OVERPASS_MIRROR_COOLDOWN_S = 45.0
+
+
+def _order_overpass_mirrors(mirrors: tuple[str, ...], now: float) -> tuple[str, ...]:
+    healthy = [ep for ep in mirrors if _OVERPASS_MIRROR_COOLDOWN.get(ep, 0.0) <= now]
+    cooled = [ep for ep in mirrors if _OVERPASS_MIRROR_COOLDOWN.get(ep, 0.0) > now]
+    return tuple(healthy + cooled)
+
 
 async def post_overpass_hedged(
     query_ql: str,
@@ -47,7 +57,8 @@ async def post_overpass_hedged(
     timeout_s: float = 16.0,
 ) -> tuple[dict[str, Any] | None, str, str | None]:
     """
-    Queries Overpass mirrors in parallel pairs (hedged race) with an in-memory TTL cache.
+    Queries Overpass mirrors in parallel pairs (hedged race) with an in-memory TTL cache
+    and a short cooldown for mirrors returning 429/502/503/504 or malformed bodies.
     Returns `(json_payload | None, endpoint_used, error_or_none)`.
     """
     cache_key = (query_ql, mirrors)
@@ -67,21 +78,27 @@ async def post_overpass_hedged(
     if not mirrors:
         return None, "", last_error
 
+    ordered_mirrors = _order_overpass_mirrors(mirrors, now)
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=5.0), headers=headers) as client:
         async def _query_one(ep: str) -> tuple[dict[str, Any] | None, str, str | None]:
             try:
                 resp = await client.post(ep, data={"data": query_ql})
                 if resp.status_code in (429, 502, 503, 504):
+                    _OVERPASS_MIRROR_COOLDOWN[ep] = time.monotonic() + _OVERPASS_MIRROR_COOLDOWN_S
                     return None, ep, f"HTTP {resp.status_code} on {ep}"
                 resp.raise_for_status()
-                return resp.json() or {}, ep, None
+                payload = resp.json() or {}
+                _OVERPASS_MIRROR_COOLDOWN.pop(ep, None)
+                return payload, ep, None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                _OVERPASS_MIRROR_COOLDOWN[ep] = time.monotonic() + _OVERPASS_MIRROR_COOLDOWN_S
                 return None, ep, f"{type(exc).__name__} on {ep}: {exc}"
 
-        for i in range(0, len(mirrors), 2):
-            batch = mirrors[i : i + 2]
+        for i in range(0, len(ordered_mirrors), 2):
+            batch = ordered_mirrors[i : i + 2]
             tasks = [asyncio.create_task(_query_one(ep)) for ep in batch]
             pending = set(tasks)
             try:

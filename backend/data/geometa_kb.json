@@ -768,5 +768,38 @@
     "disambiguation": "Black plates with white text = Tunisia; white segmented plates + red-ochre ramparts/Atlas mountains = Morocco.",
     "specificity": 0.95,
     "keywords": ["tunisia", "tunisian", "morocco", "moroccan", "maghreb", "arabic french", "north africa", "tunis"]
+  },
+  {
+    "id": "curb_us_new_england_granite",
+    "category": "drainage_curb",
+    "title": "New England / Northeast US split-face grey granite curbing & colonial parking hardware",
+    "countries": ["United States"],
+    "primary_countries": ["United States"],
+    "signature": "Cut split-face light-grey granite curbs along asphalt roads and commercial/apartment parking lots, frequently paired with crushed-stone French drains along poured-concrete foundations, fluted black colonial-style parking lampposts, and red-brick walkways across Massachusetts, New Hampshire, Maine, Rhode Island, Connecticut, and eastern New York.",
+    "disambiguation": "CRITICAL US East vs West Coast test: grey split-face granite curbing strongly favors New England (Greater Boston / Massachusetts, NH, ME, RI, CT) and parts of NY/NJ, whereas the Pacific Northwest (Washington / Oregon) and Western/Midwestern US overwhelmingly use poured concrete curbs!",
+    "specificity": 0.93,
+    "keywords": ["granite curb", "granite curbing", "new england", "massachusetts", "boston", "saugus", "fluted lamppost", "colonial lamppost", "french drain", "northeast us"]
+  },
+  {
+    "id": "bollard_us_ca_red_hdpe_parking_sleeve",
+    "category": "bollard",
+    "title": "North American smooth red or yellow HDPE plastic parking-lot bollard cover sleeve",
+    "countries": ["United States", "Canada"],
+    "primary_countries": ["United States", "Canada"],
+    "signature": "Thick smooth solid-red or solid-yellow dome-top HDPE thermoplastic sleeve slipped over a steel pipe bollard protecting storefronts, meters, EV chargers, or building corners in North American asphalt parking lots.",
+    "disambiguation": "Do NOT confuse solid red/yellow North American HDPE parking-lot bollard sleeves with Australian thin flat white roadside guideposts (small red reflector strip) or French white J1 cylindrical roadside delineators!",
+    "specificity": 0.9,
+    "keywords": ["hdpe", "bollard sleeve", "parking bollard", "red bollard", "yellow bollard", "dome top", "parking lot", "united states", "canada", "north america"]
+  },
+  {
+    "id": "vehicle_us_windshield_inspection_sticker",
+    "category": "vehicle",
+    "title": "US East Coast state windshield safety/emissions inspection sticker (Massachusetts passenger-side vs NY/PA/VA/VT driver-side)",
+    "countries": ["United States"],
+    "primary_countries": ["United States"],
+    "signature": "Square or rectangular colored/white state inspection sticker affixed inside the lower corner of a car windshield: Massachusetts places a single square white/numbered sticker in the LOWER RIGHT (passenger-side) corner; New York, Pennsylvania, Virginia, Vermont, New Hampshire, and Maine place stickers in the LOWER LEFT (driver-side) or lower center.",
+    "disambiguation": "HIGH-VALUE US STATE DISAMBIGUATOR: Washington, Oregon, California, and most Midwestern/Mountain states have NO state windshield inspection stickers! A square white sticker in the lower passenger-side windshield corner strongly points to Massachusetts (New England), falsifying Pacific Northwest (WA/OR) neural-prior drift!",
+    "specificity": 0.95,
+    "keywords": ["windshield sticker", "inspection sticker", "passenger side windshield", "massachusetts", "new york", "pennsylvania", "virginia", "vermont", "new england", "united states"]
   }
 ]

@@ -1,4 +1,6 @@
 import {
+  Activity,
+  AlertTriangle,
   Check,
   Globe,
   KeyRound,
@@ -14,7 +16,8 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { StoredAiSettings } from "../../hooks/useModelSettings";
-import type { ModelInfo, ThinkingLevel } from "../../types/geoint";
+import { testApiKeys } from "../../services/api";
+import type { KeyTestItem, KeyTestResponse, ModelInfo, ThinkingLevel } from "../../types/geoint";
 
 interface AiSettingsPanelProps {
   models: ModelInfo[];
@@ -69,6 +72,9 @@ export function AiSettingsPanel({
   const [newOpenRouterKey, setNewOpenRouterKey] = useState("");
   const [newSerpapiKey, setNewSerpapiKey] = useState("");
   const [newVisionKey, setNewVisionKey] = useState("");
+  const [testingKeys, setTestingKeys] = useState(false);
+  const [keyTestReport, setKeyTestReport] = useState<KeyTestResponse | null>(null);
+  const [keyTestError, setKeyTestError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -134,6 +140,69 @@ export function AiSettingsPanel({
     if (incoming.length === 0) return;
     onUpdate({ openrouter_api_keys: [...config.openrouter_api_keys, ...incoming] });
     setNewOpenRouterKey("");
+  };
+
+  const runKeysDiagnostic = async () => {
+    setTestingKeys(true);
+    setKeyTestError(null);
+    try {
+      const report = await testApiKeys({
+        api_keys: config.api_keys,
+        paid_api_key: config.paid_api_key.trim() || undefined,
+        openrouter_api_keys: config.openrouter_api_keys,
+        model: config.reasoning_model.includes("/") ? "gemini-helium" : config.reasoning_model,
+        include_env_keys: true,
+      });
+      setKeyTestReport(report);
+    } catch (err) {
+      setKeyTestError(err instanceof Error ? err.message : "Failed to test API keys");
+    } finally {
+      setTestingKeys(false);
+    }
+  };
+
+  const deadUiGeminiIndices = new Set(
+    (keyTestReport?.results ?? [])
+      .filter(
+        (r) =>
+          r.provider === "gemini_free" &&
+          r.source === "ui" &&
+          (r.status === "limit_zero" || r.status === "invalid_key")
+      )
+      .map((r) => r.index - 1)
+  );
+
+  const removeDeadUiGeminiKeys = () => {
+    if (deadUiGeminiIndices.size === 0) return;
+    onUpdate({
+      api_keys: config.api_keys.filter((_, idx) => !deadUiGeminiIndices.has(idx)),
+    });
+    setKeyTestReport(null);
+  };
+
+  const keyStatusStyle = (st: KeyTestItem["status"]): { badge: string; label: string } => {
+    if (st === "ok") {
+      return { badge: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200", label: "OK" };
+    }
+    if (st === "overloaded_503") {
+      return { badge: "border-amber-400/40 bg-amber-500/15 text-amber-200", label: "503 Active" };
+    }
+    if (st === "limit_zero") {
+      return { badge: "border-rose-400/45 bg-rose-500/18 text-rose-200", label: "Limit=0" };
+    }
+    if (st === "quota_429") {
+      return { badge: "border-amber-400/40 bg-amber-500/15 text-amber-200", label: "429 Quota" };
+    }
+    if (st === "invalid_key") {
+      return { badge: "border-rose-400/45 bg-rose-500/18 text-rose-200", label: "Invalid" };
+    }
+    return { badge: "border-zinc-500/40 bg-zinc-700/30 text-zinc-300", label: "Error" };
+  };
+
+  const providerTagLabel = (item: KeyTestItem): string => {
+    if (item.provider === "gemini_paid") return "Tier 1";
+    if (item.provider === "openrouter") return "OR";
+    return item.source === "env" ? ".env" : "UI";
   };
 
   const hasSavedPaidKey = config.paid_api_key.trim().length > 0;
@@ -537,6 +606,107 @@ export function AiSettingsPanel({
                   ))}
                 </div>
               )}
+
+              {/* Live Key Diagnostic Scanner (Index + Last 4 chars + Quota Status) */}
+              <div className="pt-2 border-t border-white/8 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void runKeysDiagnostic()}
+                    disabled={testingKeys}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/22 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/18 disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    <Activity className={`h-3.5 w-3.5 ${testingKeys ? "animate-pulse text-emerald-300" : "text-zinc-200"}`} />
+                    <span>{testingKeys ? "Testing keys..." : "Test All Keys"}</span>
+                  </button>
+
+                  {deadUiGeminiIndices.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={removeDeadUiGeminiKeys}
+                      className="flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/15 px-2 py-1 font-mono text-[10px] text-rose-200 hover:bg-rose-500/25 cursor-pointer"
+                      title="Remove UI keys that returned Limit=0 or Invalid"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>Remove {deadUiGeminiIndices.size} dead UI</span>
+                    </button>
+                  )}
+                </div>
+
+                {keyTestError && (
+                  <div className="rounded-lg border border-rose-400/35 bg-rose-500/12 px-2 py-1.5 font-mono text-[10px] text-rose-200">
+                    {keyTestError}
+                  </div>
+                )}
+
+                {keyTestReport && (
+                  <div className="space-y-1.5 rounded-lg border border-white/10 bg-black/65 p-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px]">
+                      <span className="text-zinc-400">
+                        {keyTestReport.total_tested} key{keyTestReport.total_tested > 1 ? "s" : ""} · {keyTestReport.model_tested}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">
+                          {keyTestReport.active_count} active
+                        </span>
+                        {keyTestReport.limit_zero_count > 0 && (
+                          <span className="rounded border border-rose-400/35 bg-rose-500/15 px-1.5 py-0.5 text-rose-200">
+                            {keyTestReport.limit_zero_count} limit=0
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {Object.keys(keyTestReport.shared_projects).length > 0 && (
+                      <div className="flex items-start gap-1.5 rounded-md border border-amber-400/30 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-300" />
+                        <span>
+                          Shared Google Cloud project detected:{" "}
+                          {Object.entries(keyTestReport.shared_projects)
+                            .map(([proj, idxs]) => `Keys ${idxs.map((i) => `#${i}`).join(", ")} (${proj})`)
+                            .join(" · ")}
+                        </span>
+                      </div>
+                    )}
+
+                    {keyTestReport.results.length === 0 ? (
+                      <div className="text-[10px] text-zinc-500 py-1">
+                        No Gemini or OpenRouter API keys configured in UI or .env.
+                      </div>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                        {keyTestReport.results.map((item) => {
+                          const st = keyStatusStyle(item.status);
+                          return (
+                            <div
+                              key={`${item.provider}-${item.source}-${item.index}-${item.key_suffix}`}
+                              className="rounded-md border border-white/8 bg-white/[0.03] px-2 py-1 font-mono text-[10px]"
+                              title={item.detail}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-semibold text-white">#{item.index}</span>
+                                  <span className="text-zinc-300">{item.key_suffix}</span>
+                                  <span className="rounded border border-white/12 bg-white/[0.06] px-1 py-0.2 text-[9px] text-zinc-400">
+                                    {providerTagLabel(item)}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <span className="text-[9px] text-zinc-500">{item.latency_ms}ms</span>
+                                  <span className={`rounded border px-1.5 py-0.2 text-[9px] font-semibold ${st.badge}`}>
+                                    {st.label}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="mt-0.5 truncate text-[9px] text-zinc-400">{item.detail}</div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div>

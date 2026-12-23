@@ -320,3 +320,43 @@ class ProvidersStatusResponse(BaseModel):
     """Response for GET /api/providers/status."""
 
     providers: list[ProviderStatusItem]
+
+
+KeyTestStatus = Literal["ok", "limit_zero", "quota_429", "overloaded_503", "invalid_key", "error"]
+KeyTestProvider = Literal["gemini_free", "gemini_paid", "openrouter"]
+
+
+class KeyTestRequest(BaseModel):
+    """Request body for POST /api/keys/test (keys are never persisted or echoed in full)."""
+
+    api_keys: list[str] | None = None
+    paid_api_key: str | None = None
+    openrouter_api_keys: list[str] | None = None
+    model: str = Field(default="gemini-helium", min_length=1, max_length=128)
+    include_env_keys: bool = True
+
+
+class KeyTestItem(BaseModel):
+    """Diagnostic result for a single API key (only index + last 4 chars exposed)."""
+
+    index: int
+    provider: KeyTestProvider
+    source: Literal["ui", "env"]
+    key_suffix: str
+    status: KeyTestStatus
+    http_status: int | None = None
+    latency_ms: int = 0
+    detail: str
+    project_number: str | None = None
+    quota_location: str | None = None
+
+
+class KeyTestResponse(BaseModel):
+    """Aggregated diagnostic report for POST /api/keys/test."""
+
+    model_tested: str
+    total_tested: int
+    active_count: int
+    limit_zero_count: int
+    shared_projects: dict[str, list[int]] = Field(default_factory=dict)
+    results: list[KeyTestItem] = Field(default_factory=list)

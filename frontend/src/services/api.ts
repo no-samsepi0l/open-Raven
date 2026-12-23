@@ -13,6 +13,8 @@ import type {
   IntersectionOverlay,
   InvestigationStartResponse,
   InvestigationState,
+  KeyTestRequest,
+  KeyTestResponse,
   ModelConfigOverride,
   ModelsResponse,
   OverpassQueryRecord,
@@ -120,6 +122,15 @@ export async function fetchOpenRouterModels(refresh = false): Promise<ModelsResp
 export async function fetchProvidersStatus(): Promise<ProvidersStatusResponse> {
   const resp = await fetch(resolveApiUrl("/api/providers/status"));
   return handleJson<ProvidersStatusResponse>(resp);
+}
+
+export async function testApiKeys(payload: KeyTestRequest): Promise<KeyTestResponse> {
+  const resp = await fetch(resolveApiUrl("/api/keys/test"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<KeyTestResponse>(resp);
 }
 
 export async function searchGlobalPlaces(

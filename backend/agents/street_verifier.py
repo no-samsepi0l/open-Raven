@@ -516,8 +516,15 @@ class StreetImageryVerifierAgent(BaseAgent):
                     if crossview_osm_notes:
                         combined_notes = f"{combined_notes} {crossview_osm_notes}".strip()
                     if crossview_osm_score is not None:
-                        if cv_calibrated_score > aerial_score:
-                            combined_score = min(78, cv_calibrated_score)
+                        # Cross-View OSM BEV measures generic road/building layout geometry only — it must
+                        # NEVER override a weak Gemini HD aerial visual score (e.g. 34/85 -> 78/100)!
+                        if aerial_score < 45:
+                            if crossview_osm_score >= 70:
+                                combined_score = min(52, aerial_score + 12)
+                                combined_matches.extend(cv_matches_list)
+                                combined_mismatches.extend(cv_mismatches_list)
+                        elif cv_calibrated_score > aerial_score:
+                            combined_score = min(72, aerial_score + 8, cv_calibrated_score)
                             combined_matches.extend(cv_matches_list)
                             combined_mismatches.extend(cv_mismatches_list)
                         elif crossview_osm_score >= 65:
@@ -550,6 +557,7 @@ class StreetImageryVerifierAgent(BaseAgent):
                     )
 
                 if crossview_osm_score is not None:
+                    bev_only_cap = min(58, cv_calibrated_score)
                     return VisualVerificationResult(
                         candidate_id=candidate.id,
                         cycle=cycle,
@@ -558,13 +566,13 @@ class StreetImageryVerifierAgent(BaseAgent):
                         providers_queried=fallback_providers,
                         photos_inspected=[],
                         best_photo=None,
-                        visual_match_score=cv_calibrated_score,
+                        visual_match_score=bev_only_cap,
                         matches=cv_matches_list,
                         mismatches=cv_mismatches_list,
                         geometric_notes=crossview_osm_notes or "",
                         satellite_fallback_note=(
                             f"No free ground-level photo within {outcome.radius_used_m} m — Cross-View "
-                            f"Ground-to-OSM BEV verification performed ({crossview_osm_score}/100, non-street cap <= 78)."
+                            f"Ground-to-OSM BEV verification performed ({crossview_osm_score}/100, non-street cap <= 58)."
                         ),
                         crossview_osm_score=crossview_osm_score,
                         crossview_osm_notes=crossview_osm_notes,

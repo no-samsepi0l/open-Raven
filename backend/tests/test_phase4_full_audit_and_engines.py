@@ -1770,3 +1770,264 @@ async def test_gemini_helium_registry_minimal_thinking_no_sampling_and_relay_cha
     assert seen_calls[0][0] == "gemini-helium" and str(seen_calls[0][1]).lower().endswith("medium")
     assert seen_calls[1][0] == "gemini-helium" and str(seen_calls[1][1]).lower().endswith("minimal")
     assert all(temp is None for _, _, temp in seen_calls)
+
+
+def test_saugus_new_england_geometa_dedup_and_zero_pollution() -> None:
+    """
+    Regression test from the Saugus / Greater Boston MA (42.4539, -71.0267) benchmark photo:
+    1) Deduplicating repeated query tokens prevents single repeated words ('thuja', 'cylindrical', 'windows')
+       from inflating BM25 / distinctive_hits and injecting Japan, Germany, or Netherlands/Belgium pollution.
+    2) New England granite curbs, Massachusetts passenger-side windshield inspection stickers, and
+       North American red HDPE parking bollards rank United States #1 with zero foreign pollution.
+    """
+    from backend.tools.geometa_rag import build_forensic_geometa_brief, search_geometa_kb
+
+    res_curb = search_geometa_kb("split-face grey granite curbing gravel french drain New England", category="drainage_curb")
+    assert res_curb["match_count"] >= 1
+    assert res_curb["country_rankings"][0]["country"] == "United States"
+
+    res_sticker = search_geometa_kb("square white passenger side windshield inspection sticker Massachusetts", category="vehicle")
+    assert res_sticker["match_count"] >= 1
+    assert res_sticker["country_rankings"][0]["country"] == "United States"
+
+    clues = [
+        VisualClue(
+            id="s1",
+            category="utility_pole",
+            label="Wooden utility pole with grey cylindrical transformer",
+            description="American wooden utility pole with cylindrical pole-mounted transformer and crossarm overhead lines",
+            geo_implication="United States / Canada",
+            confidence=0.88,
+        ),
+        VisualClue(
+            id="s2",
+            category="bollard",
+            label="Red plastic parking lot bollard sleeve",
+            description="Tall smooth red HDPE plastic bollard cover sleeve at parking lot edge",
+            geo_implication="North America commercial parking",
+            confidence=0.82,
+        ),
+        VisualClue(
+            id="s3",
+            category="drainage_curb",
+            label="Grey granite curb with gravel drainage border",
+            description="Split-face grey granite curbing separating asphalt parking from gravel French drain along building foundation",
+            geo_implication="New England / Northeastern US",
+            confidence=0.85,
+        ),
+        VisualClue(
+            id="s4",
+            category="architecture",
+            label="Light-grey fiber-cement facade with black-framed windows and Thuja hedge",
+            description="Modern light-grey panel building with black-framed double windows and arborvitae thuja evergreens along brick walkway",
+            geo_implication="Suburban US / Northeast",
+            confidence=0.80,
+        ),
+        VisualClue(
+            id="s5",
+            category="vehicle",
+            label="Square white windshield inspection sticker on lower passenger side",
+            description="Black BMW SUV with square white state inspection sticker in lower right passenger-side windshield corner",
+            geo_implication="Massachusetts / New England",
+            confidence=0.86,
+        ),
+    ]
+    brief = build_forensic_geometa_brief(clues)
+    assert "United States" in brief
+    assert "Massachusetts" in brief
+    assert "[drainage_curb]" in brief
+    assert "[vehicle]" in brief
+    primary_lines = "\n".join(ln for ln in brief.splitlines() if "-> Primary:" in ln)
+    for forbidden in ("Japan", "Germany", "Netherlands", "Belgium", "Australia", "United Kingdom"):
+        assert forbidden not in primary_lines, f"Unexpected primary-country pollution ({forbidden}) in Saugus MA brief: {brief}"
+
+
+@pytest.mark.asyncio
+async def test_saugus_live_3cycle_fixes_bev_cap_hydrogen_relay_and_overpass_cooldown() -> None:
+    """
+    Regression tests for the 4 production bugs caught during the live 3-cycle Saugus MA run:
+    1) Even when `.env` / override specifies `fallback_model='gemini-3.8-flash'`, `gemini-helium`
+       still inserts `gemini-4-hydrogen` BEFORE `gemini-3.8-flash` in the Free Tier relay chain.
+    2) `MALFORMED_FUNCTION_CALL` empty responses on `gemini-helium` retry at `medium` thinking
+       instead of collapsing immediately to `minimal`.
+    3) `_order_overpass_mirrors()` deprioritizes recently failing mirrors (502/504/JSONDecodeError).
+    4) Cycle 2 prompt enforces anti-clustering geographic diversity on wide zero-text macro corridors.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from backend.prompts.hypothesizer_prompt import build_hypothesizer_user_prompt
+    from backend.schemas.investigation import ExifMetadata, ForensicReport
+    from backend.tools.osm_geospatial import (
+        _OVERPASS_MIRROR_COOLDOWN,
+        _order_overpass_mirrors,
+    )
+
+    # 1. Hydrogen relay guaranteed right after Helium even when fallback_model='gemini-3.8-flash'
+    settings = Settings(
+        GEMINI_API_KEY="k1",
+        GEMINI_REASONING_MODEL="gemini-helium",
+        GEMINI_FALLBACK_MODEL="gemini-3.8-flash",
+        _env_file=None,
+    )
+    gw = GeminiGateway(settings=settings)
+    chain = gw._build_fallback_chain(  # noqa: SLF001
+        settings.resolve_model_config(),
+        role="reasoning",
+        has_gemini_keys=True,
+        has_paid_gemini_key=False,
+        has_openrouter_keys=False,
+    )
+    assert chain[:4] == ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+
+    # 2. MALFORMED_FUNCTION_CALL on Helium at high retries at medium (not minimal!)
+    seen_lvls: list[str] = []
+
+    class _MalformedThenOk:
+        async def generate_content(self, *, model: str, contents, config):
+            tcfg = getattr(config, "thinking_config", None)
+            seen_lvls.append(str(getattr(tcfg, "thinking_level", "")).lower())
+            if len(seen_lvls) == 1:
+                cand = SimpleNamespace(finish_reason="FinishReason.MALFORMED_FUNCTION_CALL", content=None)
+                return SimpleNamespace(text="", parsed=None, candidates=[cand], function_calls=[])
+            return SimpleNamespace(text='{"ok": true}', parsed=None, candidates=[], function_calls=[])
+
+    gw_mfc = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_MalformedThenOk())),
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp, _used, used_lvl = await gw_mfc._invoke_raw(  # noqa: SLF001
+        contents="tool turn",
+        config=settings.resolve_model_config(),
+        role="reasoning",
+        thinking_level="high",
+    )
+    assert resp.text == '{"ok": true}'
+    assert used_lvl == "medium"
+    assert len(seen_lvls) == 2 and seen_lvls[1].endswith("medium")
+
+    # 3. Overpass mirror cooldown ordering
+    mirrors = ("https://bad.example/api", "https://good.example/api", "https://backup.example/api")
+    now = time.monotonic()
+    _OVERPASS_MIRROR_COOLDOWN["https://bad.example/api"] = now + 45.0
+    try:
+        ordered = _order_overpass_mirrors(mirrors, now)
+        assert ordered == ("https://good.example/api", "https://backup.example/api", "https://bad.example/api")
+    finally:
+        _OVERPASS_MIRROR_COOLDOWN.pop("https://bad.example/api", None)
+
+    # 4. Cycle 2 anti-clustering directive present
+    c2_prompt = build_hypothesizer_user_prompt(
+        forensic=ForensicReport(
+            summary="Suburban MA parking lot",
+            environment_type="suburban",
+            model_used="gemini-3.5-flash-lite",
+        ),
+        exif=ExifMetadata(
+            has_exif=False,
+            width=656,
+            height=409,
+            raw_width=656,
+            raw_height=409,
+            aspect_ratio=1.6039,
+            format="JPEG",
+        ),
+        cycle=2,
+        stage="district",
+        max_candidates=3,
+        previous_critiques=[],
+    )
+    assert "ANTI-CLUSTERING DIVERSITY LAW" in c2_prompt
+
+
+def test_api_keys_test_endpoint_suffix_classification_and_project_zero_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify POST /api/keys/test + project-level `limit=0` guard:
+    1) Returns exact 1-based rotation indices (#1..#N) and ONLY the last 4 chars (`••••XXXX`) —
+       never echoes full API keys!
+    2) Accurately classifies `ok`, `limit_zero` (with `project_number` + `quota_location`),
+       `overloaded_503` (counted as active!), and `invalid_key`.
+    3) Detects shared Google Cloud projects across multiple keys in `shared_projects`.
+    4) Probing OpenRouter keys via `/api/v1/auth/key` works without consuming tokens.
+    """
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from backend.core import gemini_client as gc
+    from backend.main import create_app
+
+    class _FakeKeyProbeClient:
+        def __init__(self, *, api_key: str, **_kwargs):
+            self._api_key = api_key
+            self.aio = SimpleNamespace(models=SimpleNamespace(generate_content=self._gen))
+
+        async def _gen(self, *, model: str, contents, config):
+            if self._api_key.endswith("1111"):
+                raise RuntimeError(
+                    "429 RESOURCE_EXHAUSTED {'project_number:999001', 'quota_limit_value': '0', "
+                    "'quota_limit': 'ApiRequestsPerMinutePerProjectPerRegion', 'quota_location': 'europe-west1'}"
+                )
+            if self._api_key.endswith("2222"):
+                raise RuntimeError(
+                    "429 RESOURCE_EXHAUSTED {'project_number:999001', 'quota_limit_value': '0', "
+                    "'quota_limit': 'ApiRequestsPerMinutePerProjectPerRegion', 'quota_location': 'europe-west1'}"
+                )
+            if self._api_key.endswith("3333"):
+                raise RuntimeError("503 UNAVAILABLE: Temporary high demand")
+            if self._api_key.endswith("4444"):
+                return SimpleNamespace(text="OK", candidates=[], function_calls=[])
+            raise RuntimeError("400 INVALID_ARGUMENT: API key not valid")
+
+    async def _fake_or_get(self, url, *args, **kwargs):  # noqa: ANN001
+        if "openrouter.ai/api/v1/auth/key" in str(url):
+            return httpx.Response(200, json={"data": {"limit_remaining": 42}})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(gc.genai, "Client", _FakeKeyProbeClient)
+    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_or_get)
+
+    settings = Settings(GEMINI_API_KEY="AIzaEnvKey_4444", _env_file=None)
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/keys/test",
+            json={
+                "api_keys": ["AIzaSecretKey_1111", "AIzaSecretKey_2222", "AIzaSecretKey_3333"],
+                "openrouter_api_keys": ["sk-or-v1-secretkey_9999"],
+                "model": "gemini-helium",
+                "include_env_keys": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        raw_text = json.dumps(body)
+        # Hard security invariant: NEVER echo full secret keys!
+        assert "AIzaSecretKey" not in raw_text
+        assert "AIzaEnvKey" not in raw_text
+        assert "sk-or-v1-secretkey" not in raw_text
+
+        assert body["model_tested"] == "gemini-helium"
+        assert body["total_tested"] == 5
+        assert body["limit_zero_count"] == 2
+        assert body["active_count"] == 3  # #3 (503 active), #4 (env OK), OR #1 (OK)
+        assert body["shared_projects"] == {"999001": [1, 2]}
+
+        by_idx = {(r["provider"], r["index"]): r for r in body["results"]}
+        assert by_idx[("gemini_free", 1)]["key_suffix"] == "••••1111"
+        assert by_idx[("gemini_free", 1)]["status"] == "limit_zero"
+        assert by_idx[("gemini_free", 1)]["source"] == "ui"
+        assert by_idx[("gemini_free", 2)]["key_suffix"] == "••••2222"
+        assert by_idx[("gemini_free", 2)]["status"] == "limit_zero"
+        assert by_idx[("gemini_free", 3)]["key_suffix"] == "••••3333"
+        assert by_idx[("gemini_free", 3)]["status"] == "overloaded_503"
+        assert by_idx[("gemini_free", 4)]["key_suffix"] == "••••4444"
+        assert by_idx[("gemini_free", 4)]["status"] == "ok"
+        assert by_idx[("gemini_free", 4)]["source"] == "env"
+        assert by_idx[("openrouter", 1)]["key_suffix"] == "••••9999"
+        assert by_idx[("openrouter", 1)]["status"] == "ok"

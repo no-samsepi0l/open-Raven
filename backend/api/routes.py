@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from backend.agents.base import AgentContext, ExtraQueryImage, ToolBundle
 from backend.agents.orchestrator import OrchestratorAgent
 from backend.core.config import Settings, get_settings, parse_api_key_list
-from backend.core.gemini_client import GeminiGateway
+from backend.core.gemini_client import GeminiGateway, test_api_keys_pool
 from backend.core.model_registry import build_models_response, is_paid_only_gemini_model
 from backend.core.openrouter_client import (
     DEFAULT_OPENROUTER_FREE_FALLBACKS,
@@ -44,6 +44,8 @@ from backend.schemas.models import (
     GeoAreaPointResponse,
     GeoAreaSearchResponse,
     GoogleLensSearchResponse,
+    KeyTestRequest,
+    KeyTestResponse,
     ModelConfigOverride,
     ModelsResponse,
     ProvidersStatusResponse,
@@ -1554,6 +1556,23 @@ def create_api_router(
             media_type=media_type,
             headers={"Cache-Control": "private, max-age=1800"},
         )
+
+    @router.post("/keys/test", response_model=KeyTestResponse)
+    async def test_configured_api_keys(payload: KeyTestRequest) -> KeyTestResponse:
+        """
+        Probe all configured Gemini Free, Gemini Paid Tier 1, and OpenRouter keys concurrently.
+        Returns exact rotation indices (#1..#N), last-4-char suffixes, status, and shared projects
+        without ever echoing or storing raw API keys.
+        """
+        data = await test_api_keys_pool(
+            settings=cfg,
+            ui_gemini_keys=payload.api_keys,
+            ui_paid_gemini_key=payload.paid_api_key,
+            ui_openrouter_keys=payload.openrouter_api_keys,
+            model=payload.model,
+            include_env_keys=payload.include_env_keys,
+        )
+        return KeyTestResponse.model_validate(data)
 
     @router.get("/investigations/{investigation_id}/export")
     async def export_investigation(

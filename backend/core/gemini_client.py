@@ -149,6 +149,14 @@ def _extract_http_status(exc: Exception) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _is_project_zero_quota_error(exc: Exception) -> bool:
+    """Detect a project/region permanent zero-quota block (`limit: 0` or `quota_limit_value: '0'`)."""
+    text = str(exc).lower()
+    if "limit: 0" in text:
+        return True
+    return bool(re.search(r"quota_limit_value['\"\s:=]+0\b", text))
+
+
 def _is_daily_quota_error(exc: Exception) -> bool:
     """
     Detect ONLY a true daily quota limit (RPD) or a permanent zero quota (`limit: 0` /
@@ -156,6 +164,8 @@ def _is_daily_quota_error(exc: Exception) -> bool:
     Must NEVER match `"quota exceeded for metric"`, which appears on ALL Google per-minute
     RPM/TPM errors (otherwise a simple 5 RPM cap would ban the key for 15 minutes!).
     """
+    if _is_project_zero_quota_error(exc):
+        return True
     text = str(exc).lower()
     markers = (
         "perday",
@@ -163,11 +173,8 @@ def _is_daily_quota_error(exc: Exception) -> bool:
         "daily",
         "requestsperday",
         "requests_per_day",
-        "limit: 0",
     )
-    if any(m in text for m in markers):
-        return True
-    return bool(re.search(r"quota_limit_value['\"\s:=]+0\b", text))
+    return any(m in text for m in markers)
 
 
 def _extract_retry_after(exc: Exception) -> float | None:
@@ -918,6 +925,8 @@ class GeminiGateway:
 
                 tier_keys = sorted(base_gemini_keys, key=_tier_sort_key)
                 for k_idx, cli, _entry in tier_keys:
+                    if self._circuit_breaker.is_open(f"__project_zero_quota__@key{k_idx}"):
+                        continue
                     if self._circuit_breaker.is_open(f"{model_id}@key{k_idx}"):
                         continue
                     slots.append((model_id, k_idx, cli, "gemini"))
@@ -926,6 +935,8 @@ class GeminiGateway:
                 fresh_keys: list[tuple[int, Any]] = []
                 soft_429_keys: list[tuple[int, Any]] = []
                 for k_idx, cli, _entry in rotated_keys:
+                    if self._circuit_breaker.is_open(f"__project_zero_quota__@key{k_idx}"):
+                        continue
                     if self._circuit_breaker.is_open(f"{model_id}@key{k_idx}"):
                         continue
                     if self._is_key_recently_rate_limited(k_idx):
@@ -1050,7 +1061,16 @@ class GeminiGateway:
             paid_relay_top = (
                 ["gemini-helium", "gemini-4-hydrogen"]
                 if (_is_paid_only_gemini_model(config.reasoning_model) and has_any_gemini)
-                else []
+                else (
+                    ["gemini-4-hydrogen"]
+                    if (
+                        config.reasoning_model.strip().lower() == "gemini-helium"
+                        and has_any_gemini
+                        and self._injected_clients is None
+                        and self._injected_paid_client is None
+                    )
+                    else []
+                )
             )
             if has_openrouter_keys:
                 if is_openrouter_model(config.reasoning_model):
@@ -1619,6 +1639,18 @@ class GeminiGateway:
                             )
                             if not downgraded_for_empty and winning_thinking is not None and winning_model_id == model_id:
                                 downgraded_for_empty = True
+                                if "malformed_function_call" in diag.lower():
+                                    # Tool-call syntax hiccup on Gemini Helium/Hydrogen: retry once at medium/same
+                                    # thinking rather than collapsing straight to minimal!
+                                    retry_lvl = clamp_thinking_level(model_id, "medium") or winning_thinking
+                                    slot_thinking = retry_lvl
+                                    logger.info(
+                                        "Immediate retry on %s with thinking_level=%s after MALFORMED_FUNCTION_CALL (%s)",
+                                        current_label,
+                                        retry_lvl,
+                                        diag,
+                                    )
+                                    continue
                                 lowest_allowed = clamp_thinking_level(model_id, "minimal")
                                 if lowest_allowed is not None and winning_thinking != lowest_allowed:
                                     slot_thinking = lowest_allowed
@@ -1785,10 +1817,17 @@ class GeminiGateway:
                     )
 
                     if is_rate_limit:
+                        project_zero = _is_project_zero_quota_error(exc)
                         daily = _is_daily_quota_error(exc)
                         retry_after = _extract_retry_after(exc)
                         strikes = self._consecutive_429_by_slot.get(cb_key, 0) + 1
                         self._consecutive_429_by_slot[cb_key] = strikes
+                        if project_zero and provider == "gemini":
+                            self._circuit_breaker.trip(
+                                f"__project_zero_quota__@key{key_idx}",
+                                cooldown_seconds=1800.0,
+                                reason="project_limit_zero",
+                            )
                         if daily:
                             cooldown = 900.0
                         elif strikes >= 3:
@@ -2338,3 +2377,296 @@ class GeminiGateway:
             thinking_level_used=thinking_used,
             grounding_urls=grounding_urls,
         )
+
+
+def _format_key_suffix(key: str) -> str:
+    """Return ONLY the last 4 characters of a key (e.g. '••••x9Kp') — never log or echo secrets."""
+    cleaned = key.strip()
+    if len(cleaned) <= 4:
+        return "••••"
+    return f"••••{cleaned[-4:]}"
+
+
+async def test_api_keys_pool(
+    *,
+    settings: Settings,
+    ui_gemini_keys: list[str] | None = None,
+    ui_paid_gemini_key: str | None = None,
+    ui_openrouter_keys: list[str] | None = None,
+    model: str = "gemini-helium",
+    include_env_keys: bool = True,
+    timeout_s: float = 12.0,
+) -> dict[str, Any]:
+    """
+    Concurrently probe all configured Gemini Free, Gemini Paid Tier 1, and OpenRouter keys.
+    Returns exact rotation indices (#1..#N), last-4-char suffixes, live statuses (`ok`,
+    `limit_zero`, `quota_429`, `overloaded_503`, `invalid_key`, `error`), latency, and any
+    shared Google Cloud project numbers detected across keys.
+    """
+    from backend.schemas.models import KeyTestItem, KeyTestResponse
+
+    probe_model = (model or "gemini-helium").strip()
+    if is_openrouter_model(probe_model):
+        probe_model = "gemini-helium"
+
+    # Build deduplicated Gemini Free key list in the EXACT same order as `_try_resolve_gemini_pool`
+    gemini_entries: list[tuple[int, str, str]] = []  # (1-based index, source, raw_key)
+    seen_gem: set[str] = set()
+    for k in parse_api_key_list(ui_gemini_keys, placeholder="your_gemini_api_key_here"):
+        if k not in seen_gem:
+            seen_gem.add(k)
+            gemini_entries.append((len(gemini_entries) + 1, "ui", k))
+    if include_env_keys:
+        for k in settings.all_gemini_api_keys:
+            if k not in seen_gem:
+                seen_gem.add(k)
+                gemini_entries.append((len(gemini_entries) + 1, "env", k))
+
+    paid_entry: tuple[str, str] | None = None  # (source, raw_key)
+    ui_paid_clean = (ui_paid_gemini_key or "").strip()
+    if ui_paid_clean and ui_paid_clean != "your_gemini_paid_api_key_here":
+        paid_entry = ("ui", ui_paid_clean)
+    elif include_env_keys and settings.paid_gemini_api_key:
+        paid_entry = ("env", settings.paid_gemini_api_key)
+
+    or_entries: list[tuple[int, str, str]] = []
+    seen_or: set[str] = set()
+    for k in parse_api_key_list(ui_openrouter_keys, placeholder="your_openrouter_api_key_here"):
+        if k not in seen_or:
+            seen_or.add(k)
+            or_entries.append((len(or_entries) + 1, "ui", k))
+    if include_env_keys:
+        for k in settings.all_openrouter_api_keys:
+            if k not in seen_or:
+                seen_or.add(k)
+                or_entries.append((len(or_entries) + 1, "env", k))
+
+    sem = asyncio.Semaphore(12)
+    clamped_thinking = clamp_thinking_level(probe_model, "minimal")
+    probe_cfg_kwargs: dict[str, Any] = {"max_output_tokens": 32 if clamped_thinking else 16}
+    if clamped_thinking is not None:
+        probe_cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=clamped_thinking)
+    probe_cfg = types.GenerateContentConfig(**probe_cfg_kwargs)
+
+    async def _probe_gemini(
+        idx: int,
+        provider_tag: str,
+        source: str,
+        raw_key: str,
+    ) -> KeyTestItem:
+        suffix = _format_key_suffix(raw_key)
+        t0 = time.monotonic()
+        async with sem:
+            try:
+                cli = genai.Client(
+                    api_key=raw_key,
+                    http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
+                )
+                await asyncio.wait_for(
+                    cli.aio.models.generate_content(
+                        model=probe_model,
+                        contents="Reply ONLY OK.",
+                        config=probe_cfg,
+                    ),
+                    timeout=timeout_s,
+                )
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                return KeyTestItem(
+                    index=idx,
+                    provider=provider_tag,  # type: ignore[arg-type]
+                    source=source,  # type: ignore[arg-type]
+                    key_suffix=suffix,
+                    status="ok",
+                    http_status=200,
+                    latency_ms=ms,
+                    detail=f"Active ({probe_model})",
+                )
+            except Exception as exc:
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                msg = str(exc)
+                msg_lower = msg.lower()
+                http_code = _extract_http_status(exc)
+                proj_m = re.search(r"project_number:(\d+)", msg) or re.search(r"projects/(\d+)", msg)
+                loc_m = re.search(r"quota_location['\"\s:=]+([a-z0-9\-]+)", msg, re.IGNORECASE)
+                metric_m = re.search(r"quota_limit['\"\s:=]+([A-Za-z0-9_]+)", msg)
+                proj_num = proj_m.group(1) if proj_m else None
+                q_loc = loc_m.group(1) if loc_m else None
+                q_metric = metric_m.group(1) if metric_m else None
+
+                if http_code == 429 or "resource_exhausted" in msg_lower:
+                    if _is_project_zero_quota_error(exc):
+                        parts = ["Project limit=0"]
+                        if q_loc:
+                            parts.append(q_loc)
+                        if q_metric:
+                            parts.append(q_metric)
+                        return KeyTestItem(
+                            index=idx,
+                            provider=provider_tag,  # type: ignore[arg-type]
+                            source=source,  # type: ignore[arg-type]
+                            key_suffix=suffix,
+                            status="limit_zero",
+                            http_status=429,
+                            latency_ms=ms,
+                            detail=" · ".join(parts),
+                            project_number=proj_num,
+                            quota_location=q_loc,
+                        )
+                    daily_tag = "Daily quota (RPD) reached" if _is_daily_quota_error(exc) else "Rate limit (RPM/TPM)"
+                    return KeyTestItem(
+                        index=idx,
+                        provider=provider_tag,  # type: ignore[arg-type]
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="quota_429",
+                        http_status=429,
+                        latency_ms=ms,
+                        detail=daily_tag + (f" · {q_loc}" if q_loc else ""),
+                        project_number=proj_num,
+                        quota_location=q_loc,
+                    )
+
+                if http_code in (500, 502, 503, 504) or "unavailable" in msg_lower or "overloaded" in msg_lower:
+                    return KeyTestItem(
+                        index=idx,
+                        provider=provider_tag,  # type: ignore[arg-type]
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="overloaded_503",
+                        http_status=http_code or 503,
+                        latency_ms=ms,
+                        detail=f"Key active · temporary server overload ({http_code or 503})",
+                        project_number=proj_num,
+                        quota_location=q_loc,
+                    )
+
+                if http_code in (400, 401, 403) and any(
+                    tok in msg_lower for tok in ("api key", "invalid", "unauthenticated", "permission", "expired", "revoked")
+                ):
+                    return KeyTestItem(
+                        index=idx,
+                        provider=provider_tag,  # type: ignore[arg-type]
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="invalid_key",
+                        http_status=http_code,
+                        latency_ms=ms,
+                        detail=f"Invalid or revoked API key (HTTP {http_code})",
+                        project_number=proj_num,
+                        quota_location=q_loc,
+                    )
+
+                return KeyTestItem(
+                    index=idx,
+                    provider=provider_tag,  # type: ignore[arg-type]
+                    source=source,  # type: ignore[arg-type]
+                    key_suffix=suffix,
+                    status="error",
+                    http_status=http_code,
+                    latency_ms=ms,
+                    detail=f"{type(exc).__name__}: {msg[:110]}",
+                    project_number=proj_num,
+                    quota_location=q_loc,
+                )
+
+    async def _probe_openrouter(idx: int, source: str, raw_key: str) -> KeyTestItem:
+        suffix = _format_key_suffix(raw_key)
+        t0 = time.monotonic()
+        async with sem:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=5.0)) as client:
+                    resp = await client.get(
+                        "https://openrouter.ai/api/v1/auth/key",
+                        headers={"Authorization": f"Bearer {raw_key}"},
+                    )
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                if resp.status_code == 200:
+                    data = (resp.json() or {}).get("data") or {}
+                    limit_rem = data.get("limit_remaining")
+                    detail = (
+                        f"Active (remaining: {limit_rem})"
+                        if limit_rem is not None
+                        else "Active (OpenRouter Vision)"
+                    )
+                    return KeyTestItem(
+                        index=idx,
+                        provider="openrouter",
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="ok",
+                        http_status=200,
+                        latency_ms=ms,
+                        detail=detail,
+                    )
+                if resp.status_code in (401, 403):
+                    return KeyTestItem(
+                        index=idx,
+                        provider="openrouter",
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="invalid_key",
+                        http_status=resp.status_code,
+                        latency_ms=ms,
+                        detail=f"Invalid OpenRouter key (HTTP {resp.status_code})",
+                    )
+                if resp.status_code == 429:
+                    return KeyTestItem(
+                        index=idx,
+                        provider="openrouter",
+                        source=source,  # type: ignore[arg-type]
+                        key_suffix=suffix,
+                        status="quota_429",
+                        http_status=429,
+                        latency_ms=ms,
+                        detail="Rate limit (HTTP 429)",
+                    )
+                return KeyTestItem(
+                    index=idx,
+                    provider="openrouter",
+                    source=source,  # type: ignore[arg-type]
+                    key_suffix=suffix,
+                    status="error",
+                    http_status=resp.status_code,
+                    latency_ms=ms,
+                    detail=f"HTTP {resp.status_code}",
+                )
+            except Exception as exc:
+                ms = int(round((time.monotonic() - t0) * 1000.0))
+                return KeyTestItem(
+                    index=idx,
+                    provider="openrouter",
+                    source=source,  # type: ignore[arg-type]
+                    key_suffix=suffix,
+                    status="error",
+                    http_status=None,
+                    latency_ms=ms,
+                    detail=f"{type(exc).__name__}: {str(exc)[:100]}",
+                )
+
+    tasks: list[Awaitable[KeyTestItem]] = [
+        _probe_gemini(idx, "gemini_free", src, key) for idx, src, key in gemini_entries
+    ]
+    if paid_entry is not None:
+        tasks.append(_probe_gemini(1, "gemini_paid", paid_entry[0], paid_entry[1]))
+    for idx, src, key in or_entries:
+        tasks.append(_probe_openrouter(idx, src, key))
+
+    results: list[KeyTestItem] = list(await asyncio.gather(*tasks)) if tasks else []
+
+    proj_groups: dict[str, list[int]] = {}
+    for item in results:
+        if item.provider == "gemini_free" and item.project_number:
+            proj_groups.setdefault(item.project_number, []).append(item.index)
+    shared_projects = {p: idxs for p, idxs in proj_groups.items() if len(idxs) > 1}
+
+    active_count = sum(1 for r in results if r.status in ("ok", "overloaded_503"))
+    limit_zero_count = sum(1 for r in results if r.status == "limit_zero")
+
+    return KeyTestResponse(
+        model_tested=probe_model,
+        total_tested=len(results),
+        active_count=active_count,
+        limit_zero_count=limit_zero_count,
+        shared_projects=shared_projects,
+        results=results,
+    ).model_dump(mode="json")

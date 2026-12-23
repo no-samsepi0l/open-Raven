@@ -34,13 +34,18 @@ _GENERIC_STOP_TOKENS: frozenset[str] = frozenset(
         "the", "and", "with", "for", "from", "into", "near", "over", "under", "along",
         "white", "black", "red", "blue", "green", "yellow", "orange", "gray", "grey", "brown",
         "metal", "steel", "plastic", "wood", "wooden", "concrete", "stone", "brick",
-        "street", "road", "building", "wall", "sign", "pole", "post", "balcony", "window",
-        "car", "vehicle", "curb", "asphalt", "urban", "residential", "city", "town",
+        "street", "road", "building", "buildings", "wall", "walls", "sign", "signs",
+        "pole", "poles", "post", "posts", "balcony", "balconies", "window", "windows",
+        "car", "cars", "vehicle", "vehicles", "curb", "curbs", "asphalt", "urban",
+        "residential", "commercial", "modern", "apartment", "apartments", "city", "town",
         "rural", "village", "countryside", "suburban", "house", "houses", "roof", "roofs",
-        "tree", "trees", "grass", "sidewalk", "pavement", "junction", "lane",
+        "tree", "trees", "grass", "hedge", "hedges", "evergreen", "evergreens",
+        "sidewalk", "pavement", "junction", "lane", "lanes", "parking", "lot",
         "block", "median", "highway", "expressway", "overhead", "verge", "shoulder",
         "hill", "hills", "compound", "perimeter", "divided", "dual", "carriageway",
         "track", "path", "dirt", "plain", "roadside", "elevated", "long", "line",
+        "cylindrical", "framed", "double", "walkway", "paver", "cover", "gravel",
+        "border", "foundation", "side", "corner", "lower", "upper", "smooth", "front", "rear",
         "europe", "european", "southern", "northern", "western", "eastern", "central",
         "small", "large", "tall", "narrow", "wide", "dark", "light", "curved", "flat",
     }
@@ -78,6 +83,7 @@ _META_CLUE_CATEGORIES: frozenset[str] = frozenset(
         "bollard",
         "utility_pole",
         "license_plate",
+        "vehicle",
         "road_sign",
         "road_marking",
         "street_furniture",
@@ -167,7 +173,11 @@ def search_geometa_kb(
     if not base_tokens and not category:
         return {"query": query, "match_count": 0, "matches": [], "country_rankings": []}
 
-    q_tokens = _expand_query_tokens(base_tokens)
+    # Deduplicate query tokens so repeated words across label/description/geo_implication
+    # never artificially inflate BM25 or double-count distinctive_hits!
+    unique_base_tokens = list(dict.fromkeys(base_tokens))
+    base_token_set = set(unique_base_tokens)
+    q_tokens = _expand_query_tokens(unique_base_tokens)
     cat_norm = (category or "").strip().lower()
     k1 = 1.4
     b = 0.65
@@ -183,9 +193,9 @@ def search_geometa_kb(
                 continue
             tok_idf = idf.get(tok, 0.5)
             # Slight discount for expanded synonym tokens vs exact user query tokens
-            tok_mult = 1.0 if tok in base_tokens else 0.45
+            tok_mult = 1.0 if tok in base_token_set else 0.45
             bm25 += tok_mult * tok_idf * ((freq * (k1 + 1.0)) / (freq + k1 * (1.0 - b + b * (doc_len / avg_len))))
-            if tok in base_tokens and tok not in _GENERIC_STOP_TOKENS:
+            if tok in base_token_set and tok not in _GENERIC_STOP_TOKENS:
                 distinctive_hits += 1
 
         # NEVER boost an entry with zero lexical match or purely generic stop-word overlap!
@@ -195,7 +205,7 @@ def search_geometa_kb(
         entry_cat = str(entry.get("category") or "").lower()
         cat_matches = bool(cat_norm and entry_cat == cat_norm)
         # Guard against stray 1-word collisions on long multi-word queries across unrelated categories
-        query_distinctive_count = sum(1 for t in set(base_tokens) if t not in _GENERIC_STOP_TOKENS)
+        query_distinctive_count = sum(1 for t in base_token_set if t not in _GENERIC_STOP_TOKENS)
         if not cat_matches and query_distinctive_count >= 5 and distinctive_hits == 1 and bm25 < 3.0:
             continue
 
@@ -278,12 +288,25 @@ def build_forensic_geometa_brief(
     for clue in relevant[:12]:
         q = f"{clue.label} {clue.description} {clue.ocr_text or ''} {clue.geo_implication}".strip()
         res = search_geometa_kb(q, category=clue.category, top_k=2)
-        for m in res.get("matches") or []:
+        matches = res.get("matches") or []
+        top_score = float(matches[0].get("score") or 0.0) if matches else 0.0
+        top_primary = {str(c).strip().lower() for c in (matches[0].get("primary_countries") or [])} if matches else set()
+        for idx_m, m in enumerate(matches):
             dist_hits = int(m.get("distinctive_hits") or 0)
-            sc = float(m.get("score") or 0.0) * max(0.45, float(clue.confidence))
+            raw_score = float(m.get("score") or 0.0)
+            sc = raw_score * max(0.45, float(clue.confidence))
+            # Suppress noisy runner-up cards from unrelated countries when match #1 clearly dominates
+            if idx_m > 0 and top_score > 0.0:
+                m_primary = {str(c).strip().lower() for c in (m.get("primary_countries") or [])}
+                if top_primary and m_primary and not (top_primary & m_primary) and raw_score < top_score * 0.80:
+                    continue
             if clue.category == "architecture":
                 # Architecture clues are noisy unless they hit a same-category regional vernacular signature
-                if str(m.get("category") or "").lower() != "architecture" or dist_hits < 3 or sc < 14.0:
+                if str(m.get("category") or "").lower() != "architecture" or dist_hits < 2 or sc < 9.5:
+                    continue
+            elif clue.category == "vehicle":
+                # Generic vehicle clues must NOT pollute; only explicit same-category vehicle signatures qualify
+                if str(m.get("category") or "").lower() != "vehicle" or dist_hits < 2 or sc < 6.0:
                     continue
             elif dist_hits < 2 or sc < 3.2:
                 continue
