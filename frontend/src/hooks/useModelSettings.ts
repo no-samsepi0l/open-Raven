@@ -17,11 +17,12 @@ export interface StoredAiSettings extends ResolvedModelConfig {
   serpapi_api_key: string;
   google_vision_api_key: string;
   migrated_helium_v1?: boolean;
+  migrated_helium_fast_v2?: boolean;
 }
 
 const FALLBACK_CONFIG: StoredAiSettings = {
   reasoning_model: "gemini-helium",
-  fast_model: "gemini-3.5-flash-lite",
+  fast_model: "gemini-helium",
   fallback_model: "gemini-4-hydrogen",
   thinking_level: "medium",
   max_cycles: 2,
@@ -35,6 +36,7 @@ const FALLBACK_CONFIG: StoredAiSettings = {
   serpapi_api_key: "",
   google_vision_api_key: "",
   migrated_helium_v1: true,
+  migrated_helium_fast_v2: true,
 };
 
 function splitApiKeys(raw: string | string[] | undefined): string[] {
@@ -83,12 +85,18 @@ export function useModelSettings() {
       !stored.use_paid_api &&
       stored.reasoning_model === "gemini-4-hydrogen" &&
       (stored.fallback_model === "gemini-3.8-flash" || !stored.fallback_model);
+    const shouldUpgradeFastToHelium =
+      !stored.migrated_helium_fast_v2 &&
+      (!stored.fast_model || stored.fast_model === "gemini-3.5-flash-lite");
     const merged: StoredAiSettings = {
       ...FALLBACK_CONFIG,
       ...stored,
       reasoning_model: shouldUpgradeDefaultToHelium
         ? "gemini-helium"
         : stored.reasoning_model || FALLBACK_CONFIG.reasoning_model,
+      fast_model: shouldUpgradeFastToHelium
+        ? "gemini-helium"
+        : stored.fast_model || FALLBACK_CONFIG.fast_model,
       fallback_model: shouldUpgradeDefaultToHelium
         ? "gemini-4-hydrogen"
         : stored.fallback_model || FALLBACK_CONFIG.fallback_model,
@@ -102,8 +110,9 @@ export function useModelSettings() {
       google_vision_api_key:
         typeof stored.google_vision_api_key === "string" ? stored.google_vision_api_key : "",
       migrated_helium_v1: true,
+      migrated_helium_fast_v2: true,
     };
-    if (shouldUpgradeDefaultToHelium) {
+    if (shouldUpgradeDefaultToHelium || shouldUpgradeFastToHelium) {
       saveStoredConfig(merged);
     }
     return merged;

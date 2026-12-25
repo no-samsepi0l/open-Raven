@@ -85,10 +85,15 @@ export function MapHudOverlay({
               <button
                 type="button"
                 onClick={onToggleVennZones}
-                className="rounded border border-white/12 bg-white/[0.05] p-1 text-zinc-300 hover:bg-white/12 cursor-pointer"
-                title={showVennZones ? "Hide zones on map" : "Show zones on map"}
+                className={`flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] transition-colors cursor-pointer ${
+                  showVennZones
+                    ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                    : "border-white/15 bg-white/[0.05] text-zinc-300 hover:bg-white/12 hover:text-white"
+                }`}
+                title={showVennZones ? "Hide measured Venn diagram on map" : "Show measured Venn diagram on map"}
               >
                 {showVennZones ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                <span>{showVennZones ? "Venn ON" : "Venn OFF"}</span>
               </button>
             </div>
 

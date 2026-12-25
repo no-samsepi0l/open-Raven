@@ -53,6 +53,12 @@ def _parse_args() -> argparse.Namespace:
         help="Enable Google Search Grounding (disabled by default on Free Tier)",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Save the full JSON state to this file")
+    parser.add_argument(
+        "--resume-cycle2-from",
+        type=Path,
+        default=None,
+        help="Resume Cycle 2 drill-down from a validated Cycle 1 JSON report (reuses Cycle 1 forensic/candidates).",
+    )
     return parser.parse_args()
 
 
@@ -220,7 +226,48 @@ async def _run_cli(args: argparse.Namespace) -> int:
     orchestrator = OrchestratorAgent()
     stream_task = asyncio.create_task(_print_sse_stream(session.event_bus))
     try:
-        state = await orchestrator.run(ctx, prepared.exif)
+        if args.resume_cycle2_from is not None:
+            from backend.schemas.investigation import InvestigationState
+
+            prior_raw = json.loads(args.resume_cycle2_from.read_text(encoding="utf-8"))
+            prior_state = InvestigationState.model_validate(prior_raw)
+            # Keep current session's investigation_id so session_store.register_photo works cleanly
+            prior_state.investigation_id = session.state.investigation_id
+            # Keep only Cycle 1 artifacts so we cleanly re-run Cycle 2 from scratch on the validated Cycle 1 focus zone
+            prior_state.current_cycle = 1
+            prior_state.candidates = [c for c in prior_state.candidates if c.cycle == 1]
+            prior_state.verifications = [v for v in prior_state.verifications if v.cycle == 1]
+            prior_state.critiques = [cr for cr in prior_state.critiques if cr.cycle == 1]
+            prior_state.overpass_queries = [q for q in prior_state.overpass_queries if q.cycle == 1]
+            prior_state.web_searches = [w for w in prior_state.web_searches if w.cycle == 1]
+            prior_state.verdict = None
+            prior_state.config = resolved_cfg
+            session.state = prior_state
+            ctx.state = prior_state
+            # Fast key probing before drill-down so limit=0 keys are skipped in <2s
+            await ctx.gateway.probe_and_rank_keys(
+                config=ctx.state.config,
+                api_keys=ctx.api_keys,
+                openrouter_api_keys=ctx.openrouter_api_keys,
+                deadline_monotonic=ctx.deadline_monotonic,
+            )
+            if prior_state.candidates:
+                top_c1 = prior_state.candidates[0]
+                ctx.focus_constraint = {
+                    "target_stage": "street",
+                    "focus_label": (
+                        f"{top_c1.name}, {top_c1.city}"
+                        if top_c1.city and top_c1.city.lower() not in top_c1.name.lower()
+                        else top_c1.name
+                    ),
+                    "focus_lat": top_c1.lat,
+                    "focus_lng": top_c1.lng,
+                    "focus_radius_m": round(max(600.0, min(15000.0, float(top_c1.uncertainty_radius_m))), 1),
+                    "auto_propagated": True,
+                }
+            state = await orchestrator.run_drilldown(ctx)
+        else:
+            state = await orchestrator.run(ctx, prepared.exif)
     except GeminiConfigError as exc:
         console.print(f"[bold red]Gemini Configuration:[/bold red] {exc}")
         return 2

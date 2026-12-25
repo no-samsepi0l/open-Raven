@@ -28,7 +28,11 @@ from backend.schemas.investigation import (
     UrbanScale,
     VisualClue,
 )
-from backend.tools.image_utils import build_exhaustiveness_inspection_sheet, build_high_res_bbox_crops_strip
+from backend.tools.image_utils import (
+    build_exhaustiveness_inspection_sheet,
+    build_hd_quadrant_crops,
+    build_high_res_bbox_crops_strip,
+)
 from backend.tools.local_ocr import extract_ocr_from_image_async, extract_ocr_on_crops_async, is_local_ocr_available
 from backend.tools.spatial_intersection import compute_clue_zone_intersections
 
@@ -337,12 +341,12 @@ class ForensicExtractorAgent(BaseAgent):
             "agent_started",
             {
                 "agent": self.name,
-                "step": "Fast forensic inventory & bounding boxes [0, 1000]",
+                "step": "HD forensic inventory & 4-quadrant micro-sweep [0, 1000]",
                 "model": ctx.state.config.fast_model,
-                "thinking_level": "medium",
+                "thinking_level": "minimal",
                 "message": (
-                    "Multi-layer mechanical extraction on fast model (signs, OCR, road markings, architecture, "
-                    "vehicles, vegetation) — 100% of strong model quota reserved for geographic triangulation."
+                    "Exhaustive multi-layer visual extraction on fast model (minimal thinking) + "
+                    "4 separate HD quadrant crops for maximum clue recall."
                 ),
             },
             agent=self.name,
@@ -369,7 +373,7 @@ class ForensicExtractorAgent(BaseAgent):
             config=ctx.state.config,
             role="fast",
             system_instruction=build_forensic_system_instruction(),
-            thinking_level="medium",
+            thinking_level="minimal",
             max_output_tokens=16384,
             api_keys=ctx.api_keys,
             paid_api_key=ctx.paid_api_key,
@@ -412,13 +416,13 @@ class ForensicExtractorAgent(BaseAgent):
 
         summary_text = raw_output.summary.strip()
 
-        # Systematic Pass 2 (6-zone HD zoomed micro-sweep) on any real photo (>= 640px).
-        # Use a lean reserve (14s when Pass 1 yielded < 12 clues, 22s otherwise) so 60s runs
-        # reliably receive the zoomed HD sweep without starving GeoHypothesizerAgent!
-        pass2_reserve_s = 14.0 if len(clues) < 12 else 22.0
+        # Systematic Pass 2 (4 separate full-resolution HD quadrant images + priority crops strip)
+        # on any real photo (>= 480px). Use a lean reserve (14s when Pass 1 yielded < 14 clues, 22s otherwise)
+        # so 60s runs reliably receive the 4-quadrant HD sweep without starving GeoHypothesizerAgent!
+        pass2_reserve_s = 14.0 if len(clues) < 14 else 22.0
         can_run_micro_sweep = (
             bool(ctx.full_res_image_bytes)
-            and max(exif.width, exif.height) >= 640
+            and max(exif.width, exif.height) >= 480
             and not ctx.is_time_budget_low(reserve_s=pass2_reserve_s)
         )
         pass2_contradictions: list[str] = []
@@ -428,11 +432,6 @@ class ForensicExtractorAgent(BaseAgent):
                 [cl for cl in clues if cl.bbox is not None and cl.category in _PASS2_CROP_CATEGORIES],
                 key=_pass2_box_sort_key,
             )
-            priority_boxes = [
-                (c.label, c.bbox.ymin, c.bbox.xmin, c.bbox.ymax, c.bbox.xmax)
-                for c in sorted_pass2_clues
-                if c.bbox is not None
-            ]
             # Dedicated HD multi-crop strip for the top 9 priority boxes (with automatic mirror flip on reflections!)
             hd_crop_boxes = [
                 (
@@ -446,9 +445,18 @@ class ForensicExtractorAgent(BaseAgent):
                 for c in sorted_pass2_clues[:9]
                 if c.bbox is not None
             ]
-            sheet_bytes = build_exhaustiveness_inspection_sheet(
-                ctx.full_res_image_bytes,
-                priority_boxes=priority_boxes,
+            quadrant_crops = build_hd_quadrant_crops(ctx.full_res_image_bytes)
+            sheet_bytes = (
+                None
+                if quadrant_crops
+                else build_exhaustiveness_inspection_sheet(
+                    ctx.full_res_image_bytes,
+                    priority_boxes=[
+                        (c.label, c.bbox.ymin, c.bbox.xmin, c.bbox.ymax, c.bbox.xmax)
+                        for c in sorted_pass2_clues
+                        if c.bbox is not None
+                    ],
+                )
             )
             crops_strip_bytes = (
                 build_high_res_bbox_crops_strip(ctx.full_res_image_bytes, hd_crop_boxes)
@@ -504,7 +512,7 @@ class ForensicExtractorAgent(BaseAgent):
                         )
 
             pass2_vlm_succeeded = False
-            if sheet_bytes or crops_strip_bytes:
+            if quadrant_crops or sheet_bytes or crops_strip_bytes:
                 existing_compact = [
                     {
                         "id": c.id,
@@ -516,7 +524,10 @@ class ForensicExtractorAgent(BaseAgent):
                     for c in clues
                 ]
                 micro_contents: list[object] = [image_part]
-                if sheet_bytes:
+                if quadrant_crops:
+                    for _q_label, q_bytes in quadrant_crops:
+                        micro_contents.append(types.Part.from_bytes(data=q_bytes, mime_type="image/jpeg"))
+                elif sheet_bytes:
                     micro_contents.append(types.Part.from_bytes(data=sheet_bytes, mime_type="image/jpeg"))
                 if crops_strip_bytes:
                     micro_contents.append(types.Part.from_bytes(data=crops_strip_bytes, mime_type="image/jpeg"))
@@ -566,7 +577,7 @@ class ForensicExtractorAgent(BaseAgent):
                             "Write all labels, descriptions, geographic implications, and micro-details in clear, concise English "
                             "(preserving original native OCR/sign text verbatim)."
                         ),
-                        thinking_level="medium",
+                        thinking_level="minimal",
                         max_output_tokens=16384,
                         api_keys=ctx.api_keys,
                         paid_api_key=ctx.paid_api_key,

@@ -821,9 +821,9 @@ def create_api_router(
 
         initial_focus_constraint: dict[str, object] | None = None
         if predefined_area is not None:
-            # A Specific Search (predefined Region or City) starts directly at Cycle 2
-            # (District / Zone + Venn spatial intersection inside the chosen area), since Cycle 1 is already established!
-            session.state.current_cycle = 2
+            # Specific Search (predefined Region, City, or Tactical <=25km Circle) starts cleanly at Cycle 1
+            # (Zone & Measured Venn strictly inside the chosen area), then Cycle 2 hunts the exact street!
+            session.state.current_cycle = 1
             session.state.zone_history.append(
                 GeoZone(
                     level=(
@@ -838,7 +838,7 @@ def create_api_router(
                 )
             )
             initial_focus_constraint = {
-                "target_stage": "district",
+                "target_stage": "city",
                 "focus_label": predefined_area.label,
                 "focus_lat": predefined_area.lat,
                 "focus_lng": predefined_area.lng,
@@ -1295,7 +1295,7 @@ def create_api_router(
                 status_code=409,
                 detail="Cannot roll back while a cycle is currently running.",
             )
-        min_cycle = 2 if session.state.predefined_area is not None else 1
+        min_cycle = 1
         if session.state.current_cycle <= min_cycle:
             raise HTTPException(
                 status_code=400,

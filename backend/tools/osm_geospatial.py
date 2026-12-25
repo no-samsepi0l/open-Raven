@@ -344,7 +344,7 @@ async def execute_overpass_ql(
 
 
 def _parse_osm_tag_filter(expr: str) -> str:
-    """Converts 'shop=sports', 'addr:housenumber~45', or 'amenity' into a safe Overpass filter."""
+    """Converts 'shop=sports', 'traffic_calming=*', 'addr:housenumber~45', or 'amenity' into a safe Overpass filter."""
     cleaned = expr.strip()
     for op in ("~", "="):
         if op in cleaned:
@@ -352,6 +352,8 @@ def _parse_osm_tag_filter(expr: str) -> str:
             k, v = k.strip(), v.strip()
             if not _SAFE_TAG_KEY.match(k) or not _SAFE_TAG_VAL.match(v):
                 raise ValueError(f"Invalid OSM filter: {expr}")
+            if v == "*":
+                return f'["{k}"]'
             if op == "~":
                 return f'["{k}"~"{v}",i]'
             return f'["{k}"="{v}"]'
@@ -372,8 +374,9 @@ def build_bellingcat_proximity_ql(
     """
     Compiles a multi-criteria spatial intersection graph inspired by `bellingcat/osm-search`
     into 100% valid Overpass QL (`[out:json][timeout:15]; ... out center 25;`).
+    Supports up to 15,000 m radius so Cycle 2 can cover city centers AND outer peripheries.
     """
-    radius = int(max(80, min(5000, round(search_radius_m))))
+    radius = int(max(80, min(15000, round(search_radius_m))))
     prox = int(max(15, min(400, round(proximity_m))))
     lat_s = f"{center_lat:.6f}"
     lng_s = f"{center_lng:.6f}"
@@ -419,7 +422,7 @@ def build_village_or_road_topology_ql(
     return build_bellingcat_proximity_ql(
         center_lat=center_lat,
         center_lng=center_lng,
-        search_radius_m=min(5000.0, max(300.0, search_radius_m)),
+        search_radius_m=min(15000.0, max(300.0, search_radius_m)),
         primary_tag=primary,
         nearby_tags=nearby_feature_tags or [],
         proximity_m=min(400.0, max(40.0, proximity_m)),

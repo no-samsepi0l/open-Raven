@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     gemini_paid_api_key: str = Field(default="", alias="GEMINI_PAID_API_KEY")
     gemini_paid_reasoning_model: str = Field(default="gemini-4-neon", alias="GEMINI_PAID_REASONING_MODEL")
     gemini_reasoning_model: str = Field(default="gemini-helium", alias="GEMINI_REASONING_MODEL")
-    gemini_fast_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_FAST_MODEL")
+    gemini_fast_model: str = Field(default="gemini-helium", alias="GEMINI_FAST_MODEL")
     gemini_fallback_model: str = Field(default="gemini-4-hydrogen", alias="GEMINI_FALLBACK_MODEL")
 
     # OpenRouter API (free :free & paid frontier multimodal Vision models)

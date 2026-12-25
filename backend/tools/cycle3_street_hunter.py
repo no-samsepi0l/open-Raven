@@ -126,6 +126,13 @@ class Cycle3LocalHuntResult:
                     f"({top.photo.lat:.6f}, {top.photo.lng:.6f}) (radius ±20 m, source='local_vpr_lightglue') "
                     "and identify the exact street name via `geocode_place` / Overpass."
                 )
+            elif top.inliers >= 14 or top.composite_score >= 25:
+                lines.append(
+                    "HIGH-SIGNAL LOCAL GEOMETRIC HIT DETECTED: Candidate #1 "
+                    f"({top.photo.lat:.6f}, {top.photo.lng:.6f}, {top.inliers} MAGSAC inliers, score={top.composite_score}/100) "
+                    "strongly outperformed all other swept streets/hotspots. You MUST include this exact spot among your "
+                    "top 2 candidates (source='local_vpr_lightglue', radius <= 80 m) so StreetImageryVerifierAgent visually confirms it!"
+                )
             else:
                 lines.append(
                     "Prioritize inspecting these VPR/LightGlue-ranked coordinates (cross-referencing with "
@@ -257,6 +264,23 @@ async def _query_sequence_step(
             if isinstance(res, list):
                 return list(res)
             return []
+
+        search_hotspots_fn = getattr(aggregator, "search_street_hotspots", None)
+        if callable(search_hotspots_fn):
+            outcome = await asyncio.wait_for(
+                search_hotspots_fn(
+                    [(lat, lng)],
+                    reference_lat=lat,
+                    reference_lng=lng,
+                    preferred_azimuth_deg=preferred_azimuth_deg,
+                    primary_radius_m=55,
+                    fallback_radius_m=95,
+                    max_per_hotspot=4,
+                    max_total_photos=4,
+                ),
+                timeout=4.5,
+            )
+            return list(outcome.photos)
 
         outcome = await asyncio.wait_for(
             aggregator.search_best_photos(
@@ -563,13 +587,18 @@ async def run_cycle3_local_street_hunt(
                 total_photos_found = len(outcome.photos)
                 total_views_used = len(vision_inputs)
 
-                # STAGE 2B: Sequence walk (±80 m / ±160 m) along top promising VPR hits (>= 0.55) with < 28 inliers
+                # STAGE 2B: Sequence walk (±80 m / ±160 m) along top promising VPR/geometric hits with < 28 inliers
                 if (
                     hits
                     and hits[0].inliers < 28
                     and (hunt_deadline - time.monotonic()) >= 6.0
                 ):
-                    walk_seeds = [h for h in hits[:3] if h.vpr_cosine >= 0.55 and h.inliers < 28][:2]
+                    walk_seeds = [
+                        h
+                        for h in hits[:3]
+                        if (h.vpr_cosine >= 0.55 or h.inliers >= 12 or h.composite_score >= 22)
+                        and h.inliers < 28
+                    ][:2]
                     if walk_seeds:
                         known_ids = {p.id for p in outcome.photos} | seen_photo_ids
                         probe_coords: list[tuple[float, float]] = []
@@ -844,5 +873,384 @@ async def run_cycle3_local_street_hunt(
         total_views_scanned=0,
         providers_queried=outcome.providers_queried,
         search_radius_m=outcome.radius_used_m,
+        elapsed_ms=int((time.monotonic() - t0) * 1000),
+    )
+
+
+async def run_cycle3_hotspot_street_hunt(
+    *,
+    ctx: AgentContext,
+    hotspots: list[tuple[float, float]],
+    focus_lat: float,
+    focus_lng: float,
+    focus_radius_m: float,
+    focus_label: str,
+) -> Cycle3LocalHuntResult | None:
+    """
+    Post-tool Structural Hotspot Street Hunter (Periphery-Aware, 0 Gemini quota):
+    Visually screens up to 22 spatially scattered structural OSM / QLever / Road-Geometry
+    hotspots across the ENTIRE Cycle 2 focus zone (whether downtown OR 3–25 km in the periphery)
+    using Panoramax / Mapillary / KartaView + local PyTorch MegaLoc VPR + XFeat/ALIKED LightGlue +
+    MAGSAC, followed by a ±80 m / ±160 m sequence walk along the winning road heading so a spot
+    discovered via an ahead-of-camera feature (e.g. speed bump, crossing, intersection) locks onto
+    the exact camera-position street photo.
+    """
+    if not hotspots or not is_local_vision_available():
+        return None
+    if ctx.is_time_budget_low(reserve_s=15.0):
+        return None
+    if not ctx.imagery_aggregator.active_providers:
+        return None
+
+    t0 = time.monotonic()
+    rem = ctx.remaining_seconds()
+    hunt_budget_s = 42.0 if (rem is None or rem >= 95.0) else (28.0 if rem >= 55.0 else 18.0)
+    hunt_deadline = (
+        min(time.monotonic() + hunt_budget_s, ctx.deadline_monotonic - 12.0)
+        if ctx.deadline_monotonic is not None
+        else time.monotonic() + hunt_budget_s
+    )
+
+    forensic = ctx.state.forensic_report
+    preferred_azimuth = forensic.estimated_camera_heading_deg if forensic is not None else None
+    if preferred_azimuth is None and ctx.state.exif is not None:
+        preferred_azimuth = ctx.state.exif.gps_img_direction_deg
+    road_az_hint = forensic.road_azimuth_deg if forensic is not None else None
+    effective_az = road_az_hint if road_az_hint is not None else preferred_azimuth
+
+    target_hotspots = hotspots[:22]
+    _emit_agent_started(
+        ctx,
+        "PyTorchLocalVision",
+        {
+            "agent": "PyTorchLocalVision",
+            "step": f"PyTorch Hotspot Street Hunter ({len(target_hotspots)} OSM spots across {focus_label})",
+            "model": "MegaLoc VPR + XFeat/ALIKED LightGlue (local CPU)",
+            "message": (
+                f"Screening {len(target_hotspots)} structural OSM hotspots across the full "
+                f"±{int(round(focus_radius_m))} m focus zone (center + periphery) via street-level imagery "
+                "+ local MegaLoc VPR + XFeat/ALIKED LightGlue + MAGSAC (0 API quota)."
+            ),
+        },
+    )
+
+    search_hotspots_fn = getattr(ctx.imagery_aggregator, "search_street_hotspots", None)
+    if callable(search_hotspots_fn):
+        outcome = await search_hotspots_fn(
+            target_hotspots,
+            reference_lat=focus_lat,
+            reference_lng=focus_lng,
+            preferred_azimuth_deg=preferred_azimuth,
+            primary_radius_m=60,
+            fallback_radius_m=120,
+            max_per_hotspot=2,
+            max_total_photos=42,
+        )
+    else:
+        # Fallback for mocked aggregators in unit tests
+        outcome = await ctx.imagery_aggregator.sweep_district_photos(
+            focus_lat,
+            focus_lng,
+            radius_m=min(2500.0, max(250.0, focus_radius_m)),
+            preferred_azimuth_deg=preferred_azimuth,
+            extra_hotspots=target_hotspots[:8],
+            max_photos=42,
+        )
+    ctx.check_cancelled()
+
+    if not outcome.photos:
+        return Cycle3LocalHuntResult(
+            mode="empty",
+            total_photos_discovered=0,
+            total_views_scanned=0,
+            providers_queried=outcome.providers_queried,
+            search_radius_m=int(round(focus_radius_m)),
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    photo_by_view_id: dict[str, tuple[StreetPhoto, str, bytes]] = {}
+    sem = asyncio.Semaphore(16)
+
+    async def _download_one(
+        client: httpx.AsyncClient,
+        photo: StreetPhoto,
+        *,
+        stop_margin_s: float = 8.0,
+    ) -> list[tuple[str, StreetPhoto, str, bytes]]:
+        if time.monotonic() >= hunt_deadline - stop_margin_s:
+            return []
+        async with sem:
+            try:
+                resp = await client.get(photo.image_url)
+                if resp.status_code != 200 or len(resp.content) < 512:
+                    return []
+                ctype = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+                if not ctype.startswith("image/"):
+                    return []
+                views = _slice_street_photo_views(
+                    resp.content,
+                    is_panorama_360=photo.is_panorama_360,
+                    compass_angle_deg=photo.compass_angle_deg,
+                    preferred_azimuth_deg=preferred_azimuth,
+                )
+                return [(f"{photo.id}::{tag}", photo, tag, vbytes) for tag, vbytes in views]
+            except Exception:
+                return []
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(6.5, connect=3.5),
+        follow_redirects=True,
+        headers={"User-Agent": ctx.http_user_agent},
+    ) as http_client:
+        dl_batches = await asyncio.gather(*(_download_one(http_client, p) for p in outcome.photos))
+
+        vpr_budget_s = max(8.0, hunt_deadline - time.monotonic() - 8.5)
+        max_views_for_vpr = max(48, min(180, int(vpr_budget_s / 0.135)))
+        non_empty_batches = [b for b in dl_batches if b]
+        vision_inputs: list[LocalVisionCandidateInput] = []
+        angle_round = 0
+        while len(vision_inputs) < max_views_for_vpr:
+            progressed = False
+            for batch in non_empty_batches:
+                if angle_round < len(batch):
+                    vid, photo, tag, vbytes = batch[angle_round]
+                    photo_by_view_id[vid] = (photo, tag, vbytes)
+                    vision_inputs.append(
+                        LocalVisionCandidateInput(
+                            item_id=vid,
+                            jpeg_bytes=vbytes,
+                            angle_tag=tag,
+                        )
+                    )
+                    progressed = True
+                    if len(vision_inputs) >= max_views_for_vpr:
+                        break
+            if not progressed:
+                break
+            angle_round += 1
+
+        ctx.check_cancelled()
+        if not vision_inputs:
+            return Cycle3LocalHuntResult(
+                mode="empty",
+                total_photos_discovered=len(outcome.photos),
+                total_views_scanned=0,
+                providers_queried=outcome.providers_queried,
+                search_radius_m=int(round(focus_radius_m)),
+                elapsed_ms=int((time.monotonic() - t0) * 1000),
+            )
+
+        exact_spot_extras = [
+            ex.gemini_bytes
+            for ex in ctx.additional_images
+            if ex.item.proximity == "exact_spot"
+        ]
+        matches = await rank_street_candidates_local(
+            ctx.gemini_image_bytes,
+            vision_inputs,
+            extra_query_images=exact_spot_extras,
+            top_k_lightglue=20,
+            top_k_return=6,
+            deadline_monotonic=hunt_deadline,
+        )
+
+        hits: list[Cycle3LocalStreetHit] = []
+        seen_photo_ids: set[str] = set()
+        for m in matches:
+            entry = photo_by_view_id.get(m.item_id)
+            if entry is None:
+                continue
+            photo, tag, vbytes = entry
+            if photo.id in seen_photo_ids:
+                continue
+            seen_photo_ids.add(photo.id)
+            if ctx.session_store is not None:
+                try:
+                    photo.proxy_url = ctx.session_store.register_photo(
+                        ctx.state.investigation_id,
+                        photo.id,
+                        vbytes,
+                        media_type="image/jpeg",
+                    )
+                except Exception:
+                    pass
+            hits.append(
+                Cycle3LocalStreetHit(
+                    photo=photo,
+                    angle_tag=tag,
+                    view_bytes=vbytes,
+                    vpr_cosine=m.vpr_cosine,
+                    raw_matches=m.raw_matches,
+                    inliers=m.inliers,
+                    inlier_ratio=m.inlier_ratio,
+                    spatial_spread=m.spatial_spread,
+                    composite_score=m.composite_score,
+                    vpr_backend=m.vpr_backend,
+                    matcher_backend=m.matcher_backend,
+                )
+            )
+
+        total_photos_found = len(outcome.photos)
+        total_views_used = len(vision_inputs)
+
+        # STAGE 2B: Sequence walk (±80 m / ±160 m along road heading) on top promising hotspot hits
+        # so an ahead-of-camera OSM feature (speed bump, crossing, junction) walks back onto the exact camera spot!
+        if hits and hits[0].inliers < 28 and (hunt_deadline - time.monotonic()) >= 6.0:
+            walk_seeds = [
+                h
+                for h in hits[:3]
+                if (h.vpr_cosine >= 0.55 or h.inliers >= 12 or h.composite_score >= 22)
+                and h.inliers < 28
+            ][:2]
+            if walk_seeds:
+                known_ids = {p.id for p in outcome.photos} | seen_photo_ids
+                probe_coords: list[tuple[float, float]] = []
+                for seed in walk_seeds:
+                    walk_heading = (
+                        seed.photo.compass_angle_deg
+                        if seed.photo.compass_angle_deg is not None
+                        else (effective_az if effective_az is not None else 0.0)
+                    )
+                    km_lat = 111320.0
+                    km_lng = max(
+                        12000.0,
+                        111320.0 * math.cos(math.radians(max(-80.0, min(80.0, seed.photo.lat)))),
+                    )
+                    for step_m in (80.0, 140.0):
+                        for bearing in (walk_heading % 360.0, (walk_heading + 180.0) % 360.0):
+                            rad = math.radians(bearing)
+                            plat = max(-89.5, min(89.5, seed.photo.lat + (math.cos(rad) * step_m) / km_lat))
+                            plng = ((seed.photo.lng + (math.sin(rad) * step_m) / km_lng + 540.0) % 360.0) - 180.0
+                            probe_coords.append((plat, plng))
+
+                step_batches = await asyncio.gather(
+                    *(
+                        _query_sequence_step(
+                            ctx.imagery_aggregator,
+                            plat,
+                            plng,
+                            preferred_azimuth_deg=preferred_azimuth,
+                        )
+                        for plat, plng in probe_coords
+                    )
+                )
+                walk_photos: list[StreetPhoto] = []
+                for batch in step_batches:
+                    for p in batch:
+                        if p.id in known_ids:
+                            continue
+                        known_ids.add(p.id)
+                        p.distance_m = round(haversine_m(focus_lat, focus_lng, p.lat, p.lng), 1)
+                        walk_photos.append(p)
+                        if len(walk_photos) >= 16:
+                            break
+                    if len(walk_photos) >= 16:
+                        break
+
+                if walk_photos and (hunt_deadline - time.monotonic()) >= 4.0:
+                    walk_dl = await asyncio.gather(
+                        *(_download_one(http_client, p, stop_margin_s=3.0) for p in walk_photos)
+                    )
+                    walk_inputs: list[LocalVisionCandidateInput] = []
+                    walk_view_map: dict[str, tuple[StreetPhoto, str, bytes]] = {}
+                    for batch in walk_dl:
+                        for vid, photo, tag, vbytes in batch:
+                            walk_view_map[vid] = (photo, tag, vbytes)
+                            walk_inputs.append(
+                                LocalVisionCandidateInput(
+                                    item_id=vid,
+                                    jpeg_bytes=vbytes,
+                                    angle_tag=tag,
+                                )
+                            )
+                            if len(walk_inputs) >= 42:
+                                break
+                        if len(walk_inputs) >= 42:
+                            break
+
+                    if walk_inputs:
+                        total_photos_found += len(walk_photos)
+                        total_views_used += len(walk_inputs)
+                        walk_matches = await rank_street_candidates_local(
+                            ctx.gemini_image_bytes,
+                            walk_inputs,
+                            extra_query_images=exact_spot_extras,
+                            top_k_lightglue=min(12, len(walk_inputs)),
+                            top_k_return=6,
+                            deadline_monotonic=hunt_deadline,
+                        )
+                        for wm in walk_matches:
+                            entry = walk_view_map.get(wm.item_id)
+                            if entry is None:
+                                continue
+                            photo, tag, vbytes = entry
+                            if photo.id in seen_photo_ids:
+                                continue
+                            seen_photo_ids.add(photo.id)
+                            if ctx.session_store is not None:
+                                try:
+                                    photo.proxy_url = ctx.session_store.register_photo(
+                                        ctx.state.investigation_id,
+                                        photo.id,
+                                        vbytes,
+                                        media_type="image/jpeg",
+                                    )
+                                except Exception:
+                                    pass
+                            hits.append(
+                                Cycle3LocalStreetHit(
+                                    photo=photo,
+                                    angle_tag=f"walk_{tag}",
+                                    view_bytes=vbytes,
+                                    vpr_cosine=wm.vpr_cosine,
+                                    raw_matches=wm.raw_matches,
+                                    inliers=wm.inliers,
+                                    inlier_ratio=wm.inlier_ratio,
+                                    spatial_spread=wm.spatial_spread,
+                                    composite_score=wm.composite_score,
+                                    vpr_backend=wm.vpr_backend,
+                                    matcher_backend=wm.matcher_backend,
+                                )
+                            )
+                        hits.sort(
+                            key=lambda h: (h.composite_score, h.inliers, h.vpr_cosine),
+                            reverse=True,
+                        )
+                        hits = hits[:6]
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if hits:
+            top = hits[0]
+            _emit_agent_started(
+                ctx,
+                "PyTorchLocalVision",
+                {
+                    "agent": "PyTorchLocalVision",
+                    "step": f"PyTorch Hotspot Hunt · {total_views_used} views across {len(target_hotspots)} OSM spots ({elapsed_ms / 1000.0:.1f}s)",
+                    "model": f"{top.vpr_backend} + {top.matcher_backend}",
+                    "message": (
+                        f"Top #1 hotspot: {top.photo.provider} ({top.photo.lat:.5f}, {top.photo.lng:.5f}) · "
+                        f"score {top.composite_score}/100 · {top.inliers} MAGSAC inliers · VPR {top.vpr_cosine:.2f}"
+                    ),
+                },
+            )
+            return Cycle3LocalHuntResult(
+                mode="street_vpr_lightglue",
+                total_photos_discovered=total_photos_found,
+                total_views_scanned=total_views_used,
+                providers_queried=list(outcome.providers_queried),
+                search_radius_m=int(round(focus_radius_m)),
+                elapsed_ms=elapsed_ms,
+                vpr_backend=top.vpr_backend,
+                matcher_backend=top.matcher_backend,
+                street_hits=hits,
+            )
+
+    return Cycle3LocalHuntResult(
+        mode="empty",
+        total_photos_discovered=len(outcome.photos),
+        total_views_scanned=0,
+        providers_queried=outcome.providers_queried,
+        search_radius_m=int(round(focus_radius_m)),
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )

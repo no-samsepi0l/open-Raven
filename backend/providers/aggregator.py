@@ -203,13 +203,20 @@ class StreetImageryAggregator:
         )
 
         # Deduplicate by ID + recompute distance to district center
+        # Keep photos inside the district ring OR within 380 m of any explicit OSM hotspot/waypoint
+        # (so peripheral hotspots outside `clamped_r` are NEVER silently discarded!).
         by_id: dict[str, StreetPhoto] = {}
         for batch in raw_batches:
             for photo in batch:
                 if photo.id in by_id:
                     continue
                 photo.distance_m = round(haversine_m(lat, lng, photo.lat, photo.lng), 1)
-                if photo.distance_m <= clamped_r * 1.18:
+                in_core_ring = photo.distance_m <= clamped_r * 1.18
+                near_priority_anchor = any(
+                    haversine_m(photo.lat, photo.lng, alat, alng) <= 380.0
+                    for alat, alng in priority_anchors
+                )
+                if in_core_ring or near_priority_anchor:
                     by_id[photo.id] = photo
 
         # Bounded Wikimedia Commons fallback (limit=2) when street-level coverage is sparse (< 4 photos)
@@ -311,6 +318,86 @@ class StreetImageryAggregator:
         return ImagerySearchOutcome(
             photos=selected,
             radius_used_m=int(round(clamped_r)),
+            providers_queried=provider_names,
+        )
+
+    async def search_street_hotspots(
+        self,
+        hotspots: list[tuple[float, float]],
+        *,
+        reference_lat: float,
+        reference_lng: float,
+        preferred_azimuth_deg: float | None = None,
+        primary_radius_m: int = 60,
+        fallback_radius_m: int = 120,
+        max_per_hotspot: int = 2,
+        max_total_photos: int = 44,
+    ) -> ImagerySearchOutcome:
+        """
+        Targeted street-level imagery sweep across spatially scattered structural OSM hotspots
+        anywhere inside the active focus zone (downtown OR 3–25 km periphery).
+        Uses dedicated street-level providers only (Panoramax / Mapillary / KartaView / Geograph)
+        to avoid Wikimedia rate-limit bursts and return crisp road-level photos fast.
+        """
+        providers = self.active_providers
+        if not providers or not hotspots:
+            return ImagerySearchOutcome(photos=[], radius_used_m=fallback_radius_m, providers_queried=[])
+
+        street_providers = [p for p in providers if p.name in SWEEP_STREET_PROVIDERS] or providers
+        provider_names = [p.name for p in street_providers]
+        sem = asyncio.Semaphore(10)
+
+        async def _query_hotspot(hlat: float, hlng: float) -> list[StreetPhoto]:
+            for radius_m in (primary_radius_m, fallback_radius_m):
+                async def _call_provider(provider: StreetImageryProvider) -> list[StreetPhoto]:
+                    async with sem:
+                        try:
+                            return await asyncio.wait_for(
+                                provider.search_nearby(
+                                    hlat,
+                                    hlng,
+                                    radius_m,
+                                    preferred_azimuth_deg=preferred_azimuth_deg,
+                                    limit=max(4, max_per_hotspot * 2),
+                                ),
+                                timeout=7.5,
+                            )
+                        except Exception as exc:
+                            logger.debug("Hotspot query %s (%dm) skipped: %s", provider.name, radius_m, exc)
+                            return []
+
+                batches = await asyncio.gather(*(_call_provider(p) for p in street_providers))
+                collected: list[StreetPhoto] = []
+                for batch in batches:
+                    collected.extend(batch)
+                if collected:
+                    ranked = self._rank_photos(collected, preferred_azimuth_deg)
+                    return ranked[:max_per_hotspot]
+            return []
+
+        per_spot_results = await asyncio.gather(*(_query_hotspot(hlat, hlng) for hlat, hlng in hotspots[:22]))
+
+        # Round-robin across hotspots so every peripheral hotspot gets fair representation
+        selected: list[StreetPhoto] = []
+        seen_ids: set[str] = set()
+        for slot_idx in range(max_per_hotspot):
+            for spot_photos in per_spot_results:
+                if slot_idx >= len(spot_photos):
+                    continue
+                photo = spot_photos[slot_idx]
+                if photo.id in seen_ids:
+                    continue
+                seen_ids.add(photo.id)
+                photo.distance_m = round(haversine_m(reference_lat, reference_lng, photo.lat, photo.lng), 1)
+                selected.append(photo)
+                if len(selected) >= max_total_photos:
+                    break
+            if len(selected) >= max_total_photos:
+                break
+
+        return ImagerySearchOutcome(
+            photos=selected,
+            radius_used_m=fallback_radius_m,
             providers_queried=provider_names,
         )
 

@@ -1023,14 +1023,14 @@ class GeminiGateway:
         has_paid_gemini_key: bool = False,
         has_openrouter_keys: bool = False,
     ) -> list[str]:
-        # Actively supported Google AI Studio Free Tier models (Helium -> Hydrogen -> 3.8-flash -> 3.6-flash -> 3.1-flash-lite)
+        # Actively supported Google AI Studio Free Tier models (Helium -> Hydrogen -> 3.8-flash -> 3.6-flash -> 3.5-flash-lite -> 3.1-flash-lite)
         extra_reasoning_relays = (
-            ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
+            ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
             if (self._injected_clients is None and self._injected_paid_client is None)
             else []
         )
         extra_fast_relays = (
-            ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
+            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
             if (self._injected_clients is None and self._injected_paid_client is None)
             else []
         )
@@ -1154,10 +1154,12 @@ class GeminiGateway:
                 kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=clamped)
                 effective_thinking = clamped
 
-        # On thinking models (Hydrogen, 3.8-flash, etc.), max_output_tokens includes thoughts_token_count:
-        # 16384 leaves ~13k thinking tokens + ~3k JSON tokens without reserving 65k tokens against Free Tier TPM quota!
+        # On thinking models (Helium, Hydrogen, 3.8-flash), max_output_tokens includes thoughts_token_count:
+        # 24576 on high/xhigh (16384 on minimal/low/medium) prevents thought-starved empty MAX_TOKENS responses
+        # without reserving 65k tokens against Free Tier TPM quota!
         if effective_thinking is not None:
-            kwargs["max_output_tokens"] = max(max_output_tokens or 16384, 16384)
+            min_budget = 24576 if effective_thinking in ("high", "xhigh") else 16384
+            kwargs["max_output_tokens"] = max(max_output_tokens or min_budget, min_budget)
         elif max_output_tokens is not None:
             kwargs["max_output_tokens"] = max_output_tokens
         else:
@@ -1461,6 +1463,7 @@ class GeminiGateway:
 
             include_thinking = True
             slot_thinking: ThinkingLevel | None = thinking_level
+            slot_max_tokens: int | None = max_output_tokens
             downgraded_for_empty = False
             timeout_downgrades = 0
             transient_retries_on_slot = 0
@@ -1496,7 +1499,9 @@ class GeminiGateway:
                 s_thinking: ThinkingLevel | None,
                 s_inc_thinking: bool,
                 s_timeout: float,
+                s_max_tokens: int | None = None,
             ) -> tuple[Any, str | None]:
+                eff_max_tokens = s_max_tokens if s_max_tokens is not None else max_output_tokens
                 if s_provider == "openrouter":
                     eff_t = clamp_thinking_level(s_model, s_thinking) if s_inc_thinking else None
                     or_messages = convert_gemini_contents_to_messages(
@@ -1511,7 +1516,7 @@ class GeminiGateway:
                         response_schema=response_schema,
                         tools=or_tools,
                         thinking_level=eff_t,
-                        max_output_tokens=max_output_tokens,
+                        max_output_tokens=eff_max_tokens,
                         temperature=temperature,
                         timeout_s=s_timeout,
                         http_client=self._openrouter_http_client,
@@ -1524,7 +1529,7 @@ class GeminiGateway:
                     thinking_level=s_thinking,
                     response_schema=response_schema,
                     tools=slot_tools,
-                    max_output_tokens=max_output_tokens,
+                    max_output_tokens=eff_max_tokens,
                     temperature=temperature,
                     include_thinking=s_inc_thinking,
                     request_timeout_s=s_timeout,
@@ -1608,6 +1613,7 @@ class GeminiGateway:
                                 slot_thinking,
                                 include_thinking,
                                 call_timeout,
+                                slot_max_tokens,
                             ),
                             timeout=call_timeout,
                         )
@@ -1639,6 +1645,19 @@ class GeminiGateway:
                             )
                             if not downgraded_for_empty and winning_thinking is not None and winning_model_id == model_id:
                                 downgraded_for_empty = True
+                                if _is_max_tokens_finish_reason(response):
+                                    # Thought tokens exhausted output budget: bump max_output_tokens + lower thinking
+                                    slot_max_tokens = min(32768, max(32768, (slot_max_tokens or 16384) * 2))
+                                    retry_lvl = clamp_thinking_level(model_id, "low") or winning_thinking
+                                    slot_thinking = retry_lvl
+                                    logger.info(
+                                        "Immediate retry on %s with max_output_tokens=%d, thinking_level=%s after MAX_TOKENS empty response (%s)",
+                                        current_label,
+                                        slot_max_tokens,
+                                        retry_lvl,
+                                        diag,
+                                    )
+                                    continue
                                 if "malformed_function_call" in diag.lower():
                                     # Tool-call syntax hiccup on Gemini Helium/Hydrogen: retry once at medium/same
                                     # thinking rather than collapsing straight to minimal!
@@ -1672,7 +1691,12 @@ class GeminiGateway:
                                     )
                                     continue
 
-                            next_slot = _find_next_available_slot(slot_pos, model_id, allow_reprioritize=True)
+                            # CRITICAL FIX: An empty HTTP 200 (MALFORMED_FUNCTION_CALL, MAX_TOKENS, SAFETY, or
+                            # empty payload) is a MODEL/prompt failure, NEVER an API key quota failure!
+                            # Sidelining `model_id` for this call prevents burning through 10–20 keys of the
+                            # exact same model on the exact same prompt and jumps straight to the next model tier!
+                            skipped_models_this_call.add(model_id)
+                            next_slot = _find_next_distinct_model_slot(slot_pos, model_id, allow_reprioritize=True)
                             next_label = (
                                 _slot_label(next_slot[0], next_slot[1], next_slot[3])
                                 if next_slot
@@ -1682,8 +1706,10 @@ class GeminiGateway:
                             if next_slot is not None and next_label:
                                 switched_from_first = True
                                 logger.warning(
-                                    "Persistent empty response on %s -> switching to %s",
+                                    "Persistent empty response on %s (%s) -> skipping remaining keys of %s and relaying to %s",
                                     winning_label,
+                                    diag,
+                                    model_id,
                                     next_label,
                                 )
                                 if on_model_switch:
@@ -1825,7 +1851,7 @@ class GeminiGateway:
                         if project_zero and provider == "gemini":
                             self._circuit_breaker.trip(
                                 f"__project_zero_quota__@key{key_idx}",
-                                cooldown_seconds=1800.0,
+                                cooldown_seconds=14400.0,
                                 reason="project_limit_zero",
                             )
                         if daily:
@@ -2298,22 +2324,62 @@ class GeminiGateway:
                     )
 
             round_thinking: ThinkingLevel | None = "low" if force_conclude else thinking_level
-            response, model_used, thinking_used = await self._invoke_raw(
-                contents=conversation,
-                config=config,
-                role="reasoning",
-                system_instruction=system_instruction,
-                thinking_level=round_thinking,
-                tools=active_tools,
-                max_output_tokens=max_output_tokens,
-                api_keys=api_keys,
-                paid_api_key=paid_api_key,
-                openrouter_api_keys=openrouter_api_keys,
-                timeout_override_s=timeout_override_s,
-                deadline_monotonic=deadline_monotonic,
-                handoff_context=handoff_context,
-                on_model_switch=on_model_switch,
-            )
+            try:
+                response, model_used, thinking_used = await self._invoke_raw(
+                    contents=conversation,
+                    config=config,
+                    role="reasoning",
+                    system_instruction=system_instruction,
+                    thinking_level=round_thinking,
+                    tools=active_tools,
+                    max_output_tokens=max_output_tokens,
+                    api_keys=api_keys,
+                    paid_api_key=paid_api_key,
+                    openrouter_api_keys=openrouter_api_keys,
+                    timeout_override_s=timeout_override_s,
+                    deadline_monotonic=deadline_monotonic,
+                    handoff_context=handoff_context,
+                    on_model_switch=on_model_switch,
+                )
+            except GeminiExhaustedError as tool_empty_exc:
+                # If tools already ran (>= 1 round) and tool-calling hit empty/MALFORMED_FUNCTION_CALL
+                # across the chain, run ONE clean tool-free concluding turn so collected evidence isn't lost!
+                if _round >= 1 and active_tools and "empty response" in str(tool_empty_exc).lower():
+                    logger.warning(
+                        "Tool-calling returned empty responses after round %d -> concluding cleanly without tools.",
+                        _round,
+                    )
+                    conversation.append(
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(
+                                    text=(
+                                        "Tool calls are now disabled. Synthesize all tool results already collected "
+                                        "above and output the final strict JSON object (`funnel_zones`, `candidates`)."
+                                    )
+                                )
+                            ],
+                        )
+                    )
+                    response, model_used, thinking_used = await self._invoke_raw(
+                        contents=conversation,
+                        config=config,
+                        role="reasoning",
+                        system_instruction=system_instruction,
+                        thinking_level="low",
+                        tools=None,
+                        max_output_tokens=max_output_tokens,
+                        api_keys=api_keys,
+                        paid_api_key=paid_api_key,
+                        openrouter_api_keys=openrouter_api_keys,
+                        timeout_override_s=timeout_override_s,
+                        deadline_monotonic=deadline_monotonic,
+                        handoff_context=handoff_context,
+                        on_model_switch=on_model_switch,
+                    )
+                else:
+                    raise
 
             candidates = getattr(response, "candidates", None) or []
             if candidates:
@@ -2357,9 +2423,18 @@ class GeminiGateway:
                 except Exception as tool_exc:
                     result = {"error": str(tool_exc)}
 
+                serialized_tool = json.dumps(result, default=str)
+                if len(serialized_tool) > 16000:
+                    payload_res: Any = {
+                        "truncated": True,
+                        "summary_json": serialized_tool[:15500] + "... [truncated for tool-calling stability]",
+                    }
+                else:
+                    payload_res = json.loads(serialized_tool)
+
                 return types.Part.from_function_response(
                     name=tool_name,
-                    response={"result": json.loads(json.dumps(result, default=str))},
+                    response={"result": payload_res},
                 )
 
             if len(function_calls) > 1:

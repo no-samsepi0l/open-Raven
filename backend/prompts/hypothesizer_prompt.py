@@ -248,28 +248,42 @@ def build_hypothesizer_user_prompt(
 
     stage_directive = {
         "region_city": (
-            "CYCLE 1 GOAL — IDENTIFY THE REGION OR CITY:\n"
-            "- Propose 3 to 5 distinct regions or cities (including plausible mid-sized/secondary cities).\n"
-            "- Calibrate `uncertainty_radius_m` to honestly encompass the area: `6000` to `25000` m for a city, "
-            "`25000` to `120000` m for a rural sub-region (Cycle 2 will narrow to the district, then Cycle 3 to the exact street)."
+            "CYCLE 1 GOAL — IDENTIFY THE TARGET ZONE / CITY & MEASURED VENN:\n"
+            "- Propose 3 to 5 distinct target zones, cities, or sub-corridors (including plausible mid-sized/secondary cities).\n"
+            "- If Tier-1 OCR/signs identify a specific city or neighborhood, tighten `uncertainty_radius_m` (`1500` to `12000` m) "
+            "so Cycle 2 can immediately hunt the exact street! On zero-text regional scenes, calibrate `uncertainty_radius_m` honestly "
+            "(`10000` to `80000` m) and spread candidates across genuinely distinct sub-corridors."
         ),
         "district": (
-            "CYCLE 2 GOAL — IDENTIFY THE EXACT DISTRICT OR SUB-ZONE:\n"
-            "- Stay strictly within the city/region selected in Cycle 1.\n"
+            "SUB-ZONE TARGETING:\n"
+            "- Stay strictly within the chosen area.\n"
             "- Propose 3 to 5 specific districts, boroughs, sectors, or towns with `uncertainty_radius_m` between `800` and `4500` m "
             "(or `2000` to `12000` m in rural areas).\n"
-            "- **ANTI-CLUSTERING DIVERSITY LAW (CRITICAL ON ZERO-TEXT MACRO CORRIDORS)**: When Cycle 1 covers a wide metro or regional "
-            "corridor (`radius >= 25 km`) with NO Tier-1 OCR/address locking a single town, NEVER pile all 3 Cycle 2 candidates into "
+            "- **ANTI-CLUSTERING DIVERSITY LAW (CRITICAL ON ZERO-TEXT MACRO CORRIDORS)**: When covering a wide metro or regional "
+            "corridor (`radius >= 25 km`) with NO Tier-1 OCR/address locking a single town, NEVER pile all 3 candidates into "
             "the same 10 km pocket just because generic OSM features (`building + parking + trees`) peaked there! Spread your 3 "
-            "candidates across **3 geographically distinct sectors** of the Cycle 1 circle (e.g., West/MetroWest, North/North Shore, "
-            "South/East) separated by at least `15–25 km` so Cycle 3 does not tunnel into the wrong suburb!"
+            "candidates across **3 geographically distinct sectors** separated by at least `15–25 km`."
         ),
         "street": (
-            "CYCLE 3 GOAL — FIND THE EXACT ROAD, STREET, OR SPOT:\n"
-            "- Stay strictly within the district/sector selected in Cycle 2.\n"
-            "- Use Overpass QL, `osm_proximity_search`, `osm_road_geometry_search`, `mapillary_vtp_features_search`, "
-            "`crossview_osm_match`, and `geocode_place` to propose 3 to 5 exact roads, streets, intersections, or addresses "
-            "(`uncertainty_radius_m` between `20` and `350` m)."
+            "CYCLE 2 GOAL — FIND THE EXACT ROAD, STREET, OR SPOT (CENTER + OUTER PERIPHERY):\n"
+            "- Stay strictly within the zone/sector selected in Cycle 1 (or the user's tactical <=25 km circle).\n"
+            "- **PERIPHERY & INTER-CITY ARTERIALS LAW (CRITICAL)**: Do NOT bias guesses toward the historic city center "
+            "or downtown centroid! Divided arterials, coastal roads, railway-parallel highways, suburban retail strips, "
+            "and residential corridors very frequently lie **3–15 km outside downtown in the periphery**. ALWAYS query "
+            "across the **FULL `focus_radius_m`** (up to `15,000 m` in `run_overpass_ql` / `osm_proximity_search` / `qlever_osm_spatial_search`).\n"
+            "- **OSM TAGGING PRECISION LAW (AVOID OVER-FILTERING TO WRONG/EMPTY HITS)**:\n"
+            "  1. Traffic-calming features (speed bumps, raised tables, humps, cushions) and pedestrian crossings are almost "
+            "     always mapped on **`node`** in OSM — ALWAYS query `node[\"traffic_calming\"]` or `nwr[\"traffic_calming\"]` "
+            "     (wildcard `traffic_calming=*`), NEVER only `way[\"traffic_calming\"]` or `traffic_calming=bump` (which misses `table`/`hump`).\n"
+            "  2. Roadside concrete parapets, balustrades, and retaining walls parallel to railways or embankments are very often "
+            "     **NOT tagged `bridge=yes`** on the road! When a road runs next to an electrified railway (`railway=rail`), "
+            "     ALWAYS run at least one broad structural query **WITHOUT `bridge=yes`** (e.g., `way[\"railway\"=\"rail\"](around:R,lat,lng)->.rail; "
+            "     node[\"traffic_calming\"](around.rail:60); out center 25;` or `nwr[\"highway\"=\"crossing\"]` near `railway=rail`).\n"
+            "  3. Prefer clean structural OSM intersections across the entire `focus_radius_m` — our local PyTorch Street Hunter "
+            "     automatically screens Panoramax/Mapillary photos across all discovered OSM hotspots right after your tool calls!\n"
+            "- Use Overpass QL, `osm_proximity_search`, `qlever_osm_spatial_search`, `osm_road_geometry_search`, "
+            "`mapillary_vtp_features_search`, `crossview_osm_match`, and `geocode_place` to propose 3 to 5 exact roads, "
+            "streets, intersections, or addresses (`uncertainty_radius_m` between `20` and `350` m)."
         ),
     }.get(stage, "")
 

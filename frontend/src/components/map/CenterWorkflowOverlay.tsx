@@ -697,7 +697,7 @@ export function CenterWorkflowOverlay({
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Retry Cycle #{currentCycle}</span>
             </button>
-            {currentCycle > (specificSearchMode && predefinedArea ? 2 : 1) && (
+            {currentCycle > 1 && (
               <button
                 type="button"
                 onClick={onStepBackCycle}
@@ -751,26 +751,23 @@ export function CenterWorkflowOverlay({
       );
     }
     const radiusM = focusedCandidate?.uncertainty_radius_m ?? verdict?.estimated_error_m ?? 12000;
-    // In Specific Search mode, the investigation starts natively at Cycle 2 (District / Zone + Venn),
-    // then advances directly to Cycle 3 (Exact Road / Street + PyTorch Street Hunter).
-    const minCycle = specificSearchMode && predefinedArea ? 2 : 1;
+    // 2-Cycle Architecture: Cycle 1 = Zone & Measured Venn -> Cycle 2 = Exact Road / Street + PyTorch Street Hunter
+    const minCycle = 1;
     const effectiveStageIndex = currentCycle;
     const currentStageKey: "city" | "district" | "street" =
-      effectiveStageIndex <= 1 ? "city" : effectiveStageIndex === 2 ? "district" : "street";
-    const nextStage: "district" | "street" = effectiveStageIndex <= 1 ? "district" : "street";
+      effectiveStageIndex <= 1 ? "city" : "street";
+    const nextStage: "street" = "street";
     const nextCycleNum = currentCycle + 1;
     const nextStageLabel =
-      nextStage === "district"
-        ? `Cycle ${nextCycleNum} · District / Zone`
-        : `Cycle ${nextCycleNum} · Exact Road / Street`;
+      effectiveStageIndex <= 1
+        ? `Cycle ${nextCycleNum} · Exact Road / Street`
+        : `Refine Street (Cycle ${nextCycleNum})`;
     const currentStageBadge =
       effectiveStageIndex <= 1
-        ? "Stage 1/3 · Region / City"
-        : effectiveStageIndex === 2
-          ? specificSearchMode && predefinedArea
-            ? `Stage 2/3 · District / Zone (${predefinedArea.short_name})`
-            : "Stage 2/3 · District / Sub-zone"
-          : "Stage 3/3 · Exact Road / Location";
+        ? specificSearchMode && predefinedArea
+          ? `Stage 1/2 · Zone & Measured Venn (${predefinedArea.short_name})`
+          : "Stage 1/2 · Zone & Measured Venn"
+        : "Stage 2/2 · Exact Road / Street";
 
     const confirmedSample = reverseSamples.find((s) => s.user_decision === "confirmed");
     const displayAchVerdict: ArbiterVerdictKind | null =
@@ -829,10 +826,7 @@ export function CenterWorkflowOverlay({
         focus_label: label,
         focus_lat: lat,
         focus_lng: lng,
-        focus_radius_m:
-          nextStage === "district"
-            ? Math.max(4000, Math.min(180000, safeRadius))
-            : Math.max(500, Math.min(6000, safeRadius)),
+        focus_radius_m: Math.max(500, Math.min(15000, safeRadius)),
         thinking_level: chosenThinking,
         time_budget_seconds: chosenBudget,
         model_config_override: baseOverride,

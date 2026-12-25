@@ -152,9 +152,13 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
             name="run_overpass_ql",
             description=(
                 "Executes an Overpass QL query on OpenStreetMap when multiple spatial constraints "
-                "coexist (e.g. sports shop + house number 45, or pharmacy + tram stop within a 100 m radius). "
-                "REQUIRED: must include `[out:json][timeout:15];`, a small `bbox` (<=0.5°) or `(around:R,lat,lng)` "
-                "with R<=5000, and end strictly with `out center 25;`."
+                "coexist across a city center OR outer periphery (e.g. sports shop + house number 45, "
+                "or `way[\"railway\"=\"rail\"](around:15000,lat,lng)->.rail; node[\"traffic_calming\"](around.rail:60);`). "
+                "OSM TAGGING TIP: traffic_calming (speed bumps/raised tables) and crossings are almost always mapped on "
+                "`node` (use `node[\"traffic_calming\"]` or `nwr[\"traffic_calming\"]`, never only `traffic_calming=bump` "
+                "or `way[\"traffic_calming\"]`); roadside parapets/retaining walls next to railways are often NOT tagged `bridge=yes`. "
+                "REQUIRED: must include `[out:json][timeout:15];`, a bounded `bbox` (<=0.5°) or `(around:R,lat,lng)` "
+                "with R<=15000, and end strictly with `out center 25;`."
             ),
             parameters=types.Schema(
                 type=types.Type.OBJECT,
@@ -187,11 +191,11 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "center_lng": types.Schema(type=types.Type.NUMBER, description="Search center longitude."),
                     "search_radius_m": types.Schema(
                         type=types.Type.NUMBER,
-                        description="Overall search radius around center in meters (100 to 5000).",
+                        description="Overall search radius around center in meters (100 to 15000 — use full focus_radius_m to cover suburbs/periphery).",
                     ),
                     "primary_tag": types.Schema(
                         type=types.Type.STRING,
-                        description="Primary OSM tag (e.g. 'addr:housenumber=45', 'shop=sports', 'name~GYD').",
+                        description="Primary OSM tag (e.g. 'addr:housenumber=45', 'traffic_calming=*', 'shop=sports', 'name~GYD'). Supports key=* wildcards.",
                     ),
                     "nearby_tags": types.Schema(
                         type=types.Type.ARRAY,
@@ -236,7 +240,7 @@ def build_default_tool_bundle(settings: Settings | None = None) -> ToolBundle:
                     "purpose": types.Schema(type=types.Type.STRING, description="Goal of the village/topology search."),
                     "center_lat": types.Schema(type=types.Type.NUMBER, description="Convergence center latitude."),
                     "center_lng": types.Schema(type=types.Type.NUMBER, description="Convergence center longitude."),
-                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Radius in meters (500 to 5000)."),
+                    "search_radius_m": types.Schema(type=types.Type.NUMBER, description="Radius in meters (500 to 15000)."),
                     "place_or_road_tag": types.Schema(
                         type=types.Type.STRING,
                         description="E.g. 'village', 'hamlet', 'town', or road tag 'ref~SP 14'.",

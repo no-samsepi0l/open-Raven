@@ -120,15 +120,12 @@ class OrchestratorAgent(BaseAgent):
         audit: AdversarialAuditReport,
     ) -> None:
         """
-        Auto-propagate `ctx.focus_constraint` across automatic multi-cycle runs (`region_city -> district -> street`)
+        Auto-propagate `ctx.focus_constraint` across automatic 2-cycle runs (`region_city -> street`)
         from the best non-refuted, non-excluded, in-zone candidate without ever downgrading a finer user-locked stage.
         """
         stage_rank = {"region_city": 0, "district": 1, "street": 2}
         cur_stage = ctx.resolve_cycle_stage()
-        if cur_stage == "region_city":
-            next_target_stage = "district"
-        else:
-            next_target_stage = "street"
+        next_target_stage = "street"
 
         existing_fc = ctx.focus_constraint or {}
         existing_raw_stage = existing_fc.get("target_stage")
@@ -170,8 +167,8 @@ class OrchestratorAgent(BaseAgent):
                 ach_verdict=audit_verdict_by_id.get(c.id),
             ),
         )
-        if next_target_stage == "district":
-            focus_radius_m = round(max(1500.0, min(50000.0, float(best.uncertainty_radius_m))), 1)
+        if cur_stage == "region_city":
+            focus_radius_m = round(max(600.0, min(15000.0, float(best.uncertainty_radius_m))), 1)
             focus_label = (
                 f"{best.name}, {best.city}"
                 if best.city and best.city.lower() not in best.name.lower()
@@ -197,7 +194,7 @@ class OrchestratorAgent(BaseAgent):
 
     async def run(self, ctx: AgentContext, exif: ExifMetadata) -> InvestigationState:
         ctx.state.status = "running"
-        start_cycle = 2 if ctx.state.predefined_area is not None else 1
+        start_cycle = 1
         ctx.state.current_cycle = start_cycle
         if ctx.state.config.time_budget_seconds is not None and ctx.deadline_monotonic is None:
             ctx.deadline_monotonic = time.monotonic() + float(ctx.state.config.time_budget_seconds)

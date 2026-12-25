@@ -121,7 +121,7 @@ class AgentContext:
         return min(now + max_s, self.deadline_monotonic - reserve_s)
 
     def resolve_cycle_stage(self) -> str:
-        """Determine the exact stage of the 3-cycle funnel: 'region_city' -> 'district' -> 'street'."""
+        """Determine the exact stage of the 2-cycle funnel: Cycle 1 = 'region_city' (Zone + Measured Venn), Cycle 2+ = 'street'."""
         fc_stage = (self.focus_constraint or {}).get("target_stage")
         if fc_stage == "city":
             return "region_city"
@@ -131,8 +131,6 @@ class AgentContext:
             return "street"
         if self.state.current_cycle <= 1:
             return "region_city"
-        if self.state.current_cycle == 2:
-            return "district"
         return "street"
 
     def effective_thinking(

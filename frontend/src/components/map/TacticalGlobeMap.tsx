@@ -170,7 +170,7 @@ export function TacticalGlobeMap({
   const [baseMode, setBaseMode] = useState<MapBaseMode>("dark");
   const [isGlobe, setIsGlobe] = useState(true);
   const [showRelief, setShowRelief] = useState(true);
-  const [showVennZones, setShowVennZones] = useState(true);
+  const [showVennZones, setShowVennZones] = useState(false);
   const [explorePin, setExplorePin] = useState<{ label: string; lat: number; lng: number } | null>(null);
   const [hoverScope, setHoverScope] = useState<SearchAreaType>("region");
   const [hoveredArea, setHoveredArea] = useState<PredefinedSearchArea | null>(null);
@@ -210,9 +210,9 @@ export function TacticalGlobeMap({
   });
 
   // Strict scope rule: tactical circle drawing is ONLY allowed before Cycle 1 (idle)
-  // OR between Cycles 1->2 and 2->3 (status === "completed" && !isFinalLocked && 1 <= currentCycle <= 2).
+  // OR between Cycle 1 -> Cycle 2 (status === "completed" && !isFinalLocked && currentCycle === 1).
   const canDrawBetweenCycles =
-    status === "completed" && !isFinalLocked && currentCycle >= 1 && currentCycle <= 2;
+    status === "completed" && !isFinalLocked && currentCycle === 1;
   const isPreCycleCircleMode = status === "idle" && specificSearchMode && hoverScope === "circle";
   const isBetweenCycleCircleMode = canDrawBetweenCycles && betweenCycleCircleMode;
   const isCircleModeActive = isPreCycleCircleMode || isBetweenCycleCircleMode;

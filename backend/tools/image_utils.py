@@ -597,3 +597,58 @@ def build_exhaustiveness_inspection_sheet(
             tiles.append((label, buf.getvalue()))
 
     return build_contact_sheet(tiles, tile_width=tile_width, tile_height=tile_height, max_cols=3)
+
+
+def build_hd_quadrant_crops(
+    full_res_bytes: bytes,
+    *,
+    max_side: int = 1024,
+) -> list[tuple[str, bytes]]:
+    """
+    Split the native full-resolution image into 4 overlapping HD quadrant JPEGs sent as
+    SEPARATE image parts (never squished into a single low-res mosaic) so forensic scans
+    can read micro-details (windshield stickers, curb stone texture, small signs, reflections,
+    distant wooden poles/roofs) across all 4 corners:
+      - Q1 Top-Left     [0..560, 0..560]
+      - Q2 Top-Right    [0..560, 440..1000]
+      - Q3 Bottom-Left  [440..1000, 0..560]
+      - Q4 Bottom-Right [440..1000, 440..1000]
+    """
+    if not full_res_bytes:
+        return []
+
+    sectors: list[tuple[str, int, int, int, int]] = [
+        ("Q1 Top-Left [0..560, 0..560]", 0, 0, 560, 560),
+        ("Q2 Top-Right [0..560, 440..1000]", 0, 440, 560, 1000),
+        ("Q3 Bottom-Left [440..1000, 0..560]", 440, 0, 1000, 560),
+        ("Q4 Bottom-Right [440..1000, 440..1000]", 440, 440, 1000, 1000),
+    ]
+
+    with Image.open(io.BytesIO(full_res_bytes)) as src:
+        rgb = ImageOps.exif_transpose(src).convert("RGB")
+        w, h = rgb.size
+        if w < 120 or h < 120:
+            return []
+
+        quadrants: list[tuple[str, bytes]] = []
+        for label, ymin, xmin, ymax, xmax in sectors:
+            px0 = int(xmin / 1000.0 * w)
+            py0 = int(ymin / 1000.0 * h)
+            px1 = min(w, max(px0 + 32, int(xmax / 1000.0 * w)))
+            py1 = min(h, max(py0 + 32, int(ymax / 1000.0 * h)))
+            crop = rgb.crop((px0, py0, px1, py1))
+            longest = max(crop.width, crop.height)
+            if longest < 768:
+                scale = min(2.0, 768.0 / max(1, longest))
+                if scale > 1.1:
+                    crop = crop.resize(
+                        (max(64, int(crop.width * scale)), max(64, int(crop.height * scale))),
+                        Image.Resampling.LANCZOS,
+                    )
+            elif longest > max_side:
+                crop.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            crop.save(buf, format="JPEG", quality=92, optimize=True)
+            quadrants.append((label, buf.getvalue()))
+        return quadrants

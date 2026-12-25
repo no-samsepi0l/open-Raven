@@ -2031,3 +2031,530 @@ def test_api_keys_test_endpoint_suffix_classification_and_project_zero_quota(
         assert by_idx[("gemini_free", 4)]["source"] == "env"
         assert by_idx[("openrouter", 1)]["key_suffix"] == "••••9999"
         assert by_idx[("openrouter", 1)]["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_two_cycle_measured_venn_and_helium_minimal_4quadrant_forensic() -> None:
+    """
+    Verify the 2-Cycle Architecture + Measured Cycle 1 Venn + Helium Minimal 4-Quadrant Forensic overhaul:
+    1) Default `fast_model` is `gemini-helium` and ForensicExtractorAgent runs Pass 1 & Pass 2 at
+       `thinking_level="minimal"` with 4 separate HD quadrant images (Q1..Q4) on Pass 2.
+    2) `AgentContext.resolve_cycle_stage()` advances directly from Cycle 1 (`region_city`) to Cycle 2 (`street`).
+    3) `_run_cycle2_venn_intersection` executes with ZERO LLM calls and builds Venn zones strictly from
+       real measured coordinates/layers (OSM/Overpass, DEM 3D, Geocoded anchors, Neural Geo-Prior, User Sector).
+    """
+    from types import SimpleNamespace
+
+    from google.genai import types as genai_types
+
+    from backend.agents.forensic_extractor import ForensicExtractorAgent
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent
+    from backend.schemas.investigation import (
+        ForensicReport,
+        NeuralGeoCluster,
+        OverpassQueryRecord,
+        PredefinedSearchArea,
+    )
+    from backend.tools.image_utils import build_hd_quadrant_crops, prepare_investigation_image
+
+    # 1. 4 separate HD quadrant crops helper
+    hd_jpg = _make_road_scene_jpeg(1000, 700)
+    quads = build_hd_quadrant_crops(hd_jpg)
+    assert len(quads) == 4
+    assert all(len(b) > 500 for _, b in quads)
+
+    # 2. ForensicExtractorAgent uses gemini-helium at minimal thinking + sends 4 separate quadrant images in Pass 2
+    calls_seen: list[tuple[str, str, str, int]] = []
+
+    class _FakeHeliumMinimalForensic:
+        async def generate_content(self, *, model: str, contents, config):
+            sname = config.response_schema.__name__
+            tcfg = getattr(config, "thinking_config", None)
+            tlvl = str(getattr(tcfg, "thinking_level", "")).lower()
+            img_parts = sum(1 for item in contents if getattr(item, "inline_data", None) is not None)
+            calls_seen.append((model, sname, tlvl, img_parts))
+            if sname == "_RawForensicOutput":
+                payload = {
+                    "clues": [
+                        {
+                            "category": "drainage_curb",
+                            "label": "Split-face grey granite curb",
+                            "description": "Cut New England grey granite curbing",
+                            "geo_implication": "New England, USA",
+                            "confidence": 0.9,
+                            "bbox_2d": [720, 100, 860, 420],
+                        }
+                    ],
+                    "summary": "Suburban New England parking lot.",
+                    "environment_type": "suburban",
+                }
+            else:
+                payload = {
+                    "additional_clues": [
+                        {
+                            "category": "vehicle",
+                            "label": "Massachusetts lower passenger-side windshield inspection sticker",
+                            "description": "Square white inspection decal in lower right windshield corner",
+                            "geo_implication": "Massachusetts, USA",
+                            "confidence": 0.88,
+                            "bbox_2d": [770, 320, 860, 430],
+                        }
+                    ]
+                }
+            return SimpleNamespace(text=json.dumps(payload), parsed=None, candidates=[], function_calls=[])
+
+    settings = Settings(GEMINI_API_KEY="k1", _env_file=None)
+    resolved = settings.resolve_model_config()
+    assert resolved.fast_model == "gemini-helium"
+
+    prep = prepare_investigation_image(hd_jpg)
+    state = InvestigationState(
+        investigation_id="inv_two_cycle_helium",
+        created_at=datetime.now(timezone.utc),
+        filename="saugus.jpg",
+        image_url="/api/investigations/inv_two_cycle_helium/image",
+        config=resolved,
+        active_reasoning_model="gemini-helium",
+    )
+    gw_forensic = GeminiGateway(
+        settings=settings,
+        client=SimpleNamespace(aio=SimpleNamespace(models=_FakeHeliumMinimalForensic())),
+    )
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=gw_forensic,
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+        full_res_image_bytes=prep.original_bytes,
+    )
+    report = await ForensicExtractorAgent().run(ctx, prep.exif)
+    assert len(calls_seen) == 2
+    assert calls_seen[0][0] == "gemini-helium" and calls_seen[0][2].endswith("minimal")
+    assert calls_seen[1][0] == "gemini-helium" and calls_seen[1][2].endswith("minimal")
+    # Pass 2 receives Full image (1) + 4 separate HD quadrants (4) + optional priority crop strip (>= 5 images!)
+    assert calls_seen[1][3] >= 5
+    assert any("inspection sticker" in c.label.lower() for c in report.clues)
+
+    # 3. 2-Cycle stage resolution: Cycle 1 -> region_city, Cycle 2 -> street directly!
+    state.current_cycle = 1
+    assert ctx.resolve_cycle_stage() == "region_city"
+    state.current_cycle = 2
+    assert ctx.resolve_cycle_stage() == "street"
+
+    # 4. Measured Venn executes with ZERO Gemini calls using real measured anchors only!
+    llm_called_in_venn = False
+
+    class _ForbiddenLLM:
+        async def generate_content(self, *, model: str, contents, config):
+            nonlocal llm_called_in_venn
+            llm_called_in_venn = True
+            raise AssertionError("Measured Venn MUST NEVER call the LLM to invent blind ellipses!")
+
+    state.forensic_report = ForensicReport(
+        summary="Saugus MA parking lot",
+        environment_type="suburban",
+        model_used="gemini-helium",
+        neural_geo_clusters=[
+            NeuralGeoCluster(
+                rank=1,
+                label="Greater Boston MA",
+                lat=42.44,
+                lng=-71.03,
+                radius_km=25.0,
+                probability_mass=0.65,
+                sample_count=12,
+                consensus_models=["PLONK_OSV_5M", "GeoCLIP"],
+            )
+        ],
+    )
+    state.overpass_queries.append(
+        OverpassQueryRecord(
+            id="ovp_1",
+            cycle=1,
+            query_ql="[out:json];node(42.45,-71.03,42.46,-71.02);out;",
+            purpose="Test measured OSM",
+            validated=True,
+            elements_found=2,
+            extracted_points=[
+                {"lat": 42.4539, "lng": -71.0267, "name": "40 Collins Ave"},
+                {"lat": 42.4545, "lng": -71.0272, "name": "Pleasant Hills"},
+            ],
+        )
+    )
+    state.predefined_area = PredefinedSearchArea(
+        id="circle_saugus",
+        label="Tactical Sector Saugus",
+        short_name="Saugus 10km",
+        area_type="circle",
+        lat=42.4539,
+        lng=-71.0267,
+        radius_m=10_000.0,
+    )
+    ctx_venn = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=GeminiGateway(settings=settings, client=SimpleNamespace(aio=SimpleNamespace(models=_ForbiddenLLM()))),
+        gemini_image_bytes=prep.gemini_jpeg_bytes,
+    )
+    ctx_venn.spatial_anchor_points.append(
+        {"lat": 42.4540, "lng": -71.0268, "source": "dem_horizon", "label": "North Shore ridge"}
+    )
+    await GeoHypothesizerAgent()._run_cycle2_venn_intersection(  # noqa: SLF001
+        ctx=ctx_venn,
+        image_part=genai_types.Part.from_bytes(data=prep.gemini_jpeg_bytes, mime_type="image/jpeg"),
+        cycle=1,
+        thinking="medium",
+        override_focus=("Greater Boston, MA", 42.4539, -71.0267, 15_000.0),
+    )
+    assert llm_called_in_venn is False
+    assert state.intersection_overlay is not None
+    assert state.intersection_overlay.cycle == 1
+    assert state.intersection_overlay.element_count >= 3
+    labels_joined = " | ".join(el.label for el in state.intersection_overlay.elements)
+    assert "Measured OSM" in labels_joined
+    assert "Measured 3D DEM" in labels_joined
+    assert "Measured Neural Prior" in labels_joined
+
+
+@pytest.mark.asyncio
+async def test_empty_response_skips_remaining_same_model_keys_and_recovers_max_tokens() -> None:
+    """
+    Regression test for the 20-key empty-response cascade screenshot (`gemini-helium Key #2..#20`):
+    1) When `gemini-helium` persistently returns empty HTTP 200 (e.g. MALFORMED_FUNCTION_CALL),
+       it MUST NOT waste 5 minutes rotating through Keys #2..#10 of `gemini-helium` — after 1
+       in-place retry on Key #1, it sidelines `gemini-helium` for this call and jumps IMMEDIATELY
+       to the next distinct model tier (`gemini-4-hydrogen (Key #1)`).
+    2) When a thinking model returns an empty `MAX_TOKENS` response, it bumps `max_output_tokens`
+       to `32768` and lowers thinking to `low` on the same model before falling over.
+    """
+    from types import SimpleNamespace
+
+    # 1. Persistent empty response on 8-key Helium pool -> skips Keys #2..#8 and relays directly to Hydrogen!
+    calls_8k: list[tuple[int, str]] = []
+
+    def _make_empty_helium_cli(k_num: int):
+        class _Models:
+            async def generate_content(self, *, model: str, contents, config):
+                calls_8k.append((k_num, model))
+                if model == "gemini-helium":
+                    cand = SimpleNamespace(finish_reason="FinishReason.MALFORMED_FUNCTION_CALL", content=None)
+                    return SimpleNamespace(text="", parsed=None, candidates=[cand], function_calls=[])
+                return SimpleNamespace(text='{"recovered_on": "hydrogen"}', parsed=None, candidates=[], function_calls=[])
+
+        return SimpleNamespace(aio=SimpleNamespace(models=_Models()))
+
+    settings_8k = Settings(
+        GEMINI_API_KEY="k1",
+        GEMINI_API_KEYS="k2,k3,k4,k5,k6,k7,k8",
+        _env_file=None,
+    )
+    switches: list[tuple[str, str, str]] = []
+    gw_8k = GeminiGateway(
+        settings=settings_8k,
+        clients_pool=[_make_empty_helium_cli(i) for i in range(1, 9)],
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp, used, _ = await gw_8k._invoke_raw(  # noqa: SLF001
+        contents="complex tool turn",
+        config=settings_8k.resolve_model_config(),
+        role="reasoning",
+        thinking_level="high",
+        on_model_switch=lambda fr, to, reason, _st, _ra: switches.append((fr, to, reason)),
+    )
+    assert resp.text == '{"recovered_on": "hydrogen"}'
+    assert used == "gemini-4-hydrogen (Key #1)"
+    # Only Key #1 was attempted on Helium (initial + 1 in-place retry), NEVER Keys #2..#8!
+    assert [k for k, m in calls_8k if m == "gemini-helium"] == [1, 1]
+    assert switches == [("gemini-helium (Key #1)", "gemini-4-hydrogen (Key #1)", "empty_response_fallback")]
+
+    # 2. MAX_TOKENS empty response bumps max_output_tokens to 32768 + lowers thinking to low
+    max_tok_calls: list[tuple[int | None, str]] = []
+
+    class _MaxTokensThenOk:
+        async def generate_content(self, *, model: str, contents, config):
+            tcfg = getattr(config, "thinking_config", None)
+            tlvl = str(getattr(tcfg, "thinking_level", "")).lower()
+            max_tok_calls.append((getattr(config, "max_output_tokens", None), tlvl))
+            if len(max_tok_calls) == 1:
+                cand = SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS", content=None)
+                return SimpleNamespace(text="", parsed=None, candidates=[cand], function_calls=[])
+            return SimpleNamespace(text='{"status": "bumped_ok"}', parsed=None, candidates=[], function_calls=[])
+
+    gw_mt = GeminiGateway(
+        settings=Settings(GEMINI_API_KEY="k1", _env_file=None),
+        client=SimpleNamespace(aio=SimpleNamespace(models=_MaxTokensThenOk())),
+        max_retries_per_model=1,
+        base_backoff_seconds=0.005,
+    )
+    resp_mt, used_mt, lvl_mt = await gw_mt._invoke_raw(  # noqa: SLF001
+        contents="heavy reasoning",
+        config=Settings(GEMINI_API_KEY="k1", _env_file=None).resolve_model_config(),
+        role="reasoning",
+        thinking_level="high",
+    )
+    assert resp_mt.text == '{"status": "bumped_ok"}'
+    assert used_mt == "gemini-helium"
+    assert lvl_mt == "low"
+    assert max_tok_calls[0][0] == 24576
+    assert max_tok_calls[1][0] == 32768 and max_tok_calls[1][1].endswith("low")
+
+
+def test_bellingcat_proximity_ql_supports_15km_periphery_and_wildcards() -> None:
+    """
+    Cycle 2 periphery regression:
+    - `build_bellingcat_proximity_ql` and `build_village_or_road_topology_ql` must allow up to
+      15,000 m radius (matching `overpass_validator.MAX_AROUND_RADIUS_M`) instead of clamping at 5 km.
+    - Wildcard filters like `traffic_calming=*` must compile to `["traffic_calming"]` (NOT literal `"*"`).
+    """
+    from backend.tools.osm_geospatial import build_bellingcat_proximity_ql, build_village_or_road_topology_ql
+    from backend.tools.overpass_validator import validate_overpass_ql
+
+    ql = build_bellingcat_proximity_ql(
+        center_lat=43.581388,
+        center_lng=7.123697,
+        search_radius_m=15000.0,
+        primary_tag="traffic_calming=*",
+        nearby_tags=["railway=rail"],
+        proximity_m=60.0,
+    )
+    assert "(around:15000," in ql
+    assert '["traffic_calming"]' in ql
+    assert '["traffic_calming"="*"]' not in ql
+    assert validate_overpass_ql(ql) == ql
+
+    ql_v = build_village_or_road_topology_ql(
+        center_lat=43.581388,
+        center_lng=7.123697,
+        search_radius_m=12000.0,
+        place_type="town",
+        nearby_feature_tags=["railway=*"],
+    )
+    assert "(around:12000," in ql_v
+    assert '["railway"]' in ql_v
+    assert validate_overpass_ql(ql_v) == ql_v
+
+
+@pytest.mark.asyncio
+async def test_street_aggregator_preserves_peripheral_hotspots_and_screens_street_only() -> None:
+    """
+    Cycle 2 periphery sweep regression:
+    1) `sweep_district_photos` must NOT drop photos returned around a peripheral `extra_hotspot`
+       located > 2.5 km from the district centroid.
+    2) `search_street_hotspots` must query dedicated street-level providers (skipping Wikimedia)
+       and round-robin fairly across spatially scattered peripheral hotspots.
+    """
+    from backend.providers.aggregator import StreetImageryAggregator
+    from backend.providers.base import StreetImageryProvider
+    from backend.schemas.investigation import StreetPhoto
+
+    class _FakeStreetProvider(StreetImageryProvider):
+        name = "panoramax"
+
+        def is_available(self) -> bool:
+            return True
+
+        async def search_nearby(self, lat, lng, radius_m, *, preferred_azimuth_deg=None, limit=6):
+            return [
+                StreetPhoto(
+                    id=f"pano_{round(lat, 4)}_{round(lng, 4)}",
+                    provider="panoramax",
+                    lat=lat,
+                    lng=lng,
+                    distance_m=5.0,
+                    image_url="https://example.org/pano.jpg",
+                )
+            ]
+
+    class _FakeWikiProvider(StreetImageryProvider):
+        name = "wikimedia"
+        called = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        async def search_nearby(self, lat, lng, radius_m, *, preferred_azimuth_deg=None, limit=6):
+            self.called += 1
+            return []
+
+    wiki = _FakeWikiProvider()
+    agg = StreetImageryAggregator([_FakeStreetProvider(), wiki])
+
+    # Peripheral hotspot ~7 km away from center must survive `sweep_district_photos`
+    out_sweep = await agg.sweep_district_photos(
+        43.581388,
+        7.123697,
+        radius_m=2500.0,
+        extra_hotspots=[(43.547938, 7.053541)],
+        max_photos=40,
+    )
+    assert any(abs(p.lat - 43.547938) < 0.001 and abs(p.lng - 7.053541) < 0.001 for p in out_sweep.photos)
+
+    # `search_street_hotspots` hits street providers only (never Wikimedia) across both spots
+    out_hs = await agg.search_street_hotspots(
+        [(43.547938, 7.053541), (43.644851, 7.136429)],
+        reference_lat=43.581388,
+        reference_lng=7.123697,
+    )
+    assert wiki.called == 0
+    assert len(out_hs.photos) == 2
+    assert any(abs(p.lat - 43.547938) < 0.001 for p in out_hs.photos)
+    assert any(abs(p.lat - 43.644851) < 0.001 for p in out_hs.photos)
+
+
+@pytest.mark.asyncio
+async def test_cycle2_wide_zone_skips_downtown_pretool_hunt_and_runs_post_tool_hotspot_hunt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Cycle 2 wide-zone periphery architecture regression:
+    When `stage == "street"` and `focus_radius_m > 3500 m` (e.g. 15 km city + periphery):
+    1) Pre-tool downtown-only `run_cycle3_local_street_hunt` MUST NOT run.
+    2) After Overpass discovers structural hotspots across the 15 km periphery,
+       `run_cycle3_hotspot_street_hunt` MUST run on those discovered hotspots and promote the
+       top geometric street hit (>= 14 MAGSAC inliers) into the top candidates for verification.
+    """
+    from types import SimpleNamespace
+    from backend.agents.geo_hypothesizer import GeoHypothesizerAgent, _RawCandidate, _RawFunnelZone, _RawHypothesesOutput
+    from backend.schemas.investigation import StreetPhoto
+    from backend.tools.cycle3_street_hunter import Cycle3LocalHuntResult, Cycle3LocalStreetHit
+
+    pretool_called = False
+    hotspot_received: list[tuple[float, float]] = []
+
+    async def _fail_if_pretool(**kwargs):
+        nonlocal pretool_called
+        pretool_called = True
+        return None
+
+    async def _fake_hotspot_hunt(*, ctx, hotspots, focus_lat, focus_lng, focus_radius_m, focus_label):
+        hotspot_received.extend(hotspots)
+        return Cycle3LocalHuntResult(
+            mode="street_vpr_lightglue",
+            total_photos_discovered=12,
+            total_views_scanned=48,
+            providers_queried=["panoramax"],
+            search_radius_m=int(focus_radius_m),
+            elapsed_ms=420,
+            vpr_backend="megaloc",
+            matcher_backend="aliked_lightglue_magsac",
+            street_hits=[
+                Cycle3LocalStreetHit(
+                    photo=StreetPhoto(
+                        id="pano_exact_spot",
+                        provider="panoramax",
+                        lat=43.547919,
+                        lng=7.053492,
+                        distance_m=6880.0,
+                        image_url="https://example.org/exact.jpg",
+                    ),
+                    angle_tag="road_ahead",
+                    view_bytes=b"\xff\xd8\xff",
+                    vpr_cosine=0.12,
+                    raw_matches=24,
+                    inliers=19,
+                    inlier_ratio=0.79,
+                    spatial_spread=0.62,
+                    composite_score=26,
+                    vpr_backend="megaloc",
+                    matcher_backend="aliked_lightglue_magsac",
+                )
+            ],
+        )
+
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.run_cycle3_local_street_hunt", _fail_if_pretool)
+    monkeypatch.setattr("backend.agents.geo_hypothesizer.run_cycle3_hotspot_street_hunt", _fake_hotspot_hunt)
+
+    class _FakeGateway:
+        async def generate_with_tools(self, *, tool_executor, **kwargs):
+            await tool_executor("run_overpass_ql", {"purpose": "rail + traffic_calming", "query_ql": "..."})
+            return SimpleNamespace(text="Found 2 peripheral OSM spots.", model_used="gemini-3.6-flash", grounding_urls=[])
+
+        async def generate_structured(self, **kwargs):
+            # Simulate LLM returning a wrong downtown candidate so post-synthesis hotspot promotion is exercised too
+            return (
+                _RawHypothesesOutput(
+                    funnel_zones=[
+                        _RawFunnelZone(level="street", label="Downtown", center_lat=43.5814, center_lng=7.1237, radius_km=0.2)
+                    ],
+                    candidates=[
+                        _RawCandidate(
+                            name="Downtown Road",
+                            country="France",
+                            city="Antibes",
+                            lat=43.5814,
+                            lng=7.1237,
+                            uncertainty_radius_m=150.0,
+                            prior_confidence=0.55,
+                            rationale="Initial guess.",
+                            source="overpass",
+                        )
+                    ],
+                ),
+                "gemini-3.6-flash",
+            )
+
+    async def _fake_overpass_handler(args, ctx):
+        return {
+            "validated": True,
+            "elements_found": 2,
+            "extracted_points": [
+                {"lat": 43.547938, "lng": 7.053541, "label": "traffic_calming table"},
+                {"lat": 43.568573, "lng": 7.079550, "label": "traffic_calming hump"},
+            ],
+        }
+
+    settings = Settings(GEMINI_API_KEY="k1", _env_file=None)
+    state = InvestigationState(
+        investigation_id="inv_c2_periphery",
+        created_at=datetime.now(timezone.utc),
+        filename="riviera.jpg",
+        image_url="/api/investigations/inv_c2_periphery/image",
+        config=settings.resolve_model_config(),
+        active_reasoning_model="gemini-3.6-flash",
+        current_cycle=2,
+        exif=ExifMetadata(
+            has_exif=False,
+            width=800,
+            height=800,
+            raw_width=800,
+            raw_height=800,
+            orientation_applied=False,
+            aspect_ratio=1.0,
+            format="JPEG",
+        ),
+        forensic_report=ForensicReport(
+            summary="Coastal arterial next to electrified rail",
+            clues=[],
+            model_used="gemini-helium",
+        ),
+    )
+    from google.genai import types
+    from backend.agents.base import ToolBundle
+
+    ctx = AgentContext(
+        state=state,
+        event_bus=InvestigationEventBus(),
+        gateway=_FakeGateway(),  # type: ignore[arg-type]
+        gemini_image_bytes=_make_road_scene_jpeg(),
+        tool_bundle=ToolBundle(
+            declarations=[types.FunctionDeclaration(name="run_overpass_ql", description="mock overpass")],
+            handlers={"run_overpass_ql": _fake_overpass_handler},
+        ),
+        focus_constraint={
+            "target_stage": "street",
+            "focus_label": "Antibes / Golfe-Juan Corridor",
+            "focus_lat": 43.581388,
+            "focus_lng": 7.123697,
+            "focus_radius_m": 15000.0,
+        },
+    )
+
+    cands = await GeoHypothesizerAgent().run(ctx)
+    assert pretool_called is False
+    assert len(hotspot_received) == 2
+    assert any(abs(h[0] - 43.547938) < 0.001 for h in hotspot_received)
+    # The top PyTorch peripheral hotspot match (19 MAGSAC inliers) MUST be promoted to Rank #1!
+    assert cands[0].source == "local_vpr_lightglue"
+    assert abs(cands[0].lat - 43.547919) < 0.0005
+    assert abs(cands[0].lng - 7.053492) < 0.0005

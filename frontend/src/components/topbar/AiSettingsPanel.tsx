@@ -897,7 +897,7 @@ export function AiSettingsPanel({
                 onClick={() =>
                   onUpdate({
                     reasoning_model: "gemini-helium",
-                    fast_model: "gemini-3.5-flash-lite",
+                    fast_model: "gemini-helium",
                     fallback_model: "gemini-4-hydrogen",
                     thinking_level: "medium",
                     max_cycles: 1,

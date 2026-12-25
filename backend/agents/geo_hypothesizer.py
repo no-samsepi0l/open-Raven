@@ -36,7 +36,10 @@ from backend.schemas.investigation import (
     OverpassQueryRecord,
     WebSearchRecord,
 )
-from backend.tools.cycle3_street_hunter import run_cycle3_local_street_hunt
+from backend.tools.cycle3_street_hunter import (
+    run_cycle3_hotspot_street_hunt,
+    run_cycle3_local_street_hunt,
+)
 from backend.tools.geometa_rag import build_forensic_geometa_brief
 from backend.tools.osm_geospatial import search_brand_across_region_osm
 from backend.tools.overpass_validator import OverpassValidationError, validate_overpass_ql
@@ -580,9 +583,9 @@ class GeoHypothesizerAgent(BaseAgent):
         has_live_tools = ctx.tool_bundle.has_tools
 
         stage_titles = {
-            "region_city": "Cycle 1 · Region / City Identification",
-            "district": "Cycle 2 · District / Sub-zone Targeting",
-            "street": "Cycle 3 · Exact Road / Street Localization",
+            "region_city": "Cycle 1 · Zone Identification & Measured Venn",
+            "district": "Cycle 1 · Sub-zone Targeting & Measured Venn",
+            "street": "Cycle 2 · Exact Road / Street Localization",
         }
         ctx.emit(
             "agent_started",
@@ -738,15 +741,19 @@ class GeoHypothesizerAgent(BaseAgent):
             if cycle2_intersection_prompt:
                 user_prompt += cycle2_intersection_prompt
 
-        # CYCLE 3 STEP (LOCAL PYTORCH STREET HUNTER — VPR + DISK/LIGHTGLUE + CROSS-VIEW SATELLITE):
-        # Sweeps Panoramax / Mapillary / KartaView across the ENTIRE Cycle 2 district, ranks locally in PyTorch
-        # (0 Gemini API calls), then passes the LightGlue/MAGSAC-verified top hits to Gemini!
+        # CYCLE 2/3 STEP A (PRE-TOOL LOCAL PYTORCH STREET HUNTER — TIGHT DISTRICTS <= 3.5 KM ONLY):
+        # On tight districts (<= 3.5 km), sweeping Panoramax / Mapillary / KartaView uniformly covers the
+        # whole focus zone upfront. On wider zones (> 3.5 km covering city + periphery), we MUST NOT run
+        # a downtown-only <= 2.5 km sweep before Overpass/QLever — instead we run the Post-Tool Structural
+        # Hotspot Street Hunter across ALL OSM-discovered spots (center + periphery) right after the tool loop!
         ctx.cycle3_local_hunt = None
+        focus_radius_for_hunt = float((ctx.focus_constraint or {}).get("focus_radius_m") or 1200.0)
         if (
             stage == "street"
             and ctx.focus_constraint
             and ctx.focus_constraint.get("focus_lat") is not None
             and ctx.focus_constraint.get("focus_lng") is not None
+            and focus_radius_for_hunt <= 3500.0
             and not ctx.is_time_budget_low(reserve_s=18.0)
         ):
             try:
@@ -754,7 +761,7 @@ class GeoHypothesizerAgent(BaseAgent):
                     ctx=ctx,
                     focus_lat=float(ctx.focus_constraint["focus_lat"]),
                     focus_lng=float(ctx.focus_constraint["focus_lng"]),
-                    focus_radius_m=float(ctx.focus_constraint.get("focus_radius_m") or 1200.0),
+                    focus_radius_m=focus_radius_for_hunt,
                     focus_label=str(ctx.focus_constraint.get("focus_label") or "Cycle 2 District"),
                 )
                 ctx.check_cancelled()
@@ -889,11 +896,105 @@ class GeoHypothesizerAgent(BaseAgent):
             except (GeminiBudgetExceededError, GeminiExhaustedError) as tool_err:
                 logger.warning("Tool Calling pass cut short (%s) -> proceeding directly to structured synthesis.", tool_err)
 
+        # CYCLE 2/3 STEP B (POST-TOOL PERIPHERY-AWARE HOTSPOT STREET HUNTER — 0 GEMINI QUOTA):
+        # Visually screen up to 22 spatially distinct structural OSM / QLever / Road-Geometry hotspots
+        # discovered during the tool loop across the ENTIRE focus_radius_m (downtown + outer periphery!)
+        # via Panoramax / Mapillary / KartaView + local PyTorch MegaLoc + XFeat/ALIKED LightGlue + MAGSAC.
+        hotspot_hunt_prompt_block = ""
+        if (
+            stage == "street"
+            and tool_traces
+            and ctx.focus_constraint
+            and ctx.focus_constraint.get("focus_lat") is not None
+            and ctx.focus_constraint.get("focus_lng") is not None
+            and not ctx.is_time_budget_low(reserve_s=16.0)
+        ):
+            tier1_tools = {
+                "run_overpass_ql",
+                "osm_proximity_search",
+                "qlever_osm_spatial_search",
+                "osm_village_topology_search",
+            }
+            tier2_tools = {
+                "osm_road_geometry_search",
+                "mapillary_vtp_features_search",
+                "overture_places_search",
+                "geocode_place",
+            }
+            discovered_hotspots: list[tuple[float, float]] = []
+            for allowed_tools in (tier1_tools, tier2_tools):
+                for trace in tool_traces:
+                    tname = str(trace.get("tool") or "")
+                    if tname not in allowed_tools:
+                        continue
+                    res = trace.get("result")
+                    if not isinstance(res, dict):
+                        continue
+                    pts_list = (
+                        res.get("extracted_points")
+                        or res.get("places")
+                        or res.get("hotspots")
+                        or res.get("features")
+                        or []
+                    )
+                    if not isinstance(pts_list, list):
+                        continue
+                    for pt in pts_list[:25]:
+                        if not isinstance(pt, dict):
+                            continue
+                        plat = pt.get("lat")
+                        plng = pt.get("lng") if pt.get("lng") is not None else pt.get("lon")
+                        if not isinstance(plat, (int, float)) or not isinstance(plng, (int, float)):
+                            continue
+                        plat_f, plng_f = float(plat), float(plng)
+                        if is_point_outside_focus_constraint(plat_f, plng_f, ctx.focus_constraint):
+                            continue
+                        if is_point_in_excluded_locations(plat_f, plng_f, ctx.state) is not None:
+                            continue
+                        if all(haversine_m(plat_f, plng_f, h[0], h[1]) > 100.0 for h in discovered_hotspots):
+                            discovered_hotspots.append((plat_f, plng_f))
+                        if len(discovered_hotspots) >= 22:
+                            break
+                    if len(discovered_hotspots) >= 22:
+                        break
+                if len(discovered_hotspots) >= 22:
+                    break
+
+            if len(discovered_hotspots) >= 2:
+                try:
+                    hotspot_res = await run_cycle3_hotspot_street_hunt(
+                        ctx=ctx,
+                        hotspots=discovered_hotspots,
+                        focus_lat=float(ctx.focus_constraint["focus_lat"]),
+                        focus_lng=float(ctx.focus_constraint["focus_lng"]),
+                        focus_radius_m=float(ctx.focus_constraint.get("focus_radius_m") or 15000.0),
+                        focus_label=str(ctx.focus_constraint.get("focus_label") or "Cycle 2 Focus Zone"),
+                    )
+                    ctx.check_cancelled()
+                    if hotspot_res is not None and hotspot_res.street_hits:
+                        existing_hunt = ctx.cycle3_local_hunt
+                        existing_best = (
+                            (existing_hunt.street_hits[0].composite_score, existing_hunt.street_hits[0].inliers)
+                            if (existing_hunt is not None and existing_hunt.street_hits)
+                            else (-1, -1)
+                        )
+                        new_best = (
+                            hotspot_res.street_hits[0].composite_score,
+                            hotspot_res.street_hits[0].inliers,
+                        )
+                        if existing_hunt is None or new_best >= existing_best:
+                            ctx.cycle3_local_hunt = hotspot_res
+                        hotspot_hunt_prompt_block = hotspot_res.format_prompt_block()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as hs_exc:
+                    logger.warning("Post-tool hotspot PyTorch hunter skipped (%s).", hs_exc)
+
         # Structured pass only if the Tool Calling pass did not already deliver complete valid JSON
         if inline_hypotheses is not None:
             raw_hypotheses = inline_hypotheses
         else:
-            structured_prompt = user_prompt
+            structured_prompt = user_prompt + hotspot_hunt_prompt_block
             if tool_traces or research_notes:
                 trace_block = (
                     _format_tool_traces_compact(tool_traces, max_per_trace=1900, max_total=14000)
@@ -1160,8 +1261,10 @@ class GeoHypothesizerAgent(BaseAgent):
                 for rank_i, cand in enumerate(cycle_candidates, start=1):
                     cand.rank = rank_i
 
-        # Cycle 3 (PyTorch Hunter): if DISK/XFeat/ALIKED + LightGlue + MAGSAC found a strong geometric lock (>= 28 inliers),
-        # guarantee Candidate #1 is anchored on these exact street-level coordinates (±20 m)!
+        # Cycle 2/3 (PyTorch Hunter):
+        # 1) Hard geometric lock (>= 28 MAGSAC inliers & score >= 76): anchor Candidate #1 (±20 m).
+        # 2) High-signal geometric winner from structural hotspot screening (>= 14 inliers or score >= 25):
+        #    guarantee it is included in the top 2 candidates so StreetImageryVerifierAgent visually inspects it!
         hunt_c3 = ctx.cycle3_local_hunt
         has_vpr_lock = False
         if (
@@ -1172,35 +1275,52 @@ class GeoHypothesizerAgent(BaseAgent):
             and cycle_candidates
         ):
             top_hit = hunt_c3.street_hits[0]
-            if top_hit.inliers >= 28 and top_hit.composite_score >= 76:
-                has_vpr_lock = True
+            is_hard_lock = top_hit.inliers >= 28 and top_hit.composite_score >= 76
+            is_strong_hotspot_hit = top_hit.inliers >= 14 or top_hit.composite_score >= 25
+            if is_hard_lock or is_strong_hotspot_hit:
+                if is_hard_lock:
+                    has_vpr_lock = True
                 hit_violation = _zone_violation_reason(top_hit.photo.lat, top_hit.photo.lng)
                 c0 = cycle_candidates[0]
-                dist_to_c0 = haversine_m(c0.lat, c0.lng, top_hit.photo.lat, top_hit.photo.lng)
-                if (
-                    hit_violation is None
-                    and c0.source not in ("exif_gps", "reverse_image_95")
-                    and dist_to_c0 > 55.0
-                ):
-                    # P1-11: NEVER copy c0.street_hint onto a VPR lock > 150 m away (wrong street name!)
+                already_covered = (
+                    haversine_m(c0.lat, c0.lng, top_hit.photo.lat, top_hit.photo.lng) <= 55.0
+                    if is_hard_lock
+                    else any(
+                        haversine_m(c.lat, c.lng, top_hit.photo.lat, top_hit.photo.lng) <= 160.0
+                        for c in cycle_candidates[:3]
+                    )
+                )
+                if hit_violation is None and not already_covered:
+                    dist_to_c0 = haversine_m(c0.lat, c0.lng, top_hit.photo.lat, top_hit.photo.lng)
+                    # P1-11: NEVER copy c0.street_hint onto a VPR hit > 150 m away (wrong street name!)
                     vpr_street_hint = c0.street_hint if dist_to_c0 <= 150.0 else None
+                    vpr_prior = (
+                        round(min(0.97, max(0.84, top_hit.composite_score / 100.0)), 3)
+                        if is_hard_lock
+                        else round(min(0.82, max(0.58, c0.prior_confidence + 0.08)), 3)
+                    )
                     vpr_cand = GeoCandidate(
                         id=f"{id_prefix}_cand_vpr",
                         rank=1,
                         cycle=cycle,
-                        name=f"PyTorch-locked street ({top_hit.photo.provider} · {top_hit.inliers} inliers)",
+                        name=(
+                            f"PyTorch-locked street ({top_hit.photo.provider} · {top_hit.inliers} inliers)"
+                            if is_hard_lock
+                            else f"PyTorch structural hotspot match ({top_hit.photo.provider} · {top_hit.inliers} inliers)"
+                        ),
                         country=c0.country,
                         region=c0.region,
                         city=c0.city,
                         street_hint=vpr_street_hint,
                         lat=round(top_hit.photo.lat, 6),
                         lng=round(top_hit.photo.lng, 6),
-                        uncertainty_radius_m=20.0,
-                        prior_confidence=round(min(0.97, max(0.84, top_hit.composite_score / 100.0)), 3),
+                        uncertainty_radius_m=20.0 if is_hard_lock else 75.0,
+                        prior_confidence=vpr_prior,
                         rationale=(
                             f"Local geometric match verified by {top_hit.vpr_backend} + "
                             f"{top_hit.matcher_backend}: {top_hit.inliers} MAGSAC inliers "
-                            f"(VPR={top_hit.vpr_cosine:.3f}, spread={top_hit.spatial_spread:.2f})."
+                            f"(score={top_hit.composite_score}/100, VPR={top_hit.vpr_cosine:.3f}, "
+                            f"spread={top_hit.spatial_spread:.2f}) across swept structural OSM hotspots."
                         ),
                         supporting_clues=list(c0.supporting_clues[:5]),
                         evidence_refs=[
@@ -1208,14 +1328,17 @@ class GeoHypothesizerAgent(BaseAgent):
                         ],
                         source="local_vpr_lightglue",
                     )
-                    cycle_candidates.insert(0, vpr_cand)
+                    insert_idx = 0 if c0.source not in ("exif_gps", "reverse_image_95") else 1
+                    cycle_candidates.insert(insert_idx, vpr_cand)
                     cycle_candidates = cycle_candidates[:5]
                     for rank_i, cand in enumerate(cycle_candidates, start=1):
                         cand.rank = rank_i
 
-        # P1-11: Cycle 3 Cross-View OSM BEV auto-injection when strong BEV pose (>= 65) exists and no VPR lock
+        # P1-11: Cycle 3 Cross-View OSM BEV auto-injection ONLY on tight districts (<= 3.5 km) when strong
+        # BEV pose (>= 65) exists and no VPR lock — NEVER inject a downtown-only BEV guess on wide (>3.5 km) zones!
         if (
             stage == "street"
+            and focus_radius_for_hunt <= 3500.0
             and hunt_c3 is not None
             and not has_vpr_lock
             and getattr(hunt_c3, "crossview_osm_hits", None)
@@ -1346,6 +1469,31 @@ class GeoHypothesizerAgent(BaseAgent):
                     cand.rank = rank_i
 
         ctx.state.candidates.extend(cycle_candidates)
+
+        # CYCLE 1 MEASURED VENN DIAGRAM (100% real measured coordinates/polygons — ZERO blind LLM ellipses!):
+        # Built directly in Cycle 1 from verified OSM/Overpass, Geocoded/Wikidata, DEM 3D, iNaturalist Flora,
+        # Open-Meteo Weather, Confirmed Reverse-Image, Neural Geo-Prior, and User Tactical Circle data.
+        if stage == "region_city" and cycle_candidates:
+            c0 = cycle_candidates[0]
+            venn_lat = float(ctx.focus_constraint["focus_lat"]) if (ctx.focus_constraint and ctx.focus_constraint.get("focus_lat") is not None) else float(c0.lat)
+            venn_lng = float(ctx.focus_constraint["focus_lng"]) if (ctx.focus_constraint and ctx.focus_constraint.get("focus_lng") is not None) else float(c0.lng)
+            venn_rad_m = (
+                float(ctx.focus_constraint["focus_radius_m"])
+                if (ctx.focus_constraint and ctx.focus_constraint.get("focus_radius_m") is not None)
+                else max(2500.0, min(120000.0, float(c0.uncertainty_radius_m)))
+            )
+            venn_label = (
+                str(ctx.focus_constraint.get("focus_label"))
+                if (ctx.focus_constraint and ctx.focus_constraint.get("focus_label"))
+                else (f"{c0.city or c0.name}, {c0.country}" if c0.country else c0.name)
+            )
+            await self._run_cycle2_venn_intersection(
+                ctx=ctx,
+                image_part=image_part,
+                cycle=cycle,
+                thinking=thinking,
+                override_focus=(venn_label, venn_lat, venn_lng, venn_rad_m),
+            )
 
         # Progressive emission of the contraction funnel on the map
         zones = [
@@ -1632,128 +1780,56 @@ class GeoHypothesizerAgent(BaseAgent):
         self,
         *,
         ctx: AgentContext,
-        image_part: types.Part,
+        image_part: types.Part,  # noqa: ARG002
         cycle: int,
-        thinking: Literal["low", "medium", "high", "xhigh"],
+        thinking: Literal["minimal", "low", "medium", "high", "xhigh"],  # noqa: ARG002
+        override_focus: tuple[str, float, float, float] | None = None,
     ) -> str:
         """
-        Cycle 2 (multi-feature Venn method):
-        1. Ask Gemini to outline the geographic footprint (oriented ellipses) of each visible feature
-           strictly inside the Cycle 1 circle.
-        2. Compute partial overlaps (green) and the exact core (red) on a dense 61x61 grid
-           where all features coexist.
-        3. Emit `intersection_ready` to the 3D map and return the anchoring block for Cycle 2 candidates.
+        100% Measured Geospatial Venn Diagram (runs in Cycle 1, ZERO blind LLM ellipses!):
+        Builds oriented geographic footprints STRICTLY from real verified measurements:
+          1. Overpass / QLever / Overture verified OSM points (radius derived from actual spatial spread)
+          2. 3D DEM Horizon verified ridge/azimuth matches
+          3. Verified Geocoded / Wikidata / Cross-View / Mapillary VTP tool anchors
+          4. Confirmed / >=95% Reverse-Image matches
+          5. Real iNaturalist / GBIF flora biogeography polygons
+          6. Verified Historical Weather (Open-Meteo CONSISTENT) points
+          7. Local Neural Geo-Prior clusters (PLONK_OSV_5M + GeoCLIP) with their real measured radius_km
+          8. User Tactical Circle (<= 25 km) / Predefined Area boundary (when set)
+        Computes exact analytical polygon clipping + 73x73 grid intersection and emits `intersection_ready`.
         """
-        assert ctx.focus_constraint is not None and ctx.state.forensic_report is not None
-        fc = ctx.focus_constraint
-        focus_label = str(fc.get("focus_label") or "Cycle 1 Zone")
-        focus_lat = float(fc["focus_lat"])
-        focus_lng = float(fc["focus_lng"])
-        focus_radius_m = max(1500.0, float(fc.get("focus_radius_m") or 12000.0))
+        assert ctx.state.forensic_report is not None
+        if override_focus is not None:
+            focus_label, focus_lat, focus_lng, raw_rad_m = override_focus
+            focus_radius_m = max(1500.0, float(raw_rad_m))
+        else:
+            assert ctx.focus_constraint is not None
+            fc = ctx.focus_constraint
+            focus_label = str(fc.get("focus_label") or "Cycle 1 Zone")
+            focus_lat = float(fc["focus_lat"])
+            focus_lng = float(fc["focus_lng"])
+            focus_radius_m = max(1500.0, float(fc.get("focus_radius_m") or 12000.0))
         radius_km = focus_radius_m / 1000.0
 
-        ctx.emit(
-            "agent_started",
-            {
-                "agent": self.name,
-                "step": f"Multi-feature spatial intersection in {focus_label}",
-                "model": ctx.state.active_reasoning_model,
-                "thinking_level": "low" if thinking == "low" else "medium",
-                "message": (
-                    "Delimiting geographic sub-zones for each visible clue and mathematically "
-                    "computing their exact intersection (61×61 grid)."
-                ),
-            },
-            agent=self.name,
-        )
-
-        venn_prompt = build_cycle2_element_zones_prompt(
-            forensic=ctx.state.forensic_report,
-            focus_label=focus_label,
-            focus_lat=focus_lat,
-            focus_lng=focus_lng,
-            focus_radius_m=focus_radius_m,
-        )
-        multi_block = ctx.build_additional_images_prompt_block(for_forensic=False)
-        if multi_block:
-            venn_prompt += (
-                multi_block
-                + "IMPORTANT MULTI-PHOTO VENN: also map ellipses for discriminating features "
-                "visible in the additional photos (all taken at the same spot or within < 500 m) to "
-                "tighten the intersection core even further!\n"
-            )
-        venn_thinking: Literal["low", "medium", "high", "xhigh"] = (
-            "low" if ctx.is_time_budget_low(reserve_s=55.0) or thinking == "low" else "medium"
-        )
-        try:
-            raw_zones, _ = await ctx.gateway.generate_structured(
-                contents=[*ctx.gemini_all_image_parts(), venn_prompt],
-                response_schema=_RawCycle2ElementZonesOutput,
-                config=ctx.state.config,
-                role="reasoning",
-                system_instruction=(
-                    "You are an expert OSINT geographer specializing in multi-criteria cartography. "
-                    "Map the true geographic distribution of each distinct feature in the photo "
-                    "strictly inside the Cycle 1 zone as oriented ellipses. "
-                    "Write all labels and rationales in clear, concise English."
-                ),
-                thinking_level=venn_thinking,
-                api_keys=ctx.api_keys,
-                paid_api_key=ctx.paid_api_key,
-                openrouter_api_keys=ctx.openrouter_api_keys,
-                timeout_override_s=32.0 if ctx.deadline_monotonic is not None else 60.0,
-                deadline_monotonic=ctx.sub_deadline(34.0, reserve_s=22.0),
-                handoff_context=ctx.build_handoff_context(),
-                on_model_switch=ctx.make_model_switch_callback(self.name),
-            )
-            ctx.check_cancelled()
-        except asyncio.CancelledError:
-            raise
-        except Exception as venn_exc:
-            logger.warning("Cycle 2 Venn LLM element zone generation failed (%s); falling back to data-driven footprints.", venn_exc)
-            raw_zones = _RawCycle2ElementZonesOutput(elements=[])
+        def _measured_lobe_radius(
+            pts: list[tuple[float, float]],
+            *,
+            min_km: float,
+            max_km: float,
+            default_km: float,
+        ) -> float:
+            """Derive an honest lobe radius from actual pairwise spatial spread of measured points."""
+            if len(pts) < 2:
+                return round(max(min_km, min(max_km, default_km)), 2)
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
+            dists = sorted(haversine_m(cx, cy, p[0], p[1]) / 1000.0 for p in pts)
+            p75 = dists[min(len(dists) - 1, int(len(dists) * 0.75))]
+            return round(max(min_km, min(max_km, max(p75 * 0.85, default_km * 0.6))), 2)
 
         footprints: list[ElementSpatialFootprint] = []
-        for raw_el in raw_zones.elements[:12]:
-            if not raw_el.label.strip() or not raw_el.lobes:
-                continue
-            clamped_lobes: list[ElementEllipseLobe] = []
-            for lobe in raw_el.lobes[:3]:
-                dist_km = haversine_m(focus_lat, focus_lng, float(lobe.center_lat), float(lobe.center_lng)) / 1000.0
-                # Gently pull back a slightly overflowing center inside the Cycle 1 circle
-                clat = float(lobe.center_lat)
-                clng = float(lobe.center_lng)
-                if dist_km > radius_km * 0.95 and dist_km > 0.1:
-                    ratio = (radius_km * 0.85) / dist_km
-                    clat = focus_lat + (clat - focus_lat) * ratio
-                    clng = focus_lng + (clng - focus_lng) * ratio
-                maj = max(0.35, min(radius_km * 0.95, float(lobe.semi_major_km)))
-                mnr = max(0.25, min(maj, float(lobe.semi_minor_km)))
-                clamped_lobes.append(
-                    ElementEllipseLobe(
-                        center_lat=round(clat, 6),
-                        center_lng=round(clng, 6),
-                        semi_major_km=round(maj, 2),
-                        semi_minor_km=round(mnr, 2),
-                        azimuth_deg=round(float(lobe.azimuth_deg) % 360.0, 1),
-                    )
-                )
-            if clamped_lobes:
-                footprints.append(
-                    ElementSpatialFootprint(
-                        index=len(footprints) + 1,
-                        clue_id=raw_el.clue_id,
-                        label=raw_el.label.strip(),
-                        category=raw_el.category.strip() or "other",
-                        specificity_weight=round(float(raw_el.specificity_weight), 2),
-                        rationale=raw_el.rationale.strip(),
-                        lobes=clamped_lobes,
-                    )
-                )
 
-        # Data-driven geospatial evidence fusion (C5 / H8 / P1-8):
-        # 1. Overpass / QLever / Overture extracted points inside the focus zone
-        osm_lobes: list[ElementEllipseLobe] = []
+        # 1. Measured Overpass / QLever / Overture verified OSM points inside the focus zone
         osm_coords_seen: list[tuple[float, float]] = []
         for ovp in ctx.state.overpass_queries:
             for pt in ovp.extracted_points[:12]:
@@ -1766,32 +1842,38 @@ class GeoHypothesizerAgent(BaseAgent):
                         haversine_m(lat_f, lng_f, ex_lat, ex_lng) > 150.0 for ex_lat, ex_lng in osm_coords_seen
                     ):
                         osm_coords_seen.append((lat_f, lng_f))
-                        lobe_r = max(0.45, min(radius_km * 0.22, 1.5))
-                        osm_lobes.append(
-                            ElementEllipseLobe(
-                                center_lat=round(lat_f, 6),
-                                center_lng=round(lng_f, 6),
-                                semi_major_km=round(lobe_r, 2),
-                                semi_minor_km=round(lobe_r, 2),
-                                azimuth_deg=0.0,
-                            )
-                        )
-        if osm_lobes:
+        if osm_coords_seen:
+            osm_r = _measured_lobe_radius(
+                osm_coords_seen,
+                min_km=0.35,
+                max_km=max(1.2, min(radius_km * 0.30, 6.0)),
+                default_km=min(radius_km * 0.18, 1.5),
+            )
+            osm_lobes = [
+                ElementEllipseLobe(
+                    center_lat=round(lat_f, 6),
+                    center_lng=round(lng_f, 6),
+                    semi_major_km=osm_r,
+                    semi_minor_km=osm_r,
+                    azimuth_deg=0.0,
+                )
+                for lat_f, lng_f in osm_coords_seen[:3]
+            ]
             footprints.append(
                 ElementSpatialFootprint(
                     index=len(footprints) + 1,
-                    clue_id="osm_anchor",
-                    label="Verified OSM / QLever / Overture points",
+                    clue_id="osm_measured",
+                    label=f"Measured OSM / Overpass ({len(osm_coords_seen)} pts)",
                     category="business_sign",
                     specificity_weight=1.0,
-                    rationale="Verified OpenStreetMap, QLever, and Overture POI coordinates inside the focus zone.",
-                    lobes=osm_lobes[:3],
+                    rationale="Measured OpenStreetMap / Overpass / QLever / Overture coordinates verified inside the zone.",
+                    lobes=osm_lobes,
                 )
             )
 
-        # 2. Verified spatial anchor points (Geocoded / Wikidata / DEM / CrossView / Mapillary VTP) inside focus zone
-        anchor_lobes: list[ElementEllipseLobe] = []
-        anchor_coords_seen: list[tuple[float, float]] = list(osm_coords_seen)
+        # 2a. Measured 3D DEM Horizon matches (separated from generic geocoded anchors)
+        dem_coords: list[tuple[float, float]] = []
+        anchor_coords_seen: list[tuple[float, float]] = []
         anchor_sources_used: list[str] = []
         for pt in ctx.spatial_anchor_points:
             plat = pt.get("lat")
@@ -1800,34 +1882,73 @@ class GeoHypothesizerAgent(BaseAgent):
                 continue
             lat_f, lng_f = float(plat), float(plng)
             d_km = haversine_m(focus_lat, focus_lng, lat_f, lng_f) / 1000.0
-            if d_km <= radius_km * 1.05 and all(
-                haversine_m(lat_f, lng_f, ex_lat, ex_lng) > 150.0 for ex_lat, ex_lng in anchor_coords_seen
-            ):
+            if d_km > radius_km * 1.05:
+                continue
+            src_lbl = str(pt.get("source") or "tool").strip()
+            if "dem" in src_lbl.lower():
+                if all(haversine_m(lat_f, lng_f, ex_lat, ex_lng) > 300.0 for ex_lat, ex_lng in dem_coords):
+                    dem_coords.append((lat_f, lng_f))
+                continue
+            if all(haversine_m(lat_f, lng_f, ex_lat, ex_lng) > 150.0 for ex_lat, ex_lng in anchor_coords_seen):
                 anchor_coords_seen.append((lat_f, lng_f))
-                src_lbl = str(pt.get("source") or "tool")
                 if src_lbl not in anchor_sources_used:
                     anchor_sources_used.append(src_lbl)
-                lobe_r = max(0.40, min(radius_km * 0.20, 1.4))
-                anchor_lobes.append(
-                    ElementEllipseLobe(
-                        center_lat=round(lat_f, 6),
-                        center_lng=round(lng_f, 6),
-                        semi_major_km=round(lobe_r, 2),
-                        semi_minor_km=round(lobe_r, 2),
-                        azimuth_deg=0.0,
-                    )
-                )
-        if anchor_lobes:
-            src_summary = ", ".join(anchor_sources_used[:4])
+
+        if dem_coords:
+            dem_r = _measured_lobe_radius(
+                dem_coords,
+                min_km=0.8,
+                max_km=max(2.5, min(radius_km * 0.35, 10.0)),
+                default_km=min(radius_km * 0.22, 3.5),
+            )
             footprints.append(
                 ElementSpatialFootprint(
                     index=len(footprints) + 1,
-                    clue_id="spatial_anchor",
-                    label=f"Verified tool anchors ({src_summary[:24]})",
+                    clue_id="dem_horizon_measured",
+                    label=f"Measured 3D DEM Horizon ({len(dem_coords)} pts)",
+                    category="topography",
+                    specificity_weight=0.88,
+                    rationale="Measured AWS Terrarium 3D DEM terrain horizon elevation/azimuth matches.",
+                    lobes=[
+                        ElementEllipseLobe(
+                            center_lat=round(lat_f, 6),
+                            center_lng=round(lng_f, 6),
+                            semi_major_km=dem_r,
+                            semi_minor_km=dem_r,
+                            azimuth_deg=0.0,
+                        )
+                        for lat_f, lng_f in dem_coords[:3]
+                    ],
+                )
+            )
+
+        # 2b. Measured Geocoded / Wikidata / Cross-View / Mapillary VTP tool anchors inside focus zone
+        if anchor_coords_seen:
+            anc_r = _measured_lobe_radius(
+                anchor_coords_seen,
+                min_km=0.4,
+                max_km=max(1.5, min(radius_km * 0.30, 8.0)),
+                default_km=min(radius_km * 0.20, 2.0),
+            )
+            src_summary = ", ".join(anchor_sources_used[:3])
+            footprints.append(
+                ElementSpatialFootprint(
+                    index=len(footprints) + 1,
+                    clue_id="spatial_anchor_measured",
+                    label=f"Measured {src_summary[:20]} ({len(anchor_coords_seen)})",
                     category="landmark",
                     specificity_weight=0.95,
-                    rationale=f"Verified geospatial tool coordinates ({src_summary}) inside the focus zone.",
-                    lobes=anchor_lobes[:3],
+                    rationale=f"Measured coordinates from live geospatial tools ({src_summary}).",
+                    lobes=[
+                        ElementEllipseLobe(
+                            center_lat=round(lat_f, 6),
+                            center_lng=round(lng_f, 6),
+                            semi_major_km=anc_r,
+                            semi_minor_km=anc_r,
+                            azimuth_deg=0.0,
+                        )
+                        for lat_f, lng_f in anchor_coords_seen[:3]
+                    ],
                 )
             )
 
@@ -1860,7 +1981,7 @@ class GeoHypothesizerAgent(BaseAgent):
                 ElementSpatialFootprint(
                     index=len(footprints) + 1,
                     clue_id="reverse_image_anchor",
-                    label="Reverse-image exact match",
+                    label="Confirmed Google Lens match",
                     category="landmark",
                     specificity_weight=1.0 if has_human_rev_anchor else 0.9,
                     rationale="Verified reverse-image match coordinates inside the focus zone.",
@@ -1896,7 +2017,45 @@ class GeoHypothesizerAgent(BaseAgent):
             if flora_el is not None:
                 footprints.append(flora_el)
 
-        # 5. Local neural geo-prior clusters (PLONK / GeoCLIP) overlapping the focus zone
+        # 5. Verified Open-Meteo historical weather consistent coordinates
+        weather_consistent_coords: list[tuple[float, float]] = []
+        for wrow in _flatten_weather_rows(ctx):
+            if str(wrow.get("verdict") or "").upper() != "CONSISTENT":
+                continue
+            wlat, wlng = wrow.get("lat"), wrow.get("lng")
+            if isinstance(wlat, (int, float)) and isinstance(wlng, (int, float)):
+                lat_f, lng_f = float(wlat), float(wlng)
+                if haversine_m(focus_lat, focus_lng, lat_f, lng_f) / 1000.0 <= radius_km * 1.15:
+                    weather_consistent_coords.append((lat_f, lng_f))
+        if weather_consistent_coords:
+            wx_r = _measured_lobe_radius(
+                weather_consistent_coords,
+                min_km=4.0,
+                max_km=max(12.0, min(radius_km * 0.6, 35.0)),
+                default_km=min(radius_km * 0.45, 20.0),
+            )
+            footprints.append(
+                ElementSpatialFootprint(
+                    index=len(footprints) + 1,
+                    clue_id="weather_measured",
+                    label=f"Measured Open-Meteo Weather ({len(weather_consistent_coords)})",
+                    category="sun_shadow",
+                    specificity_weight=0.82,
+                    rationale="Historical Open-Meteo archive coordinates consistent with observed EXIF date & weather.",
+                    lobes=[
+                        ElementEllipseLobe(
+                            center_lat=round(lat_f, 6),
+                            center_lng=round(lng_f, 6),
+                            semi_major_km=wx_r,
+                            semi_minor_km=wx_r,
+                            azimuth_deg=0.0,
+                        )
+                        for lat_f, lng_f in weather_consistent_coords[:3]
+                    ],
+                )
+            )
+
+        # 6. Local neural geo-prior clusters (PLONK / GeoCLIP) using their real measured dispersion radius_km
         neural_lobes: list[ElementEllipseLobe] = []
         neural_max_mass = 0.0
         for nc in ctx.state.forensic_report.neural_geo_clusters[:3]:
@@ -1917,12 +2076,36 @@ class GeoHypothesizerAgent(BaseAgent):
             footprints.append(
                 ElementSpatialFootprint(
                     index=len(footprints) + 1,
-                    clue_id="neural_prior",
-                    label="Local neural pixel prior",
+                    clue_id="neural_prior_measured",
+                    label="Measured Neural Prior (PLONK+GeoCLIP)",
                     category="other",
                     specificity_weight=round(max(0.35, min(0.92, neural_max_mass + 0.25)), 2),
-                    rationale="Local neural geolocation cluster(s) overlapping the Cycle 1 focus zone.",
+                    rationale="Measured local neural geo-prior dispersion cluster(s) overlapping the zone.",
                     lobes=neural_lobes[:3],
+                )
+            )
+
+        # 7. Hard measured user tactical circle (<= 25 km) or predefined area boundary (when active)
+        if ctx.state.predefined_area is not None:
+            pa = ctx.state.predefined_area
+            pa_r_km = max(0.5, round(float(pa.radius_m) / 1000.0, 2))
+            footprints.append(
+                ElementSpatialFootprint(
+                    index=len(footprints) + 1,
+                    clue_id="predefined_area_measured",
+                    label=f"User Sector ({pa.short_name[:18]})",
+                    category="landmark",
+                    specificity_weight=1.0,
+                    rationale=f"Hard user-defined search sector: {pa.label} (±{pa_r_km:.1f} km).",
+                    lobes=[
+                        ElementEllipseLobe(
+                            center_lat=round(float(pa.lat), 6),
+                            center_lng=round(float(pa.lng), 6),
+                            semi_major_km=pa_r_km,
+                            semi_minor_km=pa_r_km,
+                            azimuth_deg=0.0,
+                        )
+                    ],
                 )
             )
 

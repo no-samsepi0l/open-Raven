@@ -958,8 +958,8 @@ async def test_empty_http_200_response_downgrades_thinking_then_rotates_slot() -
         on_model_switch=lambda fr, to, reason, st, ra: switches.append((fr, to, reason)),
     )
 
-    # 1) Balanced cap 16384 (large enough to avoid MAX_TOKENS in thinking without reserving 65k Free Tier TPM tokens)
-    assert getattr(key1_configs[0], "max_output_tokens", None) == 16384
+    # 1) Balanced cap 24576 on high thinking (large enough to avoid MAX_TOKENS in thinking without reserving 65k Free Tier TPM tokens)
+    assert getattr(key1_configs[0], "max_output_tokens", None) == 24576
     # 2) A retry with thinking_level="low" was attempted on Hydrogen before switching
     assert len(key1_configs) == 2
     assert getattr(key1_configs[1].thinking_config, "thinking_level", None) in ("low", "LOW")
@@ -1808,13 +1808,13 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
 
         st = (await client.get(f"/api/investigations/{inv_id}")).json()
         assert st["status"] == "completed"
-        assert st["current_cycle"] == 2  # Specific Search ALWAYS starts at Cycle 2!
+        assert st["current_cycle"] == 1  # 2-Cycle Architecture: Specific Search starts cleanly at Cycle 1 (Zone & Measured Venn)!
         assert st["predefined_area"]["short_name"] == "Auvergne-Rhône-Alpes"
         assert st["predefined_area"]["area_type"] == "region"
         assert len(st["additional_photos"]) == 1
-        assert all(c["cycle"] == 2 for c in st["candidates"])
+        assert all(c["cycle"] == 1 for c in st["candidates"])
 
-        # Cannot roll back to Cycle 1 (Cycle 2 is the initial cycle for Specific Search)
+        # Cannot roll back below Cycle 1
         r_rb = await client.post(f"/api/investigations/{inv_id}/rollback-cycle")
         assert r_rb.status_code == 400
 
@@ -1824,9 +1824,8 @@ async def test_specific_search_predefined_area_with_photo_stack_pipeline() -> No
         assert "PREDEFINED REGION / AREA" in forensic_prompts[0][1]
         assert "Auvergne-Rhône-Alpes, France" in forensic_prompts[0][1]
 
-        # Specific Search => Cycle 2 Venn executed immediately inside the region!
-        assert len(venn_calls) == 1
-        assert "Auvergne-Rhône-Alpes, France" in venn_calls[0]
+        # ZERO blind LLM Venn calls — Venn diagram is now 100% deterministic/measured!
+        assert len(venn_calls) == 0
         assert len(hypothesizer_prompts) == 1
         assert "REGION TRIANGULATION DIRECTIVE" in hypothesizer_prompts[0]
 
@@ -2282,7 +2281,12 @@ async def test_gemini_503_auto_falls_back_to_openrouter_strong_vision_before_fla
         )
 
     or_mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_or_handler))
-    settings = Settings(GEMINI_API_KEY="gem-key", OPENROUTER_API_KEY="or-dummy-hybrid-token", _env_file=None)
+    settings = Settings(
+        GEMINI_API_KEY="gem-key",
+        GEMINI_FAST_MODEL="gemini-3.5-flash-lite",
+        OPENROUTER_API_KEY="or-dummy-hybrid-token",
+        _env_file=None,
+    )
     gw = GeminiGateway(
         settings=settings,
         client=SimpleNamespace(aio=SimpleNamespace(models=_FailingStrongGeminiModels())),
@@ -2590,7 +2594,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         await s_free.task
         assert paid_calls == [], f"Paid key must never be called when use_paid_api=False ({paid_calls})"
         assert ("gemini-4-hydrogen", "_RawHypothesesOutput") in free_calls
-        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
+        assert ("gemini-helium", "_RawForensicOutput") in free_calls
 
         # 2) use_paid_api=True (without explicit reasoning_model -> defaults to gemini-4-neon!)
         free_calls.clear()
@@ -2623,8 +2627,8 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_calls
         assert all(model != "gemini-4-neon" for model, _ in free_calls)
         # Fast tasks (Forensics, Verdict) stay on free_client at $0!
-        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in free_calls
-        assert ("gemini-3.5-flash-lite", "_RawFinalVerdictOutput") in free_calls
+        assert ("gemini-helium", "_RawForensicOutput") in free_calls
+        assert ("gemini-helium", "_RawFinalVerdictOutput") in free_calls
         assert all(schema not in ("_RawForensicOutput", "_RawFinalVerdictOutput") for _, schema in paid_calls)
 
         st_paid = (await client.get(f"/api/investigations/{inv_paid}")).json()
@@ -2714,7 +2718,7 @@ async def test_paid_gemini_api_option_neon_routing_isolation_and_no_secret_leak(
         assert s_only is not None and s_only.task is not None
         await s_only.task
         assert ("gemini-4-neon", "_RawHypothesesOutput") in paid_only_calls
-        assert ("gemini-3.5-flash-lite", "_RawForensicOutput") in paid_only_calls
+        assert ("gemini-helium", "_RawForensicOutput") in paid_only_calls
 
 
 @pytest.mark.asyncio
